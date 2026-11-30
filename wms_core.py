@@ -27,19 +27,12 @@ WIB_TZ = timezone(timedelta(hours=7))
 KOLOM_RAK_UTAMA = ["A", "B", "C", "D", "E", "F", "G"]
 BARIS_RAK_UTAMA = list(range(1, 29))
 
-# Batas maksimal palet di sisi ujung pintu masuk untuk lorong >= 3 item
 MAX_TAIL_PALLETS_MULTI_ITEM = 10
-
-# Item khusus JDO Diamond (Utama: F1-16, Cadangan: G17-28)
 PART_KHUSUS_TOP_TIER = {"MJSCN3802703D", "MJSCN3802901D"}
-
-# Item Cup Natural khusus yang boleh diambil untuk Suplai WIP
 PART_WIP_CUP_NATURAL = {"MJSCN3902902G", "MJSCN3903101D", "MJSCN3204303D", "MJSCN3205004D"}
 
 
 class _DummySupabaseShim:
-    """Kompatibilitas pemanggilan `db.collection(...).document(...)` & `db.transaction()`."""
-
     class _DummyDocRef:
         def __init__(self, table_name: str, doc_id: str):
             self.table_name = table_name
@@ -74,12 +67,10 @@ db = _DummySupabaseShim()
 # 2. UTILITAS WAKTU, STRING, PARSING & TELEGRAM
 # ==========================================================
 def get_waktu_jkt() -> datetime:
-    """Mengembalikan waktu saat ini dalam zona WIB (timezone-aware UTC+7)."""
     return datetime.now(WIB_TZ)
 
 
 def _parse_dt_wib(dt_val):
-    """Mengonversi string/datetime apa pun menjadi timezone-aware WIB secara aman."""
     if not dt_val:
         return None
     if isinstance(dt_val, datetime):
@@ -127,7 +118,6 @@ def parse_keterangan(ket_str):
 
 
 def parse_fifo_key(lot_str) -> str:
-    """Kunci pengurutan kronologis FIFO murni: YYMMDD + Shift (1/2/3)."""
     s = str(lot_str).strip()
     m_shift = re.search(r"([123])(\d{2})(\d{2})(\d{2})$", s)
     if m_shift:
@@ -141,7 +131,6 @@ def parse_fifo_key(lot_str) -> str:
 
 
 def parse_lifo_rank(lot_str) -> int:
-    """Skor numerik terbaru (Inbound): YYMMDD * 10 + Shift (1/2/3)."""
     s = str(lot_str).strip()
     m_shift = re.search(r"([123])(\d{2})(\d{2})(\d{2})$", s)
     if m_shift:
@@ -159,6 +148,59 @@ def parse_tgl_kirim_sort(tgl_str) -> datetime:
         return datetime.strptime(clean_str(tgl_str), "%d-%m-%Y")
     except Exception:
         return datetime(2099, 12, 31)
+
+
+def parse_pool_recipients(target_penerima: str) -> list:
+    """
+    Mengekstrak daftar nama penerima jika format Target Penerima adalah POOL.
+    Contoh: 'POOL: TRMS A (567,000) | TRMS B (701,400)' -> ['TRMS A', 'TRMS B']
+    """
+    tp = clean_str(target_penerima)
+    if not tp.upper().startswith("POOL:"):
+        return []
+    isi = tp[5:].strip()
+    parts = [p.strip() for p in isi.split("|") if p.strip()]
+    hasil = []
+    for p in parts:
+        nama_bersih = re.sub(r"\s*\([^)]*\)\s*$", "", p).strip()
+        if nama_bersih and nama_bersih not in hasil:
+            hasil.append(nama_bersih)
+    return hasil
+
+
+def parse_qc_detail_label(raw_qc_str: str) -> dict:
+    """
+    Memecah string Approval QC menjadi status, peruntukan penerima, dan syarat/catatan.
+    Contoh: 'APPROVED (Admin QC | 30-11 13:50) - Untuk: Khusus TRMS A | Wajib CoA'
+    """
+    raw = clean_str(raw_qc_str)
+    up = raw.upper()
+    if up.startswith("APPROVED"):
+        status = "APPROVED"
+    elif up.startswith("SKIPPED"):
+        status = "SKIPPED"
+    else:
+        status = "PENDING"
+
+    detail = raw.split(" - ", 1)[1].strip() if " - " in raw else ""
+    peruntukan = ""
+    catatan = detail
+
+    if detail.startswith("Untuk:"):
+        if " | " in detail:
+            p_part, c_part = detail.split(" | ", 1)
+            peruntukan = p_part.replace("Untuk:", "", 1).strip()
+            catatan = c_part.strip()
+        else:
+            peruntukan = detail.replace("Untuk:", "", 1).strip()
+            catatan = ""
+
+    return {
+        "status": status,
+        "peruntukan": peruntukan,
+        "catatan": catatan,
+        "raw": raw,
+    }
 
 
 def get_satuan_kemasan(part_num) -> str:
@@ -193,7 +235,6 @@ def format_nama_warna_bold(nama_barang) -> str:
 
 
 def kirim_notif_telegram(pesan_html: str) -> bool:
-    """Mengirim notifikasi HTML ke satu atau banyak chat_id Telegram (mendukung thread/topic)."""
     try:
         tele_cfg = st.secrets.get("telegram")
         if not tele_cfg:
@@ -282,7 +323,6 @@ def hitung_blok_ujung(pallets_sorted: list, target_item_clean: str, sisi_masuk: 
 
 
 def _kapasitas_baris(baris_int: int):
-    """Mengembalikan (max_sac, max_dus) sesuai panjang lorong baris."""
     return (31, 32) if baris_int <= 16 else (44, 46)
 
 
@@ -341,7 +381,6 @@ def _fetch_kolom_rows(kolom_id: str) -> list:
 
 
 def _sync_kolom_to_supabase(kolom_id: str, slot_dicts: list):
-    """Menyinkronkan seluruh slot 1 kolom (upsert baris aktif + hapus sisa slot kosong)."""
     kol = clean_str(kolom_id).upper()
     payload_map = {}
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -501,7 +540,6 @@ def get_df_master_terfilter(df_master: pd.DataFrame) -> pd.DataFrame:
 
 @st.cache_data(ttl=120)
 def get_qc_approval_map() -> dict:
-    """Membaca peta master Approval QC dari tabel wms_qc_approval."""
     try:
         res = supabase.table(DB_QC_APPROVAL).select("*").execute()
         lots_map = {}
@@ -526,17 +564,35 @@ def make_qc_lot_key(part_num, lot_num) -> str:
 
 
 def get_status_qc_lot(qc_map: dict, part_num, lot_num, fallback_col_val: str = "") -> dict:
-    fb = clean_str(fallback_col_val).upper()
-    if fb.startswith("APPROVED"):
-        return {"status": "APPROVED", "qc_by": "-", "waktu": "-", "catatan": fallback_col_val}
-    if fb.startswith("SKIPPED"):
-        return {"status": "SKIPPED", "qc_by": "-", "waktu": "-", "catatan": fallback_col_val}
+    fb = clean_str(fallback_col_val)
+    if fb:
+        parsed = parse_qc_detail_label(fb)
+        if parsed["status"] in {"APPROVED", "SKIPPED"}:
+            return {
+                "status": parsed["status"],
+                "qc_by": "-",
+                "waktu": "-",
+                "peruntukan": parsed["peruntukan"],
+                "catatan": parsed["catatan"],
+            }
 
     key = make_qc_lot_key(part_num, lot_num)
-    return qc_map.get(key, {"status": "PENDING", "qc_by": "-", "waktu": "-", "catatan": ""})
+    info = qc_map.get(key)
+    if info:
+        return {
+            "status": info.get("status", "PENDING"),
+            "qc_by": info.get("qc_by", "-"),
+            "waktu": info.get("waktu", "-"),
+            "peruntukan": info.get("peruntukan", ""),
+            "catatan": info.get("catatan", ""),
+        }
+    return {"status": "PENDING", "qc_by": "-", "waktu": "-", "peruntukan": "", "catatan": ""}
 
 
-def _sync_qc_master_entry(part_clean: str, item_name: str, lot_clean: str, status_baru: str, qc_by: str, cat_clean: str, waktu_str: str):
+def _sync_qc_master_entry(
+    part_clean: str, item_name: str, lot_clean: str, status_baru: str,
+    qc_by: str, cat_clean: str, waktu_str: str, peruntukan_clean: str = ""
+):
     key = make_qc_lot_key(part_clean, lot_clean)
     lots_dict = dict(get_qc_approval_map())
     if status_baru == "PENDING":
@@ -549,23 +605,31 @@ def _sync_qc_master_entry(part_clean: str, item_name: str, lot_clean: str, statu
             "lot_num": lot_clean,
             "qc_by": qc_by,
             "waktu": waktu_str,
+            "peruntukan": peruntukan_clean,
             "catatan": cat_clean,
         }
     _upsert_json_doc(DB_QC_APPROVAL, "status_lot", {"lots": lots_dict, "updated_at": waktu_str})
 
 
-def simpan_approval_qc_lot(part_num, item_name, lot_num, status_baru, qc_by, catatan_qc: str = ""):
+def simpan_approval_qc_lot(part_num, item_name, lot_num, status_baru, qc_by, catatan_qc: str = "", peruntukan_qc: str = ""):
     part_clean = str(part_num).strip().upper()
     lot_clean = str(lot_num).strip().upper()
-    cat_clean = str(catatan_qc).strip()
+    cat_clean = clean_str(catatan_qc)
+    peruntukan_clean = clean_str(peruntukan_qc)
     waktu_str = get_waktu_jkt().strftime("%Y-%m-%d %H:%M:%S")
 
     if status_baru == "PENDING":
         label_kolom_rak = ""
     else:
-        label_kolom_rak = f"{status_baru} ({qc_by} | {waktu_str[5:16]})" + (f" - {cat_clean}" if cat_clean else "")
+        detail_parts = []
+        if peruntukan_clean:
+            detail_parts.append(f"Untuk: {peruntukan_clean}")
+        if cat_clean:
+            detail_parts.append(cat_clean)
+        detail_suffix = f" - {' | '.join(detail_parts)}" if detail_parts else ""
+        label_kolom_rak = f"{status_baru} ({qc_by} | {waktu_str[5:16]}){detail_suffix}"
 
-    _sync_qc_master_entry(part_clean, item_name, lot_clean, status_baru, qc_by, cat_clean, waktu_str)
+    _sync_qc_master_entry(part_clean, item_name, lot_clean, status_baru, qc_by, cat_clean, waktu_str, peruntukan_clean)
 
     res_match = (
         supabase.table(NAMA_DATABASE)
@@ -592,20 +656,30 @@ def simpan_approval_qc_lot(part_num, item_name, lot_num, status_baru, qc_by, cat
     return kolom_terupdate, label_kolom_rak
 
 
-def update_qc_slot_terplot(jadwal_kirim, target_penerima, part_num, lot_num, status_qc, operator_qc, catatan_qc: str = ""):
-    """Memperbarui status Approval QC (APPROVED / SKIPPED / PENDING) pada slot ter-plot."""
+def update_qc_slot_terplot(
+    jadwal_kirim, target_penerima, part_num, lot_num, status_qc, operator_qc,
+    catatan_qc: str = "", peruntukan_qc: str = ""
+):
+    """Memperbarui status Approval QC (APPROVED / SKIPPED / PENDING) beserta peruntukan & syarat khusus."""
     jk_target = clean_str(jadwal_kirim)
     tp_target = clean_str(target_penerima)
     pn_target = clean_str(part_num).upper()
     lot_target = clean_str(lot_num)
     cat_clean = clean_str(catatan_qc)
+    peruntukan_clean = clean_str(peruntukan_qc)
     waktu_str = get_waktu_jkt().strftime("%Y-%m-%d %H:%M:%S")
 
     if status_qc == "SKIPPED" and not cat_clean:
         raise ValueError("Alasan SKIP dari QC wajib diisi!")
 
     if status_qc in {"APPROVED", "SKIPPED"}:
-        label_qc = f"{status_qc} ({operator_qc} | {waktu_str[5:16]})" + (f" - {cat_clean}" if cat_clean else "")
+        detail_parts = []
+        if peruntukan_clean:
+            detail_parts.append(f"Untuk: {peruntukan_clean}")
+        if cat_clean:
+            detail_parts.append(cat_clean)
+        detail_suffix = f" - {' | '.join(detail_parts)}" if detail_parts else ""
+        label_qc = f"{status_qc} ({operator_qc} | {waktu_str[5:16]}){detail_suffix}"
     else:
         label_qc = ""
 
@@ -635,7 +709,7 @@ def update_qc_slot_terplot(jadwal_kirim, target_penerima, part_num, lot_num, sta
             )
 
     try:
-        _sync_qc_master_entry(pn_target, nama_item_found, lot_target.upper(), status_qc, operator_qc, cat_clean, waktu_str)
+        _sync_qc_master_entry(pn_target, nama_item_found, lot_target.upper(), status_qc, operator_qc, cat_clean, waktu_str, peruntukan_clean)
     except Exception:
         pass
 
@@ -995,6 +1069,7 @@ def scan_plotting_untuk_outbound(semua_data, jadwal_kirim, target_penerima, qc_m
                 "Catatan": cat_rak,
                 "RawQC": raw_qc,
                 "QC_Status": st_qc,
+                "QC_Peruntukan": info_qc.get("peruntukan", ""),
                 "QC_Catatan": info_qc.get("catatan", ""),
             }
         )
@@ -1011,10 +1086,6 @@ def scan_plotting_untuk_outbound(semua_data, jadwal_kirim, target_penerima, qc_m
 
 
 def auto_substitusi_fifo_skip(jadwal_kirim, target_penerima, part_num, lot_skip, alasan_skip: str = "", qc_map=None) -> dict:
-    """
-    Otomatis melepas plot dari lot yang di-SKIP oleh QC (beserta catatan alasannya)
-    dan memindahkannya ke stok bebas dengan Part Number sama berdasarkan urutan Strict FIFO.
-    """
     jk_target = clean_str(jadwal_kirim)
     tp_target = clean_str(target_penerima)
     pn_target = clean_str(part_num).upper()
@@ -1043,7 +1114,6 @@ def auto_substitusi_fifo_skip(jadwal_kirim, target_penerima, part_num, lot_skip,
     butuh_pecahan = 0
     kolom_berubah = set()
 
-    # 1. Lepas tag jadwal_kirim & target_penerima dari lot yang di-SKIP (status SKIPPED + alasan tetap tersimpan di rak)
     for k, slots in kolom_map.items():
         if k == "S":
             continue
@@ -1055,9 +1125,8 @@ def auto_substitusi_fifo_skip(jadwal_kirim, target_penerima, part_num, lot_skip,
                 and clean_str(s.get("Lot Number")) == lot_skip_clean
             ):
                 if not alasan_clean:
-                    raw_qc_s = clean_str(s.get("Approval QC"))
-                    if " - " in raw_qc_s:
-                        alasan_clean = raw_qc_s.split(" - ", 1)[1].strip()
+                    parsed_s = parse_qc_detail_label(clean_str(s.get("Approval QC")))
+                    alasan_clean = parsed_s.get("catatan", "")
 
                 ket_s = clean_str(s.get("Keterangan")).lower()
                 if "pecahan" in ket_s or "eceran" in ket_s:
@@ -1077,7 +1146,6 @@ def auto_substitusi_fifo_skip(jadwal_kirim, target_penerima, part_num, lot_skip,
             "pengganti_list": [], "kolom_terdampak": []
         }
 
-    # 2. Kumpulkan seluruh kandidat stok bebas di rak (A-G) dengan Part Number sama & tidak berstatus SKIPPED
     kandidat_utuh = []
     kandidat_pecahan = []
 
@@ -1150,7 +1218,6 @@ def auto_substitusi_fifo_skip(jadwal_kirim, target_penerima, part_num, lot_skip,
         rekap_pengganti[key_g]["Pallet"] += add_p
         rekap_pengganti[key_g]["Dus"] += add_d
 
-    # 3. Alokasikan Palet Utuh Pengganti (Strict FIFO)
     for cand in kandidat_utuh:
         if terpenuhi_utuh >= butuh_utuh:
             break
@@ -1162,7 +1229,6 @@ def auto_substitusi_fifo_skip(jadwal_kirim, target_penerima, part_num, lot_skip,
         terpenuhi_utuh += 1
         _catat_pengganti(k_c, cand["baris"], cand["lot"], cand["qc_status"], add_p=1)
 
-    # 4. Alokasikan Pecahan Pengganti (Strict FIFO)
     if butuh_pecahan > 0:
         sisa_butuh_pec = butuh_pecahan
         pec_splits_to_insert = []
@@ -1221,7 +1287,6 @@ def auto_substitusi_fifo_skip(jadwal_kirim, target_penerima, part_num, lot_skip,
                     rebuilt.extend(b_sorted)
                 kolom_map[k_c] = rebuilt
 
-    # 5. Simpan seluruh kolom yang terdampak ke Supabase
     for k_upd in sorted(kolom_berubah):
         _sync_kolom_to_supabase(k_upd, kolom_map[k_upd])
 
@@ -1256,10 +1321,6 @@ def auto_substitusi_fifo_skip(jadwal_kirim, target_penerima, part_num, lot_skip,
 
 
 def sinkronkan_auto_substitusi_jadwal(jadwal_kirim, target_penerima, qc_map=None) -> list:
-    """
-    Memastikan tidak ada slot berstatus SKIPPED yang masih menempel pada jadwal pengiriman.
-    Jika ditemukan lot SKIPPED pada jadwal tersebut, otomatis dialihkan ke FIFO berikutnya.
-    """
     jk_target = clean_str(jadwal_kirim)
     tp_target = clean_str(target_penerima)
     qc_map = qc_map if qc_map is not None else (get_qc_approval_map() or {})
@@ -1275,10 +1336,7 @@ def sinkronkan_auto_substitusi_jadwal(jadwal_kirim, target_penerima, qc_map=None
             raw_qc = clean_str(d.get("Approval QC"))
             info_qc = get_status_qc_lot(qc_map, pn, lot, raw_qc)
             if info_qc.get("status") == "SKIPPED":
-                alasan = info_qc.get("catatan", "")
-                if " - " in alasan:
-                    alasan = alasan.split(" - ", 1)[1].strip()
-                skip_pairs[(pn, lot)] = alasan
+                skip_pairs[(pn, lot)] = info_qc.get("catatan", "")
 
     hasil_all = []
     for (pn_s, lot_s), alasan_s in sorted(skip_pairs.items()):
@@ -1824,10 +1882,6 @@ def proses_turun_plotting_ke_staging_multi(
     transaction, doc_refs_asal_dict, doc_ref_staging,
     item_turun_list, jadwal_kirim, target_penerima, operator_name, catatan_umum: str = ""
 ):
-    """
-    Memindahkan item ter-plot & Approved QC dari rak (A-G) ke Staging (S-1) secara Strict FIFO,
-    mendukung pengambilan pecahan parsial serta status verifikasi stok aktual per lot.
-    """
     jk_target = clean_str(jadwal_kirim)
     tp_target = clean_str(target_penerima)
 
@@ -1949,7 +2003,15 @@ def proses_turun_plotting_ke_staging_multi(
 
         work_asal[k_id] = rak_lain + updated_rak_ini
 
+        parsed_qc = parse_qc_detail_label(app_qc_ref)
+        qc_peruntukan = parsed_qc.get("peruntukan", "")
+        qc_syarat = parsed_qc.get("catatan", "")
+
         cat_stg = f"Customer: {tp_target} ({jk_target}) | Dari: {k_id}-{b_num} | Op: {operator_name}"
+        if qc_peruntukan:
+            cat_stg += f" | Untuk: {qc_peruntukan}"
+        if qc_syarat:
+            cat_stg += f" | Syarat QC: {qc_syarat}"
         if not stok_aktual_ok:
             cat_stg += " | [STOK TIDAK AKTUAL]"
         if catatan_aktual:
@@ -2000,6 +2062,8 @@ def proses_turun_plotting_ke_staging_multi(
                 "Satuan": satuan,
                 "Turun_P": turun_p,
                 "Turun_D": turun_d,
+                "QC_Peruntukan": qc_peruntukan,
+                "QC_Syarat": qc_syarat,
                 "Stok_Aktual": stok_aktual_ok,
                 "Catatan_Aktual": catatan_aktual,
             }
