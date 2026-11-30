@@ -155,7 +155,7 @@ if st.session_state.slide == 1:
         df_by_jk = df_plotted_rak[df_plotted_rak['Jadwal Kirim'] == pilih_jadwal].copy()
         st.markdown(f"**Daftar Pengiriman Tanggal `{pilih_jadwal}`:**")
 
-        for idx_c, (cust_name, grp_c) in enumerate(df_by_jk.groupby('Target Penerima')):
+        for idx_c, (cust_name, _) in enumerate(df_by_jk.groupby('Target Penerima')):
             df_app_c, df_blk_c = core.scan_plotting_untuk_outbound(semua_data, pilih_jadwal, cust_name, qc_map)
             tot_app_p = int(df_app_c['Pallet'].sum()) if not df_app_c.empty else 0
             tot_app_d = int(df_app_c['Dus'].sum()) if not df_app_c.empty else 0
@@ -224,14 +224,16 @@ elif st.session_state.slide == 2:
     else:
         st.caption(
             "📋 *Urutan Strict FIFO. Centang lokasi yang sudah diambil forklift, sesuaikan angka jika aktual lapangan berbeda, "
-            "lalu tekan tombol konfirmasi di bagian bawah.*"
+            "lalu verifikasi checklist stok aktual setiap lot di bagian akhir sebelum konfirmasi.*"
         )
 
         saved_items_map = {}
+        saved_lot_actual_map = {}
         if (draft_out
                 and draft_out.get("jadwal_kirim") == jk_aktif
                 and draft_out.get("target_penerima") == cust_aktif):
             saved_items_map = draft_out.get("items_state", {})
+            saved_lot_actual_map = draft_out.get("lot_actual_state", {})
 
         daftar_eksekusi = []
         draft_items_to_save = {}
@@ -321,16 +323,106 @@ elif st.session_state.slide == 2:
                         'Turun_D': int(val_td)
                     })
 
-        draft_sig = f"{jk_aktif}|{cust_aktif}|" + str(draft_items_to_save)
+        # ==========================================================
+        # CHECKLIST VERIFIKASI STOK AKTUAL SETIAP LOT (AKHIR KONFIRMASI)
+        # ==========================================================
+        st.divider()
+        st.markdown("#### ✅ Checklist Verifikasi Stok Aktual per Lot")
+        st.caption(
+            "Pastikan kesesuaian fisik setiap lot yang diturunkan sebelum konfirmasi. "
+            "Hilangkan centang jika ditemukan selisih/ketidaksesuaian fisik di lapangan."
+        )
+
+        lot_actual_state_to_save = {}
+        lot_actual_status_map = {}
+
+        if not daftar_eksekusi:
+            st.info("Belum ada lot terpilih untuk diverifikasi.")
+        else:
+            lot_groups = {}
+            for item_ek in daftar_eksekusi:
+                l_key = f"{item_ek['Part Number']}_{item_ek['Lot Number']}"
+                if l_key not in lot_groups:
+                    lot_groups[l_key] = {
+                        "Part Number": item_ek["Part Number"],
+                        "Nama Produk": item_ek["Nama Produk"],
+                        "Lot Number": item_ek["Lot Number"],
+                        "Satuan": item_ek["Satuan"],
+                        "Lokasi_List": [],
+                        "Plot_P": 0,
+                        "Plot_D": 0,
+                        "Turun_P": 0,
+                        "Turun_D": 0,
+                    }
+                lot_groups[l_key]["Lokasi_List"].append(item_ek["Lokasi"])
+                lot_groups[l_key]["Plot_P"] += item_ek["Plot_P"]
+                lot_groups[l_key]["Plot_D"] += item_ek["Plot_D"]
+                lot_groups[l_key]["Turun_P"] += item_ek["Turun_P"]
+                lot_groups[l_key]["Turun_D"] += item_ek["Turun_D"]
+
+            for l_key, lg in lot_groups.items():
+                prev_lot_st = saved_lot_actual_map.get(l_key, {})
+                auto_sesuai = (lg["Turun_P"] == lg["Plot_P"]) and (lg["Turun_D"] == lg["Plot_D"])
+                def_lot_ok = prev_lot_st.get("is_aktual", auto_sesuai)
+                def_lot_note = prev_lot_st.get("catatan", "")
+
+                pec_turun_s = f" + {lg['Turun_D']} {lg['Satuan']}" if lg["Turun_D"] > 0 else ""
+                pec_plot_s = f" + {lg['Plot_D']} {lg['Satuan']}" if lg["Plot_D"] > 0 else ""
+                lok_unik_s = ", ".join(sorted(set(lg["Lokasi_List"])))
+
+                with st.container(border=True):
+                    c_ck1, c_ck2 = st.columns([2.6, 1.4])
+                    with c_ck1:
+                        st.markdown(
+                            f"🏷️ **Lot `{lg['Lot Number']}`** — {lg['Nama Produk']}  \n"
+                            f"<span style='font-size:12px;opacity:0.85;'>"
+                            f"Rak: <b>{lok_unik_s}</b> | Turun: <b>{lg['Turun_P']}P{pec_turun_s}</b> "
+                            f"(Plot: {lg['Plot_P']}P{pec_plot_s})"
+                            f"</span>",
+                            unsafe_allow_html=True
+                        )
+                    with c_ck2:
+                        is_aktual = st.checkbox(
+                            "Stok Aktual",
+                            value=bool(def_lot_ok),
+                            key=f"chk_akt_lot_{jk_aktif}_{cust_aktif}_{l_key}"
+                        )
+
+                    cat_lot_akt = ""
+                    if not is_aktual:
+                        st.warning(f"⚠️ Lot `{lg['Lot Number']}` ditandai **TIDAK AKTUAL** (selisih fisik akan dilaporkan ke PPIC & Log).")
+                        cat_lot_akt = st.text_input(
+                            f"Keterangan Selisih Fisik Lot {lg['Lot Number']}:",
+                            value=def_lot_note,
+                            placeholder="Cth: Fisik di rak kurang 1 palet / kemasan rusak",
+                            key=f"note_akt_lot_{jk_aktif}_{cust_aktif}_{l_key}"
+                        )
+
+                    lot_actual_status_map[l_key] = {
+                        "is_aktual": bool(is_aktual),
+                        "catatan": cat_lot_akt.strip()
+                    }
+                    lot_actual_state_to_save[l_key] = {
+                        "is_aktual": bool(is_aktual),
+                        "catatan": cat_lot_akt.strip()
+                    }
+
+            for item_ek in daftar_eksekusi:
+                l_key = f"{item_ek['Part Number']}_{item_ek['Lot Number']}"
+                st_info = lot_actual_status_map.get(l_key, {"is_aktual": True, "catatan": ""})
+                item_ek["Stok_Aktual"] = st_info["is_aktual"]
+                item_ek["Catatan_Aktual"] = st_info["catatan"]
+
+        draft_sig = f"{jk_aktif}|{cust_aktif}|{draft_items_to_save}|{lot_actual_state_to_save}"
         if st.session_state.get("_last_out_draft_sig") != draft_sig:
             core.simpan_draft_outbound(PREFIX_APP, st.session_state.operator, {
                 "jadwal_kirim": jk_aktif,
                 "target_penerima": cust_aktif,
-                "items_state": draft_items_to_save
+                "items_state": draft_items_to_save,
+                "lot_actual_state": lot_actual_state_to_save
             })
             st.session_state["_last_out_draft_sig"] = draft_sig
 
-        st.divider()
         catatan_muat = st.text_input(
             "📝 Catatan Pengiriman / No. Polisi Truk (Opsional):",
             placeholder="Cth: Truk B 9123 KLA / Sopir Pak Hendra",
@@ -339,14 +431,20 @@ elif st.session_state.slide == 2:
 
         tot_turun_p = sum(x['Turun_P'] for x in daftar_eksekusi)
         tot_turun_d = sum(x['Turun_D'] for x in daftar_eksekusi)
+        jml_lot_tidak_aktual = sum(1 for v in lot_actual_status_map.values() if not v["is_aktual"])
 
         if not daftar_eksekusi:
             st.warning("⚠️ Centang minimal 1 lokasi dengan kuantitas > 0 untuk diturunkan ke Staging (S-1).")
         else:
+            status_akt_ringkas = (
+                "✅ Seluruh lot terverifikasi **Stok Aktual**."
+                if jml_lot_tidak_aktual == 0
+                else f"⚠️ Terdapat **{jml_lot_tidak_aktual} lot** ditandai **Tidak Aktual**."
+            )
             st.success(
                 f"📋 **Ringkasan Siap Turun ke Staging (S-1):** **{tot_turun_p} Palet Utuh**"
                 + (f" + **{tot_turun_d} Pecahan**" if tot_turun_d > 0 else "")
-                + f" dari **{len(daftar_eksekusi)} lokasi rak**."
+                + f" dari **{len(daftar_eksekusi)} lokasi rak**.  \n{status_akt_ringkas}"
             )
 
             if st.button("🚚 KONFIRMASI TURUNKAN KE STAGING (S-1)", type="primary", use_container_width=True):
@@ -376,11 +474,17 @@ elif st.session_state.slide == 2:
                             isi_pal, pcs_pec = get_konversi_pcs_item(re_it['Part Number'], re_it['Nama Produk'])
                             tot_pcs_it = (re_it['Turun_P'] * isi_pal) + (re_it['Turun_D'] * pcs_pec)
                             pec_s = f" + {re_it['Turun_D']} {re_it['Satuan']}" if re_it['Turun_D'] > 0 else ""
+                            is_akt_it = bool(re_it.get('Stok_Aktual', True))
+                            cat_akt_it = core.clean_str(re_it.get('Catatan_Aktual', ''))
+                            tag_akt_tele = "✅ Aktual" if is_akt_it else f"⚠️ <b>TIDAK AKTUAL</b>{f' ({core.escape_html(cat_akt_it)})' if cat_akt_it else ''}"
 
                             ket_lg = (
                                 f"Customer: {cust_aktif} ({jk_aktif}) | Op: {st.session_state.operator} | "
-                                f"Turun ke S-1: {re_it['Turun_P']}P{pec_s}"
+                                f"Turun ke S-1: {re_it['Turun_P']}P{pec_s} | "
+                                f"Stok Fisik: {'AKTUAL' if is_akt_it else 'TIDAK AKTUAL'}"
                             )
+                            if cat_akt_it:
+                                ket_lg += f" ({cat_akt_it})"
                             if catatan_muat.strip():
                                 ket_lg += f" | Catatan: {catatan_muat.strip()}"
 
@@ -400,7 +504,7 @@ elif st.session_state.slide == 2:
                             tele_lines.append(
                                 f"• Rak <b>{re_it['Kolom']}-{re_it['Baris']}</b> | "
                                 f"{core.escape_html(re_it['Nama Produk'])} (Lot <code>{core.escape_html(re_it['Lot Number'])}</code>): "
-                                f"<b>{re_it['Turun_P']}P{pec_s}</b>"
+                                f"<b>{re_it['Turun_P']}P{pec_s}</b> [{tag_akt_tele}]"
                             )
 
                         pesan_tele = (
@@ -457,6 +561,14 @@ elif st.session_state.slide == 3:
     items_done = last_sum.get("items", [])
 
     st.success(f"✅ **Barang untuk `{cust_done}` (Jadwal `{jk_done}`) sudah berada di Staging (`S-1`).**")
+
+    items_tidak_aktual = [x for x in items_done if not x.get("Stok_Aktual", True)]
+    if items_tidak_aktual:
+        with st.container(border=True):
+            st.warning("⚠️ **Catatan Verifikasi Stok Tidak Aktual:**")
+            for x_na in items_tidak_aktual:
+                ket_na = f" — *{x_na['Catatan_Aktual']}*" if x_na.get("Catatan_Aktual") else ""
+                st.markdown(f"- Rak **{x_na['Kolom']}-{x_na['Baris']}** | {x_na['Nama Produk']} | Lot `{x_na['Lot Number']}`{ket_na}")
 
     with st.container(border=True):
         st.markdown("#### 🛡️ Lapor Sisa Buffer di Staging (`S-1`) ke Admin PPIC")
