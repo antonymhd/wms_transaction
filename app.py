@@ -2760,7 +2760,7 @@ with tab9:
                 column_config={
                     "Nama Penerima": st.column_config.TextColumn(
                         "Nama Penerima / Customer",
-                        placeholder="Cth: PT Tirta Fresindo Jaya",
+                        help="Cth: PT Tirta Fresindo Jaya",
                         width="large"
                     ),
                     "Kebutuhan (Pcs)": st.column_config.NumberColumn(
@@ -2818,7 +2818,7 @@ with tab9:
                 column_config={
                     "Nama Penerima": st.column_config.TextColumn(
                         "Nama Penerima / Customer",
-                        placeholder="Cth: PT Tirta Fresindo Jaya",
+                        help="Cth: PT Tirta Fresindo Jaya",
                         width="large"
                     ),
                     "Palet Utuh": st.column_config.NumberColumn("Palet Utuh", min_value=0, step=1, format="%d"),
