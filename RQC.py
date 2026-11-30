@@ -1,8 +1,11 @@
+import importlib
 import io
 import re
 import pandas as pd
 import streamlit as st
 import wms_core as core
+
+importlib.reload(core)
 
 st.set_page_config(
     page_title="Release & Approval QC - Rack Navigator",
