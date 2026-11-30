@@ -206,13 +206,40 @@ elif st.session_state.slide == 2:
     st.markdown("### 🚚 2. Turunkan Barang ke Staging (S-1)")
     st.info(f"📅 **Jadwal Kirim:** `{jk_aktif}`  \n🏢 **Target Penerima:** **{cust_aktif}**")
 
+    # Otomatis alihkan plot jika ada lot SKIPPED dari QC
+    hasil_auto_sub = core.sinkronkan_auto_substitusi_jadwal(jk_aktif, cust_aktif, qc_map)
+    if hasil_auto_sub:
+        semua_data = core.get_all_racking_data() or []
+        qc_map = core.get_qc_approval_map() or {}
+        for sub_it in hasil_auto_sub:
+            alasan_txt = f" (Alasan QC: *{sub_it['alasan_skip']}*)" if sub_it.get("alasan_skip") else ""
+            if sub_it["pengganti_list"]:
+                ringkas_pg = ", ".join(
+                    f"Rak {p['Lokasi']} (Lot {p['Lot Number']}: {p['Pallet']}P"
+                    + (f"+{p['Dus']}{p['Satuan']}" if p['Dus'] > 0 else "") + ")"
+                    for p in sub_it["pengganti_list"]
+                )
+                st.info(
+                    f"🔄 **Auto-Substitusi FIFO:** Lot `{sub_it['lot_skip']}` di-SKIP QC{alasan_txt} "
+                    f"dan otomatis dialihkan ke **{ringkas_pg}**."
+                )
+            if sub_it["kurang_utuh"] > 0 or sub_it["kurang_pecahan"] > 0:
+                st.warning(
+                    f"⚠️ Stok bebas tidak mencukupi seluruh penggantian Lot `{sub_it['lot_skip']}`{alasan_txt} "
+                    f"(masih kurang {sub_it['kurang_utuh']} Palet"
+                    + (f" + {sub_it['kurang_pecahan']} Pecahan" if sub_it["kurang_pecahan"] > 0 else "") + ")."
+                )
+
     df_approved, df_blocked = core.scan_plotting_untuk_outbound(semua_data, jk_aktif, cust_aktif, qc_map)
 
     if not df_blocked.empty:
-        with st.expander(f"🔒 {len(df_blocked)} Lokasi/Lot Belum Approved QC / HOLD (Terkunci)", expanded=df_approved.empty):
-            st.caption("Barang di bawah ini TIDAK BOLEH diturunkan sebelum di-approve QC di aplikasi RQC:")
+        with st.expander(f"🔒 {len(df_blocked)} Lokasi/Lot Belum Approved QC / Di-Skip (Terkunci)", expanded=df_approved.empty):
+            st.caption("Barang di bawah ini TIDAK BOLEH diturunkan sebelum berstatus APPROVED QC:")
             for _, rb in df_blocked.iterrows():
-                st_lbl = "⛔ HOLD QC" if rb['QC_Status'] == "HOLD" else "⏳ Menunggu QC"
+                cat_qc_b = core.clean_str(rb.get("QC_Catatan", ""))
+                if " - " in cat_qc_b:
+                    cat_qc_b = cat_qc_b.split(" - ", 1)[1].strip()
+                st_lbl = f"⏭️ SKIPPED QC ({cat_qc_b})" if rb['QC_Status'] == "SKIPPED" else "⏳ Menunggu QC"
                 pec_b = f" + {rb['Dus']} {rb['Satuan']}" if rb['Dus'] > 0 else ""
                 st.markdown(
                     f"- **Rak {rb['Lokasi']}** | {rb['Nama Produk']} | Lot `{rb['Lot Number']}` "
