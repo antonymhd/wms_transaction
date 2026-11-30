@@ -397,6 +397,42 @@ def get_master_konversi(df_master, part_num):
     return isi_pallet, pcs_per_satuan
 
 
+def hitung_kebutuhan_palet_dus(kebutuhan_pcs: int, isi_pallet: int, pcs_per_satuan: int) -> dict:
+    """
+    Mengonversi kebutuhan Pcs menjadi kombinasi Palet Utuh + Dus/Sak
+    dengan pembulatan ke atas ke satuan Dus/Sak terdekat dan rollover otomatis
+    jika jumlah Dus/Sak menyamai kapasitas 1 Palet penuh.
+    """
+    if kebutuhan_pcs <= 0 or isi_pallet <= 0:
+        return {"palet_utuh": 0, "dus_sak": 0, "total_pcs_plot": 0, "selisih_pcs": 0}
+
+    palet_utuh = kebutuhan_pcs // isi_pallet
+    sisa_pcs = kebutuhan_pcs % isi_pallet
+
+    if sisa_pcs > 0:
+        if pcs_per_satuan > 0:
+            dus_sak = int(math.ceil(sisa_pcs / pcs_per_satuan))
+            unit_per_palet = isi_pallet // pcs_per_satuan
+            if unit_per_palet > 0 and dus_sak >= unit_per_palet:
+                palet_utuh += 1
+                dus_sak = 0
+        else:
+            palet_utuh += 1
+            dus_sak = 0
+    else:
+        dus_sak = 0
+
+    total_pcs_plot = (palet_utuh * isi_pallet) + (dus_sak * pcs_per_satuan)
+    selisih_pcs = total_pcs_plot - kebutuhan_pcs
+
+    return {
+        "palet_utuh": int(palet_utuh),
+        "dus_sak": int(dus_sak),
+        "total_pcs_plot": int(total_pcs_plot),
+        "selisih_pcs": int(selisih_pcs),
+    }
+
+
 def hitung_konversi_mutasi_pcs(df_master, part_num, awal_p, awal_d, awal_pcs, sisa_p, sisa_d, sisa_pcs):
     """
     Menghitung selisih keluar berbasis total Pcs lalu memecahnya ke (Pallet, Dus/Sak, Eceran Pcs)
@@ -521,7 +557,8 @@ def scan_stok_bebas_untuk_plotting(semua_data, target_part_num, strict_fifo_shif
     pn_target = clean_str(target_part_num).upper()
     df_free = df_all[
         (df_all['Part Number'].apply(clean_str).str.upper() == pn_target) &
-        (df_all['Jadwal Kirim'] == "")
+        (df_all['Jadwal Kirim'] == "") &
+        (df_all['Target Penerima'] == "")
     ].copy()
 
     if df_free.empty:
@@ -2667,8 +2704,8 @@ with tab8:
 with tab9:
     st.header("📅 Plotting Jadwal Outbound (PPIC)")
     st.caption(
-        "Pilih kategori & item produk serta jumlah kebutuhan (dalam Pcs otomatis dibulatkan ke Palet, atau langsung Palet). "
-        "Sistem mencarikan Lot & lokasi rak secara Strict FIFO (Tanggal & Shift tertua) serta menyertakan pecahan tertua."
+        "Pilih item produk (`PART_NUMBER — Nama Barang`) dan masukkan kebutuhan pengiriman. "
+        "Input Pcs otomatis dibulatkan ke **Palet Utuh + Dus/Sak**, lalu sistem mencarikan Lot & rak secara **Strict FIFO**."
     )
 
     df_master_plot = load_master_produk()
@@ -2676,34 +2713,33 @@ with tab9:
         st.error("❌ Master_Produk.csv tidak ditemukan atau kosong.")
     else:
         df_master_plot = df_master_plot.dropna(subset=['Nama Barang', 'Part Number']).copy()
-        df_master_plot['Kategori'] = df_master_plot['Nama Barang'].apply(set_kategori_produk)
+        df_master_plot['Part_Clean'] = df_master_plot['Part Number'].apply(clean_str).str.upper()
+        df_master_plot['Nama_Clean'] = df_master_plot['Nama Barang'].apply(clean_str)
+        df_master_plot['Display_Option'] = df_master_plot['Part_Clean'] + " — " + df_master_plot['Nama_Clean']
+        df_master_plot = df_master_plot.drop_duplicates(subset=['Part_Clean']).sort_values('Part_Clean').reset_index(drop=True)
+
+        opsi_produk_plot = df_master_plot['Display_Option'].tolist()
+        pilih_opsi_plot = st.selectbox(
+            "1. Pilih Item Produk (Ketik Part Number atau Nama Barang):",
+            options=opsi_produk_plot,
+            key="plot_single_item_sel"
+        )
+
+        row_m_plot = df_master_plot[df_master_plot['Display_Option'] == pilih_opsi_plot].iloc[0]
+        part_plot_clean = row_m_plot['Part_Clean']
+        pilih_item_plot = row_m_plot['Nama_Clean']
+        satuan_plot = get_satuan_kemasan(part_plot_clean)
+        isi_pallet_master, pcs_satuan_master = get_master_konversi(df_master_plot, part_plot_clean)
 
         mode_input_plot = st.radio(
             "Satuan Input Kebutuhan Delivery:",
             [
-                "🔢 Input dalam Pcs (Otomatis Konversi & Bulatkan ke Palet)",
-                "📦 Input Manual Palet & Pecahan"
+                "🔢 Input dalam Pcs (Otomatis Bulatkan ke Palet Utuh + Dus/Sak)",
+                "📦 Input Manual Palet Utuh & Dus/Sak"
             ],
             horizontal=True,
             key="plot_mode_satuan"
         )
-
-        c_pl1, c_pl2 = st.columns([1.2, 2.3])
-        with c_pl1:
-            urutan_kat = ["PREFORM", "CUP NATURAL", "CUP COLOR", "CUP PRINTING", "CAP", "LAINNYA"]
-            kat_tersedia = [k for k in urutan_kat if k in set(df_master_plot['Kategori'].unique())]
-            pilih_kat_plot = st.selectbox("1. Kategori Produk", options=kat_tersedia, key="plot_kat_sel")
-
-        df_sub_kat = df_master_plot[df_master_plot['Kategori'] == pilih_kat_plot].copy()
-        daftar_item_plot = sorted(df_sub_kat['Nama Barang'].apply(clean_str).unique().tolist())
-
-        with c_pl2:
-            pilih_item_plot = st.selectbox("2. Item Produk", options=daftar_item_plot, key="plot_item_sel")
-
-        row_m_plot = df_sub_kat[df_sub_kat['Nama Barang'].apply(clean_str) == pilih_item_plot].iloc[0]
-        part_plot_clean = clean_str(row_m_plot['Part Number']).upper()
-        satuan_plot = get_satuan_kemasan(part_plot_clean)
-        isi_pallet_master, pcs_satuan_master = get_master_konversi(df_master_plot, part_plot_clean)
 
         qty_plot_palet = 0
         qty_plot_dus = 0
@@ -2711,53 +2747,56 @@ with tab9:
         konversi_valid = True
 
         if mode_input_plot.startswith("🔢"):
-            c_pcs1, c_pcs2 = st.columns([1.4, 2.1])
+            c_pcs1, c_pcs2 = st.columns([1.3, 2.2])
             with c_pcs1:
                 qty_plot_pcs = st.number_input(
-                    "3. Kebutuhan Delivery (Pcs)",
+                    "2. Kebutuhan Delivery (Pcs)",
                     min_value=1,
                     value=max(isi_pallet_master, 1000),
-                    step=500,
+                    step=100,
                     key="plot_qty_pcs"
                 )
             with c_pcs2:
                 if isi_pallet_master > 0:
-                    palet_desimal = qty_plot_pcs / isi_pallet_master
-                    qty_plot_palet = int(math.ceil(palet_desimal))
-                    total_pcs_bulat = qty_plot_palet * isi_pallet_master
-                    selisih_pcs = total_pcs_bulat - qty_plot_pcs
+                    hasil_konv = hitung_kebutuhan_palet_dus(int(qty_plot_pcs), isi_pallet_master, pcs_satuan_master)
+                    qty_plot_palet = hasil_konv['palet_utuh']
+                    qty_plot_dus = hasil_konv['dus_sak']
+                    total_pcs_bulat = hasil_konv['total_pcs_plot']
+                    selisih_pcs = hasil_konv['selisih_pcs']
+
+                    satuan_info_str = f" | `1 {satuan_plot} = {pcs_satuan_master:,} pcs`" if pcs_satuan_master > 0 else ""
+                    pecahan_str = f" + **{qty_plot_dus} {satuan_plot}**" if qty_plot_dus > 0 else ""
                     st.info(
-                        f"📐 **Standar Master (`{part_plot_clean}`):** `1 Palet = {isi_pallet_master:,} pcs`"
-                        + (f" (`1 {satuan_plot} = {pcs_satuan_master:,} pcs`)" if pcs_satuan_master > 0 else "")
-                        + f"\n\n🔄 **{qty_plot_pcs:,} pcs** = `{palet_desimal:.2f} palet` ➔ Dibulatkan ke atas menjadi **{qty_plot_palet} Palet** "
+                        f"📐 **Master (`{part_plot_clean}`):** `1 Palet = {isi_pallet_master:,} pcs`{satuan_info_str}\n\n"
+                        f"🔄 **{qty_plot_pcs:,} pcs** ➔ Dibulatkan menjadi **{qty_plot_palet} Palet Utuh**{pecahan_str} "
                         f"(`{total_pcs_bulat:,} pcs`, cadangan pembulatan `+{selisih_pcs:,} pcs`)"
                     )
                 else:
                     konversi_valid = False
                     st.error(
                         f"❌ Data `Isi 1 Pallet (pcs)` untuk `{part_plot_clean}` belum terisi di `Master_Produk.csv`. "
-                        f"Gunakan mode input Palet manual."
+                        f"Gunakan mode input manual."
                     )
         else:
             c_man1, c_man2 = st.columns(2)
             with c_man1:
-                qty_plot_palet = st.number_input("3. Kebutuhan Palet", min_value=0, value=1, step=1, key="plot_qty_p")
+                qty_plot_palet = st.number_input("2. Kebutuhan Palet Utuh", min_value=0, value=1, step=1, key="plot_qty_p")
             with c_man2:
-                qty_plot_dus = st.number_input(f"4. Pecahan ({satuan_plot})", min_value=0, value=0, step=1, key="plot_qty_d")
+                qty_plot_dus = st.number_input(f"3. Kebutuhan Pecahan ({satuan_plot})", min_value=0, value=0, step=1, key="plot_qty_d")
 
         c_opt_pl1, c_opt_pl2 = st.columns(2)
         with c_opt_pl1:
             pakai_buffer_1 = st.checkbox(
-                "🛡️ Tambahkan Buffer Antisipasi +1 Palet",
+                "🛡️ Tambahkan Buffer Antisipasi +1 Palet Utuh",
                 value=True,
                 help="Direkomendasikan agar operator forklift tidak kekurangan stok di lorong.",
                 key="plot_chk_buffer"
             )
         with c_opt_pl2:
             ikut_pecahan_fifo = st.checkbox(
-                "🧹 Otomatis ikut sertakan slot pecahan tertua (FIFO)",
+                "🧹 Prioritaskan slot pecahan tertua (FIFO) di rak",
                 value=True,
-                help="Menyertakan sisa pecahan dus/sak tertua agar tidak tertinggal menjadi stok mati di rak.",
+                help="Menyerap sisa pecahan dus/sak tertua agar tidak tertinggal menjadi stok mati di rak.",
                 key="plot_chk_pecahan_fifo"
             )
 
@@ -2776,25 +2815,47 @@ with tab9:
             if df_kandidat.empty:
                 st.warning(f"⚠️ Tidak ditemukan stok bebas (belum ter-plot) untuk **{pilih_item_plot}** (`{part_plot_clean}`) di rak A–G.")
             else:
-                target_p_total = int(qty_plot_palet) + (1 if pakai_buffer_1 and qty_plot_palet > 0 else 0)
+                target_p_total = int(qty_plot_palet) + (1 if pakai_buffer_1 and (qty_plot_palet > 0 or qty_plot_dus > 0) else 0)
                 target_d_total = int(qty_plot_dus)
 
                 auto_pecahan_map = {}
                 total_pcs_dari_pecahan = 0
+                total_dus_dari_pecahan = 0
+
                 if ikut_pecahan_fifo:
                     for idx_r, r_k in df_kandidat.iterrows():
-                        if mode_input_plot.startswith("🔢") and total_pcs_dari_pecahan >= int(qty_plot_pcs):
-                            break
                         avail_d = safe_int(r_k['Stok Dus/Sak'])
-                        if avail_d > 0:
+                        if avail_d <= 0:
+                            continue
+                        if mode_input_plot.startswith("🔢"):
+                            if total_pcs_dari_pecahan >= int(qty_plot_pcs):
+                                break
                             auto_pecahan_map[idx_r] = avail_d
+                            total_dus_dari_pecahan += avail_d
                             if pcs_satuan_master > 0:
                                 total_pcs_dari_pecahan += avail_d * pcs_satuan_master
+                        else:
+                            if target_d_total > 0 and total_dus_dari_pecahan < target_d_total:
+                                auto_pecahan_map[idx_r] = avail_d
+                                total_dus_dari_pecahan += avail_d
+                            elif target_d_total == 0:
+                                auto_pecahan_map[idx_r] = avail_d
+                                total_dus_dari_pecahan += avail_d
 
+                # Hitung ulang kebutuhan palet & dus sisa jika ada slot pecahan tertua yang ikut diserap
                 if mode_input_plot.startswith("🔢") and isi_pallet_master > 0 and ikut_pecahan_fifo and total_pcs_dari_pecahan > 0:
                     sisa_pcs_setelah_pecahan = max(0, int(qty_plot_pcs) - total_pcs_dari_pecahan)
-                    palet_utuh_efektif = int(math.ceil(sisa_pcs_setelah_pecahan / isi_pallet_master)) if sisa_pcs_setelah_pecahan > 0 else 0
-                    target_p_total = palet_utuh_efektif + (1 if pakai_buffer_1 and (palet_utuh_efektif > 0 or total_pcs_dari_pecahan > 0) else 0)
+                    if sisa_pcs_setelah_pecahan > 0:
+                        konv_sisa = hitung_kebutuhan_palet_dus(sisa_pcs_setelah_pecahan, isi_pallet_master, pcs_satuan_master)
+                        p_sisa_need = konv_sisa['palet_utuh']
+                        d_sisa_need = konv_sisa['dus_sak']
+                    else:
+                        p_sisa_need = 0
+                        d_sisa_need = 0
+                    target_p_total = p_sisa_need + (1 if pakai_buffer_1 else 0)
+                    target_d_total = d_sisa_need
+                elif not mode_input_plot.startswith("🔢") and ikut_pecahan_fifo and total_dus_dari_pecahan > 0:
+                    target_d_total = max(0, target_d_total - total_dus_dari_pecahan)
 
                 sisa_p_need = target_p_total
                 sisa_d_need = target_d_total
@@ -2816,13 +2877,23 @@ with tab9:
                     plot_p_list.append(take_p)
                     plot_d_list.append(take_d)
 
+                # Jika masih ada kebutuhan dus/sak sisa tetapi tidak ada slot pecahan tersisa di rak,
+                # naikkan 1 palet utuh dari kandidat FIFO berikutnya agar kebutuhan tetap terpenuhi.
+                if sisa_d_need > 0:
+                    for idx_r, r_k in df_kandidat.iterrows():
+                        avail_p = safe_int(r_k['Stok Utuh'])
+                        if plot_p_list[idx_r] < avail_p:
+                            plot_p_list[idx_r] += 1
+                            sisa_d_need = 0
+                            break
+
                 col_plot_satuan = f'Plot {satuan_plot.title()}'
                 df_kandidat['Plot Utuh'] = plot_p_list
                 df_kandidat[col_plot_satuan] = plot_d_list
                 df_kandidat = evaluasi_akses_dinamis_plot(df_kandidat, all_rak_records, part_plot_clean, col_plot_satuan)
 
                 st.divider()
-                st.markdown(f"**5. Hasil Kandidat Lot & Lokasi Rak untuk `{pilih_item_plot}` (`{part_plot_clean}`)**")
+                st.markdown(f"**3. Hasil Kandidat Lot & Lokasi Rak untuk `{part_plot_clean} — {pilih_item_plot}`**")
 
                 tot_plot_p_prev = int(df_kandidat['Plot Utuh'].sum())
                 tot_plot_d_prev = int(df_kandidat[col_plot_satuan].sum())
@@ -2867,7 +2938,7 @@ with tab9:
                     key=f"editor_plotting_{part_plot_clean}_{target_p_total}_{target_d_total}_{ikut_pecahan_fifo}"
                 )
 
-                st.markdown("**6. Tetapkan Jadwal Kirim & Target Penerima (Customer)**")
+                st.markdown("**4. Tetapkan Jadwal Kirim & Target Penerima (Customer)**")
                 c_dst1, c_dst2 = st.columns([1.2, 2.3])
                 with c_dst1:
                     tgl_kirim_input = st.date_input(
@@ -2976,6 +3047,7 @@ with tab9:
 
                                         tot_pl_p = sum(x['Plot_P'] for x in alokasi_valid)
                                         tot_pl_d = sum(x['Plot_D'] for x in alokasi_valid)
+                                        tot_pl_pcs = ((tot_pl_p * isi_pallet_master) + (tot_pl_d * pcs_satuan_master)) if isi_pallet_master > 0 else 0
                                         ringkas_lok = ", ".join(
                                             f"{x['Lokasi']} ({x['Lot']}: {x['Plot_P']}P"
                                             + (f"+{x['Plot_D']}{satuan_plot}" if x['Plot_D'] > 0 else "")
@@ -2991,7 +3063,8 @@ with tab9:
                                             tot_pl_p, tot_pl_d, 0,
                                             keterangan=det_pl,
                                             tujuan_kategori=f"PLOT: {cust_clean} ({tgl_kirim_str})",
-                                            detail_sistem=det_pl
+                                            detail_sistem=det_pl,
+                                            total_pcs=tot_pl_pcs
                                         )
                                         clear_all_rak_caches()
                                         st.session_state['plot_search_ready'] = False
@@ -3079,6 +3152,7 @@ with tab9:
                                             and clean_str(slot.get('Target Penerima')) == clean_str(rc['Target Penerima'])):
                                         slot['Jadwal Kirim'] = ""
                                         slot['Target Penerima'] = ""
+                                        slot['Approval QC'] = ""
 
                             for k_u in kol_batal:
                                 save_kolom_to_supabase(k_u, work_b[k_u], expected_version=ver_b[k_u])
