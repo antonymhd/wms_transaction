@@ -31,6 +31,24 @@ def get_waktu_jkt_str():
     return core.get_waktu_jkt().strftime("%d-%m-%Y %H:%M WIB")
 
 
+def format_peruntukan_pool(selected_list: list, all_pool_list: list) -> str:
+    if not all_pool_list or not selected_list:
+        return ""
+    if len(selected_list) == len(all_pool_list):
+        return f"Semua Pool ({', '.join(all_pool_list)})"
+    return f"Khusus {', '.join(selected_list)}"
+
+
+def parse_default_selected_pool(peruntukan_saved: str, all_pool_list: list) -> list:
+    if not all_pool_list:
+        return []
+    p_clean = core.clean_str(peruntukan_saved)
+    if not p_clean or p_clean.lower().startswith("semua"):
+        return list(all_pool_list)
+    matched = [p for p in all_pool_list if p.lower() in p_clean.lower()]
+    return matched if matched else list(all_pool_list)
+
+
 # ==========================================================
 # INISIALISASI SESSION STATE
 # ==========================================================
@@ -132,7 +150,7 @@ else:
     df_plotted = pd.DataFrame()
 
 # ==========================================================
-# SLIDE 1: PILIH JADWAL KIRIM & TARGET PENERIMA (CUSTOMER)
+# SLIDE 1: PILIH JADWAL KIRIM & TARGET PENERIMA (CUSTOMER / POOL)
 # ==========================================================
 if st.session_state.slide == 1:
     c_top1, c_top2 = st.columns([2.5, 1])
@@ -210,11 +228,13 @@ if st.session_state.slide == 1:
                     st.rerun()
 
 # ==========================================================
-# SLIDE 2: APPROVAL QC PER LOT UNTUK CUSTOMER TERPILIH
+# SLIDE 2: APPROVAL QC PER LOT UNTUK CUSTOMER / POOL TERPILIH
 # ==========================================================
 elif st.session_state.slide == 2:
     jk_aktif = st.session_state.qc_jadwal_pilih
     cust_aktif = st.session_state.qc_customer_pilih
+    pool_recipients = core.parse_pool_recipients(cust_aktif)
+    is_pool_mode = len(pool_recipients) >= 2
 
     c_nav1, c_nav2 = st.columns([1.2, 1])
     with c_nav1:
@@ -228,6 +248,12 @@ elif st.session_state.slide == 2:
 
     st.markdown("### 🔬 Verifikasi & Release QC")
     st.info(f"📅 **Jadwal Kirim:** `{jk_aktif}`  \n🏢 **Target Penerima:** **{cust_aktif}**")
+
+    if is_pool_mode:
+        st.caption(
+            f"🔀 **Mode Pengiriman Pool ({len(pool_recipients)} Penerima):** `{', '.join(pool_recipients)}`. "
+            "Tentukan peruntukan penerima & syarat khusus release (jika ada) pada setiap lot sebelum Approve."
+        )
 
     df_target = df_plotted[
         (df_plotted["Jadwal Kirim"] == jk_aktif) &
@@ -251,16 +277,7 @@ elif st.session_state.slide == 2:
             raw_qc_vals = [q for q in grp["Approval QC"].unique() if q]
             raw_qc_str = raw_qc_vals[0] if raw_qc_vals else ""
 
-            if raw_qc_str.upper().startswith("APPROVED"):
-                st_qc = "APPROVED"
-            elif raw_qc_str.upper().startswith("SKIPPED"):
-                st_qc = "SKIPPED"
-            else:
-                st_qc = "PENDING"
-
-            cat_extract = ""
-            if " - " in raw_qc_str:
-                cat_extract = raw_qc_str.split(" - ", 1)[1].strip()
+            parsed_qc = core.parse_qc_detail_label(raw_qc_str)
 
             daftar_grup.append({
                 "Part Number": pn_str,
@@ -271,9 +288,10 @@ elif st.session_state.slide == 2:
                 "Pecahan": jml_d,
                 "Satuan": core.get_satuan_kemasan(pn_str),
                 "Lokasi": ", ".join(lokasi_list),
-                "Status_QC": st_qc,
+                "Status_QC": parsed_qc["status"],
+                "Peruntukan_QC": parsed_qc["peruntukan"],
                 "Raw_QC": raw_qc_str,
-                "Catatan_QC": cat_extract
+                "Catatan_QC": parsed_qc["catatan"]
             })
 
         df_grup_qc = pd.DataFrame(daftar_grup).sort_values(
@@ -286,50 +304,72 @@ elif st.session_state.slide == 2:
         if not df_pending_only.empty:
             with st.container(border=True):
                 st.markdown(f"⚡ **Approval Cepat ({len(df_pending_only)} Lot Menunggu QC)**")
+
+                peruntukan_massal_str = ""
+                sel_pool_massal = list(pool_recipients)
+                if is_pool_mode:
+                    sel_pool_massal = st.multiselect(
+                        "🎯 Peruntukan Penerima (Massal):",
+                        options=pool_recipients,
+                        default=pool_recipients,
+                        key="pool_massal_sel"
+                    )
+                    peruntukan_massal_str = format_peruntukan_pool(sel_pool_massal, pool_recipients)
+
                 cat_massal = st.text_input(
-                    "Catatan Approval Massal (Opsional):",
-                    placeholder="Cth: CoA & Dimensi OK untuk pengiriman",
+                    "📋 Syarat Khusus / Catatan Release Massal (Opsional):",
+                    placeholder="Cth: CoA & Dimensi OK untuk semua penerima / Wajib pisah palet atas",
                     key="cat_qc_massal"
                 )
                 if st.button(f"✅ APPROVE SEMUA LOT PENDING ({len(df_pending_only)} LOT)", type="primary", use_container_width=True):
-                    with st.spinner("Menyimpan Approval QC untuk seluruh lot pending..."):
-                        ringkas_tele = []
-                        for _, rp in df_pending_only.iterrows():
-                            core.update_qc_slot_terplot(
-                                jk_aktif, cust_aktif,
-                                rp["Part Number"], rp["Lot Number"],
-                                "APPROVED", st.session_state.operator, cat_massal
+                    if is_pool_mode and not sel_pool_massal:
+                        st.error("⚠️ Pilih minimal 1 penerima pool untuk Approval Massal!")
+                    else:
+                        with st.spinner("Menyimpan Approval QC untuk seluruh lot pending..."):
+                            ringkas_tele = []
+                            for _, rp in df_pending_only.iterrows():
+                                core.update_qc_slot_terplot(
+                                    jk_aktif, cust_aktif,
+                                    rp["Part Number"], rp["Lot Number"],
+                                    "APPROVED", st.session_state.operator,
+                                    catatan_qc=cat_massal,
+                                    peruntukan_qc=peruntukan_massal_str
+                                )
+                                pec_t = f" + {rp['Pecahan']} {rp['Satuan']}" if rp["Pecahan"] > 0 else ""
+                                ket_lg = f"Customer: {cust_aktif} ({jk_aktif}) | QC: {st.session_state.operator} | Rak: {rp['Lokasi']}"
+                                if peruntukan_massal_str:
+                                    ket_lg += f" | Untuk: {peruntukan_massal_str}"
+                                if cat_massal.strip():
+                                    ket_lg += f" | Syarat/Catatan: {cat_massal.strip()}"
+                                core.catat_log_mutasi(
+                                    "APPROVAL QC (APPROVED)", rp["Lokasi"], "LOT",
+                                    rp["Nama Produk"], rp["Part Number"], rp["Lot Number"],
+                                    rp["Pallet"], rp["Pecahan"], 0, ket_lg
+                                )
+                                tag_u_tele = f" [{core.escape_html(peruntukan_massal_str)}]" if peruntukan_massal_str else ""
+                                ringkas_tele.append(
+                                    f"• <code>{core.escape_html(rp['Lot Number'])}</code> — {core.escape_html(rp['Nama Produk'])} "
+                                    f"({rp['Pallet']}P{pec_t} | Rak {core.escape_html(rp['Lokasi'])}){tag_u_tele}"
+                                )
+
+                            pesan_tele = (
+                                f"✅ <b>BULK APPROVAL QC (RELEASE) - RACK NAVIGATOR</b>\n"
+                                f"━━━━━━━━━━━━━━━━━━\n"
+                                f"📅 <b>Jadwal Kirim:</b> {core.escape_html(jk_aktif)}\n"
+                                f"🏢 <b>Customer:</b> {core.escape_html(cust_aktif)}\n"
+                                f"🔬 <b>Petugas QC:</b> {core.escape_html(st.session_state.operator)}\n"
+                                f"🟢 <b>Status:</b> <b>APPROVED ({len(df_pending_only)} LOT SIAP TURUN)</b>\n"
                             )
-                            pec_t = f" + {rp['Pecahan']} {rp['Satuan']}" if rp["Pecahan"] > 0 else ""
-                            ket_lg = f"Customer: {cust_aktif} ({jk_aktif}) | QC: {st.session_state.operator} | Rak: {rp['Lokasi']}"
+                            if peruntukan_massal_str:
+                                pesan_tele += f"🎯 <b>Peruntukan:</b> <b>{core.escape_html(peruntukan_massal_str)}</b>\n"
+                            pesan_tele += "📋 <b>Rincian:</b>\n" + "\n".join(ringkas_tele) + "\n"
                             if cat_massal.strip():
-                                ket_lg += f" | Catatan: {cat_massal.strip()}"
-                            core.catat_log_mutasi(
-                                "APPROVAL QC (APPROVED)", rp["Lokasi"], "LOT",
-                                rp["Nama Produk"], rp["Part Number"], rp["Lot Number"],
-                                rp["Pallet"], rp["Pecahan"], 0, ket_lg
-                            )
-                            ringkas_tele.append(
-                                f"• <code>{core.escape_html(rp['Lot Number'])}</code> — {core.escape_html(rp['Nama Produk'])} "
-                                f"({rp['Pallet']}P{pec_t} | Rak {core.escape_html(rp['Lokasi'])})"
-                            )
+                                pesan_tele += f"📝 <b>Syarat Khusus QC:</b> <i>{core.escape_html(cat_massal.strip())}</i>\n"
+                            core.kirim_notif_telegram(pesan_tele)
 
-                        pesan_tele = (
-                            f"✅ <b>BULK APPROVAL QC (RELEASE) - RACK NAVIGATOR</b>\n"
-                            f"━━━━━━━━━━━━━━━━━━\n"
-                            f"📅 <b>Jadwal Kirim:</b> {core.escape_html(jk_aktif)}\n"
-                            f"🏢 <b>Customer:</b> {core.escape_html(cust_aktif)}\n"
-                            f"🔬 <b>Petugas QC:</b> {core.escape_html(st.session_state.operator)}\n"
-                            f"🟢 <b>Status:</b> <b>APPROVED ({len(df_pending_only)} LOT SIAP TURUN)</b>\n"
-                            f"📋 <b>Rincian:</b>\n" + "\n".join(ringkas_tele) + "\n"
-                        )
-                        if cat_massal.strip():
-                            pesan_tele += f"📝 <b>Catatan:</b> <i>{core.escape_html(cat_massal.strip())}</i>\n"
-                        core.kirim_notif_telegram(pesan_tele)
-
-                        reset_qc_cache()
-                        st.toast(f"Semua {len(df_pending_only)} Lot APPROVED untuk {cust_aktif}!", icon="✅")
-                        st.rerun()
+                            reset_qc_cache()
+                            st.toast(f"Semua {len(df_pending_only)} Lot APPROVED untuk {cust_aktif}!", icon="✅")
+                            st.rerun()
 
         st.divider()
         st.markdown("**Daftar Lot Ter-plot (Urutan Strict FIFO):**")
@@ -358,49 +398,85 @@ elif st.session_state.slide == 2:
                 st.markdown(f"📦 **{core.format_nama_warna_bold(nama_now)}** (`{pn_now}`)", unsafe_allow_html=True)
                 st.markdown(f"📊 **Qty Plot:** {r['Pallet']} Palet{pec_txt}  |  📍 **Lokasi Rak:** `{r['Lokasi']}`")
 
+                if r["Peruntukan_QC"]:
+                    st.markdown(f"🎯 **Peruntukan Terpilih:** `{r['Peruntukan_QC']}`")
+                if r["Catatan_QC"]:
+                    lbl_cat = "Syarat Khusus Release" if st_qc == "APPROVED" else "Catatan / Alasan QC"
+                    st.markdown(f"📋 **{lbl_cat}:** *{r['Catatan_QC']}*")
                 if r["Raw_QC"]:
-                    st.caption(f"Status Tercatat: **{r['Raw_QC']}**")
+                    st.caption(f"Log Status: {r['Raw_QC']}")
+
+                # Pilihan Penerima jika Mode Pool (misal TRMS A / TRMS B / Semua)
+                peruntukan_lot_str = ""
+                sel_pool_lot = list(pool_recipients)
+                if is_pool_mode:
+                    def_sel_pool = parse_default_selected_pool(r["Peruntukan_QC"], pool_recipients)
+                    sel_pool_lot = st.multiselect(
+                        "🎯 Peruntukan Penerima Lot Ini (Boleh 1 tujuan atau semua):",
+                        options=pool_recipients,
+                        default=def_sel_pool,
+                        key=f"pool_sel_{jk_aktif}_{cust_aktif}_{pn_now}_{lot_now}_{idx}"
+                    )
+                    peruntukan_lot_str = format_peruntukan_pool(sel_pool_lot, pool_recipients)
+
+                wajib_syarat_approve = st.checkbox(
+                    "⚠️ Lot ini memiliki syarat khusus saat muat/kirim (Wajib isi keterangan di bawah)",
+                    value=bool(st_qc == "APPROVED" and r["Catatan_QC"]),
+                    key=f"chk_syarat_{jk_aktif}_{cust_aktif}_{pn_now}_{lot_now}_{idx}"
+                )
 
                 cat_input = st.text_input(
-                    "Catatan / Alasan QC (Wajib diisi jika SKIP):",
+                    "📋 Syarat Khusus Release (jika Approve) / Alasan Wajib (jika SKIP):",
                     value=r["Catatan_QC"],
-                    placeholder="Wajib diisi jika SKIP (Cth: Uji lab belum selesai / Spec customer beda)",
+                    placeholder="Cth Approve: Pisahkan palet atas / Wajib CoA | Wajib diisi jika SKIP",
                     key=f"note_qc_{jk_aktif}_{cust_aktif}_{pn_now}_{lot_now}_{idx}"
                 )
 
                 c_b1, c_b2, c_b3 = st.columns([1.6, 1.4, 1.1])
                 with c_b1:
                     if st.button("✅ APPROVE", type="primary", use_container_width=True, key=f"app_btn_{pn_now}_{lot_now}_{idx}"):
-                        with st.spinner("Menyimpan approval QC..."):
-                            core.update_qc_slot_terplot(
-                                jk_aktif, cust_aktif, pn_now, lot_now,
-                                "APPROVED", st.session_state.operator, cat_input
-                            )
-                            ket_log = f"Customer: {cust_aktif} ({jk_aktif}) | QC: {st.session_state.operator} | Rak: {r['Lokasi']}"
-                            if cat_input.strip():
-                                ket_log += f" | Catatan: {cat_input.strip()}"
-                            core.catat_log_mutasi(
-                                "APPROVAL QC (APPROVED)", r["Lokasi"], "LOT",
-                                nama_now, pn_now, lot_now, r["Pallet"], r["Pecahan"], 0, ket_log
-                            )
-                            pesan_tele = (
-                                f"✅ <b>APPROVAL QC (RELEASE) - RACK NAVIGATOR</b>\n"
-                                f"━━━━━━━━━━━━━━━━━━\n"
-                                f"📅 <b>Jadwal Kirim:</b> {core.escape_html(jk_aktif)}\n"
-                                f"🏢 <b>Customer:</b> {core.escape_html(cust_aktif)}\n"
-                                f"📦 <b>Item:</b> {core.escape_html(nama_now)}\n"
-                                f"🏷️ <b>Lot:</b> <code>{core.escape_html(lot_now)}</code>\n"
-                                f"📊 <b>Qty Plot:</b> {r['Pallet']} Palet{pec_txt} (Rak: {core.escape_html(r['Lokasi'])})\n"
-                                f"🟢 <b>Status:</b> <b>APPROVED (BOLEH OUTBOUND)</b>\n"
-                                f"🔬 <b>Petugas QC:</b> {core.escape_html(st.session_state.operator)}\n"
-                            )
-                            if cat_input.strip():
-                                pesan_tele += f"📝 <b>Keterangan:</b> <i>{core.escape_html(cat_input.strip())}</i>\n"
-                            core.kirim_notif_telegram(pesan_tele)
+                        cat_clean_app = cat_input.strip()
+                        if is_pool_mode and not sel_pool_lot:
+                            st.error("⚠️ Pilih minimal 1 penerima pool untuk lot ini sebelum Approve!")
+                        elif wajib_syarat_approve and not cat_clean_app:
+                            st.error("⚠️ Anda mencentang 'Syarat khusus', silakan isi keterangannya terlebih dahulu!")
+                        else:
+                            with st.spinner("Menyimpan approval QC..."):
+                                core.update_qc_slot_terplot(
+                                    jk_aktif, cust_aktif, pn_now, lot_now,
+                                    "APPROVED", st.session_state.operator,
+                                    catatan_qc=cat_clean_app,
+                                    peruntukan_qc=peruntukan_lot_str
+                                )
+                                ket_log = f"Customer: {cust_aktif} ({jk_aktif}) | QC: {st.session_state.operator} | Rak: {r['Lokasi']}"
+                                if peruntukan_lot_str:
+                                    ket_log += f" | Untuk: {peruntukan_lot_str}"
+                                if cat_clean_app:
+                                    ket_log += f" | Syarat/Catatan: {cat_clean_app}"
+                                core.catat_log_mutasi(
+                                    "APPROVAL QC (APPROVED)", r["Lokasi"], "LOT",
+                                    nama_now, pn_now, lot_now, r["Pallet"], r["Pecahan"], 0, ket_log
+                                )
+                                pesan_tele = (
+                                    f"✅ <b>APPROVAL QC (RELEASE) - RACK NAVIGATOR</b>\n"
+                                    f"━━━━━━━━━━━━━━━━━━\n"
+                                    f"📅 <b>Jadwal Kirim:</b> {core.escape_html(jk_aktif)}\n"
+                                    f"🏢 <b>Customer:</b> {core.escape_html(cust_aktif)}\n"
+                                    f"📦 <b>Item:</b> {core.escape_html(nama_now)}\n"
+                                    f"🏷️ <b>Lot:</b> <code>{core.escape_html(lot_now)}</code>\n"
+                                    f"📊 <b>Qty Plot:</b> {r['Pallet']} Palet{pec_txt} (Rak: {core.escape_html(r['Lokasi'])})\n"
+                                    f"🟢 <b>Status:</b> <b>APPROVED (BOLEH OUTBOUND)</b>\n"
+                                )
+                                if peruntukan_lot_str:
+                                    pesan_tele += f"🎯 <b>Peruntukan:</b> <b>{core.escape_html(peruntukan_lot_str)}</b>\n"
+                                pesan_tele += f"🔬 <b>Petugas QC:</b> {core.escape_html(st.session_state.operator)}\n"
+                                if cat_clean_app:
+                                    pesan_tele += f"📝 <b>Syarat Khusus QC:</b> <i>{core.escape_html(cat_clean_app)}</i>\n"
+                                core.kirim_notif_telegram(pesan_tele)
 
-                            reset_qc_cache()
-                            st.toast(f"Lot {lot_now} APPROVED!", icon="✅")
-                            st.rerun()
+                                reset_qc_cache()
+                                st.toast(f"Lot {lot_now} APPROVED!", icon="✅")
+                                st.rerun()
 
                 with c_b2:
                     if st.button("⏭️ SKIP", use_container_width=True, key=f"skip_btn_{pn_now}_{lot_now}_{idx}"):
@@ -411,7 +487,9 @@ elif st.session_state.slide == 2:
                             with st.spinner("Menyimpan status SKIP & mengalihkan plot ke FIFO berikutnya..."):
                                 core.update_qc_slot_terplot(
                                     jk_aktif, cust_aktif, pn_now, lot_now,
-                                    "SKIPPED", st.session_state.operator, alasan_skip_clean
+                                    "SKIPPED", st.session_state.operator,
+                                    catatan_qc=alasan_skip_clean,
+                                    peruntukan_qc=""
                                 )
                                 sub_res = core.auto_substitusi_fifo_skip(
                                     jk_aktif, cust_aktif, pn_now, lot_now, alasan_skip=alasan_skip_clean
@@ -479,7 +557,7 @@ elif st.session_state.slide == 2:
                         if st.button("🔄 Reset", use_container_width=True, key=f"rst_btn_{pn_now}_{lot_now}_{idx}"):
                             core.update_qc_slot_terplot(
                                 jk_aktif, cust_aktif, pn_now, lot_now,
-                                "PENDING", st.session_state.operator, ""
+                                "PENDING", st.session_state.operator, "", ""
                             )
                             reset_qc_cache()
                             st.toast(f"Status QC Lot {lot_now} direset.", icon="🔄")
@@ -491,12 +569,14 @@ elif st.session_state.slide == 2:
         st.caption(f"Jadwal Kirim: **{jk_aktif}** | Customer: **{cust_aktif}** | Dicetak: {get_waktu_jkt_str()}")
 
         df_rekap_view = df_grup_qc[[
-            "Lokasi", "Part Number", "Nama Produk", "Lot Number", "Pallet", "Pecahan", "Status_QC", "Catatan_QC"
+            "Lokasi", "Part Number", "Nama Produk", "Lot Number", "Pallet", "Pecahan",
+            "Status_QC", "Peruntukan_QC", "Catatan_QC"
         ]].rename(columns={
             "Pallet": "Palet Utuh",
             "Pecahan": "Pecahan (Dus/Sak)",
             "Status_QC": "Status QC",
-            "Catatan_QC": "Catatan / Alasan QC"
+            "Peruntukan_QC": "Peruntukan Penerima",
+            "Catatan_QC": "Syarat Khusus / Alasan QC"
         })
         st.dataframe(df_rekap_view, hide_index=True, use_container_width=True)
 
