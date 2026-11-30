@@ -16,7 +16,7 @@ from supabase import Client, create_client
 # 1. KONSTANTA, ZONA KHUSUS, FILTER WIP & KONEKSI SUPABASE
 # ==========================================================
 NAMA_DATABASE = "uji_coba_rak"
-DB_RAK = NAMA_DATABASE  # Alias kompatibilitas untuk RQC.py
+DB_RAK = NAMA_DATABASE
 DB_LOG_MUTASI = "log_mutasi_rak"
 DB_UNDO_STATE = "wms_undo_state"
 DB_DRAFT_INBOUND = "wms_inbound_drafts"
@@ -903,7 +903,7 @@ def cari_lokasi_stok_outbound_qc(semua_data, target_item, qc_map):
 
 
 def scan_plotting_untuk_outbound(semua_data, jadwal_kirim, target_penerima, qc_map=None):
-    """Memindai slot rak (A-G) yang ter-plot PPIC untuk (jadwal_kirim, target_penerima)."""
+    """Memindai slot rak (A-G) yang ter-plot PPIC & memisahkan lot APPROVED QC dalam urutan Strict FIFO."""
     if not semua_data:
         return pd.DataFrame(), pd.DataFrame()
 
@@ -997,8 +997,8 @@ def scan_plotting_untuk_outbound(semua_data, jadwal_kirim, target_penerima, qc_m
         )
 
     df_res = pd.DataFrame(rekap_rows).sort_values(
-        by=["FIFO_Key", "Part Number", "Kolom", "Baris", "Lot Number"],
-        ascending=[True, True, True, True, True],
+        by=["FIFO_Key", "Part Number", "AksesRank", "Kolom", "Baris", "Lot Number"],
+        ascending=[True, True, True, True, True, True],
     ).reset_index(drop=True)
 
     return (
@@ -1541,6 +1541,10 @@ def proses_turun_plotting_ke_staging_multi(
     transaction, doc_refs_asal_dict, doc_ref_staging,
     item_turun_list, jadwal_kirim, target_penerima, operator_name, catatan_umum: str = ""
 ):
+    """
+    Memindahkan item ter-plot & Approved QC dari rak (A-G) ke Staging (S-1) secara Strict FIFO,
+    mendukung pengambilan pecahan parsial serta status verifikasi stok aktual per lot.
+    """
     jk_target = clean_str(jadwal_kirim)
     tp_target = clean_str(target_penerima)
 
@@ -1576,6 +1580,8 @@ def proses_turun_plotting_ke_staging_multi(
         satuan = clean_str(it["Satuan"])
         turun_p = int(it["Turun_P"])
         turun_d = int(it["Turun_D"])
+        stok_aktual_ok = bool(it.get("Stok_Aktual", True))
+        catatan_aktual = clean_str(it.get("Catatan_Aktual", ""))
         dari_belakang = "BELAKANG" in clean_str(it.get("AksesPintu", "")).upper()
 
         if turun_p <= 0 and turun_d <= 0:
@@ -1604,8 +1610,9 @@ def proses_turun_plotting_ke_staging_multi(
                 raise ValueError(f"Rak {k_id}-{b_num} (Lot {lot}) belum berstatus APPROVED QC!")
 
         idx_hapus = set()
+        pecahan_sisa_map = {}
         diambil_p = 0
-        diambil_slot_pec = 0
+        diambil_d_total = 0
         app_qc_ref = ""
 
         for idx_s in idx_kandidat:
@@ -1619,20 +1626,32 @@ def proses_turun_plotting_ke_staging_multi(
             if not is_pec and diambil_p < turun_p:
                 idx_hapus.add(idx_s)
                 diambil_p += 1
-            elif is_pec and turun_d > 0 and diambil_slot_pec < 1:
-                idx_hapus.add(idx_s)
-                diambil_slot_pec += 1
+            elif is_pec and diambil_d_total < turun_d:
+                qty_slot_pec = parse_keterangan(ket_s)[0]
+                butuh_d = turun_d - diambil_d_total
+                if qty_slot_pec <= butuh_d:
+                    idx_hapus.add(idx_s)
+                    diambil_d_total += qty_slot_pec
+                else:
+                    sisa_pec_slot = qty_slot_pec - butuh_d
+                    pecahan_sisa_map[idx_s] = sisa_pec_slot
+                    diambil_d_total += butuh_d
 
-        if diambil_p < turun_p:
+        if diambil_p < turun_p or diambil_d_total < turun_d:
             raise ValueError(
-                f"Stok palet ter-plot di Rak {k_id}-{b_num} (Lot {lot}) berubah ({diambil_p}P tersedia vs {turun_p}P). Silakan Sinkronkan Stok."
+                f"Stok ter-plot di Rak {k_id}-{b_num} (Lot {lot}) berubah "
+                f"({diambil_p}P {diambil_d_total}{satuan} tersedia vs {turun_p}P {turun_d}{satuan}). Silakan Sinkronkan Stok."
             )
 
         updated_rak_ini = []
         for idx_s, slot_d in enumerate(rak_ini):
             if idx_s in idx_hapus:
                 continue
-            if (
+            if idx_s in pecahan_sisa_map:
+                slot_d["Keterangan"] = f"Pecahan: {pecahan_sisa_map[idx_s]} {satuan}"
+                slot_d["Jadwal Kirim"] = ""
+                slot_d["Target Penerima"] = ""
+            elif (
                 clean_str(slot_d.get("Part Number")).upper() == pn
                 and clean_str(slot_d.get("Lot Number")) == lot
                 and clean_str(slot_d.get("Jadwal Kirim")) == jk_target
@@ -1648,6 +1667,10 @@ def proses_turun_plotting_ke_staging_multi(
         work_asal[k_id] = rak_lain + updated_rak_ini
 
         cat_stg = f"Customer: {tp_target} ({jk_target}) | Dari: {k_id}-{b_num} | Op: {operator_name}"
+        if not stok_aktual_ok:
+            cat_stg += " | [STOK TIDAK AKTUAL]"
+        if catatan_aktual:
+            cat_stg += f" | Ket. Fisik: {catatan_aktual}"
         if catatan_umum.strip():
             cat_stg += f" | {catatan_umum.strip()}"
 
@@ -1694,6 +1717,8 @@ def proses_turun_plotting_ke_staging_multi(
                 "Satuan": satuan,
                 "Turun_P": turun_p,
                 "Turun_D": turun_d,
+                "Stok_Aktual": stok_aktual_ok,
+                "Catatan_Aktual": catatan_aktual,
             }
         )
 
