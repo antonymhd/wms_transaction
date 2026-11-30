@@ -529,8 +529,8 @@ def get_status_qc_lot(qc_map: dict, part_num, lot_num, fallback_col_val: str = "
     fb = clean_str(fallback_col_val).upper()
     if fb.startswith("APPROVED"):
         return {"status": "APPROVED", "qc_by": "-", "waktu": "-", "catatan": fallback_col_val}
-    if fb.startswith("HOLD"):
-        return {"status": "HOLD", "qc_by": "-", "waktu": "-", "catatan": fallback_col_val}
+    if fb.startswith("SKIPPED"):
+        return {"status": "SKIPPED", "qc_by": "-", "waktu": "-", "catatan": fallback_col_val}
 
     key = make_qc_lot_key(part_num, lot_num)
     return qc_map.get(key, {"status": "PENDING", "qc_by": "-", "waktu": "-", "catatan": ""})
@@ -593,7 +593,7 @@ def simpan_approval_qc_lot(part_num, item_name, lot_num, status_baru, qc_by, cat
 
 
 def update_qc_slot_terplot(jadwal_kirim, target_penerima, part_num, lot_num, status_qc, operator_qc, catatan_qc: str = ""):
-    """Memperbarui status Approval QC pada slot ter-plot & menyinkronkan ke master wms_qc_approval."""
+    """Memperbarui status Approval QC (APPROVED / SKIPPED / PENDING) pada slot ter-plot."""
     jk_target = clean_str(jadwal_kirim)
     tp_target = clean_str(target_penerima)
     pn_target = clean_str(part_num).upper()
@@ -601,7 +601,10 @@ def update_qc_slot_terplot(jadwal_kirim, target_penerima, part_num, lot_num, sta
     cat_clean = clean_str(catatan_qc)
     waktu_str = get_waktu_jkt().strftime("%Y-%m-%d %H:%M:%S")
 
-    if status_qc in {"APPROVED", "HOLD"}:
+    if status_qc == "SKIPPED" and not cat_clean:
+        raise ValueError("Alasan SKIP dari QC wajib diisi!")
+
+    if status_qc in {"APPROVED", "SKIPPED"}:
         label_qc = f"{status_qc} ({operator_qc} | {waktu_str[5:16]})" + (f" - {cat_clean}" if cat_clean else "")
     else:
         label_qc = ""
@@ -1005,6 +1008,286 @@ def scan_plotting_untuk_outbound(semua_data, jadwal_kirim, target_penerima, qc_m
         df_res[df_res["QC_Status"] == "APPROVED"].reset_index(drop=True),
         df_res[df_res["QC_Status"] != "APPROVED"].reset_index(drop=True),
     )
+
+
+def auto_substitusi_fifo_skip(jadwal_kirim, target_penerima, part_num, lot_skip, alasan_skip: str = "", qc_map=None) -> dict:
+    """
+    Otomatis melepas plot dari lot yang di-SKIP oleh QC (beserta catatan alasannya)
+    dan memindahkannya ke stok bebas dengan Part Number sama berdasarkan urutan Strict FIFO.
+    """
+    jk_target = clean_str(jadwal_kirim)
+    tp_target = clean_str(target_penerima)
+    pn_target = clean_str(part_num).upper()
+    lot_skip_clean = clean_str(lot_skip)
+    alasan_clean = clean_str(alasan_skip)
+    qc_map = qc_map if qc_map is not None else (get_qc_approval_map() or {})
+    satuan_str = get_satuan_kemasan(pn_target)
+
+    semua_data = get_all_racking_data() or []
+    if not semua_data:
+        return {
+            "butuh_utuh": 0, "butuh_pecahan": 0,
+            "terpenuhi_utuh": 0, "terpenuhi_pecahan": 0,
+            "kurang_utuh": 0, "kurang_pecahan": 0,
+            "alasan_skip": alasan_clean,
+            "pengganti_list": [], "kolom_terdampak": []
+        }
+
+    kolom_map = {}
+    for d in semua_data:
+        k = clean_str(d.get("Kolom")).upper()
+        if k:
+            kolom_map.setdefault(k, []).append(d.copy())
+
+    butuh_utuh = 0
+    butuh_pecahan = 0
+    kolom_berubah = set()
+
+    # 1. Lepas tag jadwal_kirim & target_penerima dari lot yang di-SKIP (status SKIPPED + alasan tetap tersimpan di rak)
+    for k, slots in kolom_map.items():
+        if k == "S":
+            continue
+        for s in slots:
+            if (
+                clean_str(s.get("Jadwal Kirim")) == jk_target
+                and clean_str(s.get("Target Penerima")) == tp_target
+                and clean_str(s.get("Part Number")).upper() == pn_target
+                and clean_str(s.get("Lot Number")) == lot_skip_clean
+            ):
+                if not alasan_clean:
+                    raw_qc_s = clean_str(s.get("Approval QC"))
+                    if " - " in raw_qc_s:
+                        alasan_clean = raw_qc_s.split(" - ", 1)[1].strip()
+
+                ket_s = clean_str(s.get("Keterangan")).lower()
+                if "pecahan" in ket_s or "eceran" in ket_s:
+                    butuh_pecahan += parse_keterangan(ket_s)[0]
+                else:
+                    butuh_utuh += 1
+                s["Jadwal Kirim"] = ""
+                s["Target Penerima"] = ""
+                kolom_berubah.add(k)
+
+    if butuh_utuh == 0 and butuh_pecahan == 0:
+        return {
+            "butuh_utuh": 0, "butuh_pecahan": 0,
+            "terpenuhi_utuh": 0, "terpenuhi_pecahan": 0,
+            "kurang_utuh": 0, "kurang_pecahan": 0,
+            "alasan_skip": alasan_clean,
+            "pengganti_list": [], "kolom_terdampak": []
+        }
+
+    # 2. Kumpulkan seluruh kandidat stok bebas di rak (A-G) dengan Part Number sama & tidak berstatus SKIPPED
+    kandidat_utuh = []
+    kandidat_pecahan = []
+
+    for k, slots in kolom_map.items():
+        if k == "S":
+            continue
+        by_baris = {}
+        for idx_s, s in enumerate(slots):
+            b_int = int(float(s.get("Baris", 0) or 0))
+            by_baris.setdefault(b_int, []).append((idx_s, s))
+
+        for b_int, aisle_items in by_baris.items():
+            aisle_sorted = sorted(aisle_items, key=lambda x: pd.to_numeric(x[1].get("Pallet Ke", 0), errors="coerce"))
+            for pos_idx, (orig_idx, s) in enumerate(aisle_sorted):
+                if clean_str(s.get("Part Number")).upper() != pn_target:
+                    continue
+                if clean_str(s.get("Jadwal Kirim")) != "" or clean_str(s.get("Target Penerima")) != "":
+                    continue
+                lot_s = clean_str(s.get("Lot Number"))
+                if lot_s == lot_skip_clean:
+                    continue
+
+                info_qc = get_status_qc_lot(qc_map, pn_target, lot_s, clean_str(s.get("Approval QC")))
+                st_qc = info_qc.get("status", "PENDING")
+                if st_qc == "SKIPPED":
+                    continue
+
+                depan_blk = sum(
+                    1 for _, p_other in aisle_sorted[:pos_idx]
+                    if clean_str(p_other.get("Part Number")).upper() != pn_target
+                    or clean_str(p_other.get("Lot Number")) != lot_s
+                )
+                belakang_blk = sum(
+                    1 for _, p_other in aisle_sorted[pos_idx + 1:]
+                    if clean_str(p_other.get("Part Number")).upper() != pn_target
+                    or clean_str(p_other.get("Lot Number")) != lot_s
+                )
+                akses_rank = 0 if depan_blk == 0 else (1 if belakang_blk == 0 else 2)
+                plt_ke = float(pd.to_numeric(s.get("Pallet Ke", 0), errors="coerce") or 0)
+
+                ket_s = clean_str(s.get("Keterangan")).lower()
+                is_pec = "pecahan" in ket_s or "eceran" in ket_s
+                entry = {
+                    "kolom": k,
+                    "baris": b_int,
+                    "orig_idx": orig_idx,
+                    "pallet_ke": plt_ke,
+                    "lot": lot_s,
+                    "fifo_key": parse_fifo_key(lot_s),
+                    "akses_rank": akses_rank,
+                    "qc_status": st_qc,
+                    "qty_pec": parse_keterangan(ket_s)[0] if is_pec else 0,
+                }
+                if is_pec:
+                    kandidat_pecahan.append(entry)
+                else:
+                    kandidat_utuh.append(entry)
+
+    kandidat_utuh.sort(key=lambda x: (x["fifo_key"], x["akses_rank"], x["kolom"], x["baris"], x["pallet_ke"], x["lot"]))
+    kandidat_pecahan.sort(key=lambda x: (x["fifo_key"], x["akses_rank"], x["kolom"], x["baris"], x["pallet_ke"], x["lot"]))
+
+    terpenuhi_utuh = 0
+    terpenuhi_pecahan = 0
+    rekap_pengganti = {}
+
+    def _catat_pengganti(k_id, b_id, lot_id, qc_st, add_p=0, add_d=0):
+        key_g = (k_id, b_id, lot_id, qc_st)
+        if key_g not in rekap_pengganti:
+            rekap_pengganti[key_g] = {"Pallet": 0, "Dus": 0}
+        rekap_pengganti[key_g]["Pallet"] += add_p
+        rekap_pengganti[key_g]["Dus"] += add_d
+
+    # 3. Alokasikan Palet Utuh Pengganti (Strict FIFO)
+    for cand in kandidat_utuh:
+        if terpenuhi_utuh >= butuh_utuh:
+            break
+        k_c = cand["kolom"]
+        slot_target = kolom_map[k_c][cand["orig_idx"]]
+        slot_target["Jadwal Kirim"] = jk_target
+        slot_target["Target Penerima"] = tp_target
+        kolom_berubah.add(k_c)
+        terpenuhi_utuh += 1
+        _catat_pengganti(k_c, cand["baris"], cand["lot"], cand["qc_status"], add_p=1)
+
+    # 4. Alokasikan Pecahan Pengganti (Strict FIFO)
+    if butuh_pecahan > 0:
+        sisa_butuh_pec = butuh_pecahan
+        pec_splits_to_insert = []
+
+        for cand in kandidat_pecahan:
+            if sisa_butuh_pec <= 0:
+                break
+            k_c = cand["kolom"]
+            slot_target = kolom_map[k_c][cand["orig_idx"]]
+            qty_slot = cand["qty_pec"]
+            if qty_slot <= 0:
+                continue
+
+            if qty_slot <= sisa_butuh_pec:
+                slot_target["Jadwal Kirim"] = jk_target
+                slot_target["Target Penerima"] = tp_target
+                kolom_berubah.add(k_c)
+                terpenuhi_pecahan += qty_slot
+                sisa_butuh_pec -= qty_slot
+                _catat_pengganti(k_c, cand["baris"], cand["lot"], cand["qc_status"], add_d=qty_slot)
+            else:
+                sisa_slot = qty_slot - sisa_butuh_pec
+                slot_target["Keterangan"] = f"Pecahan: {sisa_butuh_pec} {satuan_str}"
+                slot_target["Jadwal Kirim"] = jk_target
+                slot_target["Target Penerima"] = tp_target
+
+                slot_sisa_bebas = slot_target.copy()
+                slot_sisa_bebas.pop("id", None)
+                slot_sisa_bebas["Keterangan"] = f"Pecahan: {sisa_slot} {satuan_str}"
+                slot_sisa_bebas["Jadwal Kirim"] = ""
+                slot_sisa_bebas["Target Penerima"] = ""
+
+                pec_splits_to_insert.append((k_c, cand["baris"], cand["orig_idx"], slot_sisa_bebas))
+                kolom_berubah.add(k_c)
+                terpenuhi_pecahan += sisa_butuh_pec
+                _catat_pengganti(k_c, cand["baris"], cand["lot"], cand["qc_status"], add_d=sisa_butuh_pec)
+                sisa_butuh_pec = 0
+
+        if pec_splits_to_insert:
+            by_col_insert = {}
+            for k_c, b_c, idx_c, new_s in pec_splits_to_insert:
+                by_col_insert.setdefault(k_c, []).append((idx_c, new_s))
+
+            for k_c, ins_list in by_col_insert.items():
+                for idx_c, new_s in sorted(ins_list, key=lambda x: x[0], reverse=True):
+                    kolom_map[k_c].insert(idx_c + 1, new_s)
+
+                by_b = {}
+                for s in kolom_map[k_c]:
+                    by_b.setdefault(int(float(s.get("Baris", 0) or 0)), []).append(s)
+                rebuilt = []
+                for b_id in sorted(by_b.keys()):
+                    b_sorted = sorted(by_b[b_id], key=lambda x: pd.to_numeric(x.get("Pallet Ke", 0), errors="coerce"))
+                    for i_p, item_s in enumerate(b_sorted, 1):
+                        item_s["Pallet Ke"] = float(i_p)
+                    rebuilt.extend(b_sorted)
+                kolom_map[k_c] = rebuilt
+
+    # 5. Simpan seluruh kolom yang terdampak ke Supabase
+    for k_upd in sorted(kolom_berubah):
+        _sync_kolom_to_supabase(k_upd, kolom_map[k_upd])
+
+    get_all_racking_data.clear()
+
+    pengganti_list = []
+    for (k_g, b_g, lot_g, qc_g), qty_g in sorted(
+        rekap_pengganti.items(), key=lambda x: (parse_fifo_key(x[0][2]), x[0][0], x[0][1])
+    ):
+        pengganti_list.append({
+            "Kolom": k_g,
+            "Baris": b_g,
+            "Lokasi": f"{k_g}-{b_g}",
+            "Lot Number": lot_g,
+            "Pallet": qty_g["Pallet"],
+            "Dus": qty_g["Dus"],
+            "Satuan": satuan_str,
+            "QC_Status": qc_g,
+        })
+
+    return {
+        "butuh_utuh": butuh_utuh,
+        "butuh_pecahan": butuh_pecahan,
+        "terpenuhi_utuh": terpenuhi_utuh,
+        "terpenuhi_pecahan": terpenuhi_pecahan,
+        "kurang_utuh": max(0, butuh_utuh - terpenuhi_utuh),
+        "kurang_pecahan": max(0, butuh_pecahan - terpenuhi_pecahan),
+        "alasan_skip": alasan_clean,
+        "pengganti_list": pengganti_list,
+        "kolom_terdampak": sorted(list(kolom_berubah)),
+    }
+
+
+def sinkronkan_auto_substitusi_jadwal(jadwal_kirim, target_penerima, qc_map=None) -> list:
+    """
+    Memastikan tidak ada slot berstatus SKIPPED yang masih menempel pada jadwal pengiriman.
+    Jika ditemukan lot SKIPPED pada jadwal tersebut, otomatis dialihkan ke FIFO berikutnya.
+    """
+    jk_target = clean_str(jadwal_kirim)
+    tp_target = clean_str(target_penerima)
+    qc_map = qc_map if qc_map is not None else (get_qc_approval_map() or {})
+    semua_data = get_all_racking_data() or []
+
+    skip_pairs = {}
+    for d in semua_data:
+        if clean_str(d.get("Kolom")).upper() == "S":
+            continue
+        if clean_str(d.get("Jadwal Kirim")) == jk_target and clean_str(d.get("Target Penerima")) == tp_target:
+            pn = clean_str(d.get("Part Number")).upper()
+            lot = clean_str(d.get("Lot Number"))
+            raw_qc = clean_str(d.get("Approval QC"))
+            info_qc = get_status_qc_lot(qc_map, pn, lot, raw_qc)
+            if info_qc.get("status") == "SKIPPED":
+                alasan = info_qc.get("catatan", "")
+                if " - " in alasan:
+                    alasan = alasan.split(" - ", 1)[1].strip()
+                skip_pairs[(pn, lot)] = alasan
+
+    hasil_all = []
+    for (pn_s, lot_s), alasan_s in sorted(skip_pairs.items()):
+        res_sub = auto_substitusi_fifo_skip(jk_target, tp_target, pn_s, lot_s, alasan_skip=alasan_s, qc_map=qc_map)
+        if res_sub["butuh_utuh"] > 0 or res_sub["butuh_pecahan"] > 0:
+            res_sub["part_num"] = pn_s
+            res_sub["lot_skip"] = lot_s
+            hasil_all.append(res_sub)
+    return hasil_all
 
 
 # ==========================================================
@@ -2536,7 +2819,7 @@ def render_alur_inbound_terpadu(
                     qc_info_lot = get_status_qc_lot(qc_map, st.session_state.pilih_part, lot_aktif)
                     label_qc_awal = (
                         f"{qc_info_lot['status']} ({qc_info_lot.get('qc_by', '-')})"
-                        if qc_info_lot.get("status") in {"APPROVED", "HOLD"}
+                        if qc_info_lot.get("status") in {"APPROVED", "SKIPPED"}
                         else ""
                     )
 
