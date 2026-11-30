@@ -1554,11 +1554,15 @@ def proses_inbound_multi_transaction(
         if qty_p == 0 and qty_c == 0:
             continue
 
-        if not is_rak_valid_untuk_produk(k_pilih, b_int, part_num):
+        if not is_rak_ada_secara_fisik(k_pilih, b_int):
             raise ValueError(
-                f"Rak {k_pilih}-{b_int} bukan zona khusus untuk {item_name} (wajib Kolom F baris 1-16 atau Kolom G baris 17-28)."
+                f"Rak {k_pilih}-{b_int} tidak tersedia secara fisik (Baris 1-4: A-E, Baris 5-16: A-F, Baris 17-28: A-G)."
             )
 
+        if not is_rak_valid_untuk_produk(k_pilih, b_int, part_num):
+            raise ValueError(
+                f"Rak {k_pilih}-{b_int} bukan zona khusus untuk {item_name} (wajib Kolom F baris 5-16 atau Kolom G baris 17-28)."
+            )
         all_col = data_per_kolom[k_pilih]
         rak_ini = sorted(
             [d for d in all_col if int(float(d.get("Baris", 0) or 0)) == b_int],
