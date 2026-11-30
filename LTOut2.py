@@ -237,8 +237,6 @@ elif st.session_state.slide == 2:
             st.caption("Barang di bawah ini TIDAK BOLEH diturunkan sebelum berstatus APPROVED QC:")
             for _, rb in df_blocked.iterrows():
                 cat_qc_b = core.clean_str(rb.get("QC_Catatan", ""))
-                if " - " in cat_qc_b:
-                    cat_qc_b = cat_qc_b.split(" - ", 1)[1].strip()
                 st_lbl = f"⏭️ SKIPPED QC ({cat_qc_b})" if rb['QC_Status'] == "SKIPPED" else "⏳ Menunggu QC"
                 pec_b = f" + {rb['Dus']} {rb['Satuan']}" if rb['Dus'] > 0 else ""
                 st.markdown(
@@ -250,8 +248,8 @@ elif st.session_state.slide == 2:
         st.error("🚫 Belum ada palet berstatus **APPROVED QC** untuk customer ini. Hubungi petugas QC terlebih dahulu.")
     else:
         st.caption(
-            "📋 *Urutan Strict FIFO. Centang lokasi yang sudah diambil forklift, sesuaikan angka jika aktual lapangan berbeda, "
-            "lalu verifikasi checklist stok aktual setiap lot di bagian akhir sebelum konfirmasi.*"
+            "📋 *Urutan Strict FIFO. Perhatikan peruntukan penerima & syarat khusus dari QC pada masing-masing lot "
+            "sebelum menurunkan barang ke Staging (S-1).*"
         )
 
         saved_items_map = {}
@@ -274,6 +272,8 @@ elif st.session_state.slide == 2:
             max_p = int(r['Pallet'])
             max_d = int(r['Dus'])
             akses_str = r['AksesPintu']
+            qc_peruntukan = core.clean_str(r.get('QC_Peruntukan', ''))
+            qc_syarat = core.clean_str(r.get('QC_Catatan', ''))
             row_uid = f"{loc_str}_{pn_now}_{lot_now}"
 
             prev_st = saved_items_map.get(row_uid, {})
@@ -296,6 +296,15 @@ elif st.session_state.slide == 2:
                     )
 
                 st.markdown(f"📦 {core.format_nama_warna_bold(nama_now)} (`{pn_now}`)", unsafe_allow_html=True)
+
+                if qc_peruntukan:
+                    st.markdown(
+                        f"<span style='background:#1D4ED8;color:white;padding:3px 8px;border-radius:6px;font-size:12px;font-weight:bold;'>"
+                        f"🎯 Peruntukan QC: {core.escape_html(qc_peruntukan)}</span>",
+                        unsafe_allow_html=True
+                    )
+                if qc_syarat:
+                    st.warning(f"📋 **Syarat Khusus QC:** {qc_syarat}")
 
                 akses_color = "#10B981" if "DEPAN" in akses_str or "BELAKANG (" in akses_str else "#F59E0B"
                 st.markdown(
@@ -344,6 +353,8 @@ elif st.session_state.slide == 2:
                         'Lot Number': lot_now,
                         'Satuan': satuan,
                         'AksesPintu': akses_str,
+                        'QC_Peruntukan': qc_peruntukan,
+                        'QC_Syarat': qc_syarat,
                         'Plot_P': max_p,
                         'Plot_D': max_d,
                         'Turun_P': int(val_tp),
@@ -375,6 +386,7 @@ elif st.session_state.slide == 2:
                         "Nama Produk": item_ek["Nama Produk"],
                         "Lot Number": item_ek["Lot Number"],
                         "Satuan": item_ek["Satuan"],
+                        "QC_Peruntukan": item_ek.get("QC_Peruntukan", ""),
                         "Lokasi_List": [],
                         "Plot_P": 0,
                         "Plot_D": 0,
@@ -396,6 +408,7 @@ elif st.session_state.slide == 2:
                 pec_turun_s = f" + {lg['Turun_D']} {lg['Satuan']}" if lg["Turun_D"] > 0 else ""
                 pec_plot_s = f" + {lg['Plot_D']} {lg['Satuan']}" if lg["Plot_D"] > 0 else ""
                 lok_unik_s = ", ".join(sorted(set(lg["Lokasi_List"])))
+                tag_u_lg = f" | Untuk: <b>{core.escape_html(lg['QC_Peruntukan'])}</b>" if lg["QC_Peruntukan"] else ""
 
                 with st.container(border=True):
                     c_ck1, c_ck2 = st.columns([2.6, 1.4])
@@ -404,7 +417,7 @@ elif st.session_state.slide == 2:
                             f"🏷️ **Lot `{lg['Lot Number']}`** — {lg['Nama Produk']}  \n"
                             f"<span style='font-size:12px;opacity:0.85;'>"
                             f"Rak: <b>{lok_unik_s}</b> | Turun: <b>{lg['Turun_P']}P{pec_turun_s}</b> "
-                            f"(Plot: {lg['Plot_P']}P{pec_plot_s})"
+                            f"(Plot: {lg['Plot_P']}P{pec_plot_s}){tag_u_lg}"
                             f"</span>",
                             unsafe_allow_html=True
                         )
@@ -503,13 +516,22 @@ elif st.session_state.slide == 2:
                             pec_s = f" + {re_it['Turun_D']} {re_it['Satuan']}" if re_it['Turun_D'] > 0 else ""
                             is_akt_it = bool(re_it.get('Stok_Aktual', True))
                             cat_akt_it = core.clean_str(re_it.get('Catatan_Aktual', ''))
+                            qc_peruntukan_it = core.clean_str(re_it.get('QC_Peruntukan', ''))
+                            qc_syarat_it = core.clean_str(re_it.get('QC_Syarat', ''))
+
                             tag_akt_tele = "✅ Aktual" if is_akt_it else f"⚠️ <b>TIDAK AKTUAL</b>{f' ({core.escape_html(cat_akt_it)})' if cat_akt_it else ''}"
+                            tag_u_tele = f" | 🎯 <b>{core.escape_html(qc_peruntukan_it)}</b>" if qc_peruntukan_it else ""
+                            tag_sy_tele = f" | 📋 <i>{core.escape_html(qc_syarat_it)}</i>" if qc_syarat_it else ""
 
                             ket_lg = (
                                 f"Customer: {cust_aktif} ({jk_aktif}) | Op: {st.session_state.operator} | "
                                 f"Turun ke S-1: {re_it['Turun_P']}P{pec_s} | "
                                 f"Stok Fisik: {'AKTUAL' if is_akt_it else 'TIDAK AKTUAL'}"
                             )
+                            if qc_peruntukan_it:
+                                ket_lg += f" | Untuk: {qc_peruntukan_it}"
+                            if qc_syarat_it:
+                                ket_lg += f" | Syarat QC: {qc_syarat_it}"
                             if cat_akt_it:
                                 ket_lg += f" ({cat_akt_it})"
                             if catatan_muat.strip():
@@ -531,7 +553,7 @@ elif st.session_state.slide == 2:
                             tele_lines.append(
                                 f"• Rak <b>{re_it['Kolom']}-{re_it['Baris']}</b> | "
                                 f"{core.escape_html(re_it['Nama Produk'])} (Lot <code>{core.escape_html(re_it['Lot Number'])}</code>): "
-                                f"<b>{re_it['Turun_P']}P{pec_s}</b> [{tag_akt_tele}]"
+                                f"<b>{re_it['Turun_P']}P{pec_s}</b> [{tag_akt_tele}]{tag_u_tele}{tag_sy_tele}"
                             )
 
                         pesan_tele = (
