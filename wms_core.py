@@ -727,8 +727,12 @@ def update_qc_slot_terplot(
 # 6. ALGORITMA REKOMENDASI INBOUND, STOK & OUTBOUND PLOTTING
 # ==========================================================
 def hitung_kandidat_rak_inbound(semua_data, target_item, part_num, sisi_masuk: str = "BELAKANG", target_lot: str = "") -> pd.DataFrame:
-    slot_map = {f"{k}-{b}": [] for k in KOLOM_RAK_UTAMA for b in BARIS_RAK_UTAMA}
-
+    slot_map = {
+        f"{k}-{b}": []
+        for b in BARIS_RAK_UTAMA
+        for k in get_kolom_valid_baris(b)
+    }
+    
     for d in semua_data:
         k = str(d.get("Kolom", "")).strip().upper()
         try:
