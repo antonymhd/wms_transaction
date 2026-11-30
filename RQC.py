@@ -167,8 +167,8 @@ if st.session_state.slide == 1:
         for cust_name, grp_c in df_by_jadwal.groupby("Target Penerima"):
             tot_slot = len(grp_c)
             app_cnt = int(grp_c["Approval QC"].str.upper().str.startswith("APPROVED").sum())
-            hold_cnt = int(grp_c["Approval QC"].str.upper().str.startswith("HOLD").sum())
-            pend_cnt = max(0, tot_slot - app_cnt - hold_cnt)
+            skip_cnt = int(grp_c["Approval QC"].str.upper().str.startswith("SKIPPED").sum())
+            pend_cnt = max(0, tot_slot - app_cnt - skip_cnt)
             jml_item = grp_c["Part Number"].nunique() if "Part Number" in grp_c.columns else grp_c["Nama Produk"].nunique()
             jml_lot = grp_c["Lot Number"].nunique() if "Lot Number" in grp_c.columns else 0
             cust_cards.append({
@@ -177,7 +177,7 @@ if st.session_state.slide == 1:
                 "Lot": jml_lot,
                 "Total_Slot": tot_slot,
                 "Approved": app_cnt,
-                "Hold": hold_cnt,
+                "Skipped": skip_cnt,
                 "Pending": pend_cnt
             })
 
@@ -185,10 +185,10 @@ if st.session_state.slide == 1:
 
         for idx_c, cc in enumerate(cust_cards):
             with st.container(border=True):
-                if cc["Pending"] == 0 and cc["Hold"] == 0:
+                if cc["Pending"] == 0 and cc["Skipped"] == 0:
                     st_badge = "<span style='background:#10B981;color:white;padding:3px 8px;border-radius:6px;font-size:12px;font-weight:bold;'>✅ SIAP KIRIM (ALL APPROVED)</span>"
-                elif cc["Hold"] > 0:
-                    st_badge = f"<span style='background:#DC2626;color:white;padding:3px 8px;border-radius:6px;font-size:12px;font-weight:bold;'>⛔ ADA HOLD ({cc['Hold']} Slot)</span>"
+                elif cc["Skipped"] > 0:
+                    st_badge = f"<span style='background:#D97706;color:white;padding:3px 8px;border-radius:6px;font-size:12px;font-weight:bold;'>⏭️ ADA SKIP ({cc['Skipped']} Slot)</span>"
                 else:
                     st_badge = f"<span style='background:#F59E0B;color:black;padding:3px 8px;border-radius:6px;font-size:12px;font-weight:bold;'>⏳ MENUNGGU QC ({cc['Pending']} Slot)</span>"
 
@@ -201,7 +201,7 @@ if st.session_state.slide == 1:
                 st.caption(
                     f"📦 **{cc['Item']} Jenis Item** ({cc['Lot']} Lot)  |  "
                     f"Total Plot: **{cc['Total_Slot']} Palet/Slot** "
-                    f"(✅ {cc['Approved']} Approved • ⏳ {cc['Pending']} Pending • ⛔ {cc['Hold']} Hold)"
+                    f"(✅ {cc['Approved']} Approved • ⏳ {cc['Pending']} Pending • ⏭️ {cc['Skipped']} Skipped)"
                 )
                 if st.button("🔬 Periksa & Approve QC ➔", type="primary", use_container_width=True, key=f"btn_pilih_cust_{idx_c}"):
                     st.session_state.qc_jadwal_pilih = pilih_jadwal
@@ -253,8 +253,8 @@ elif st.session_state.slide == 2:
 
             if raw_qc_str.upper().startswith("APPROVED"):
                 st_qc = "APPROVED"
-            elif raw_qc_str.upper().startswith("HOLD"):
-                st_qc = "HOLD"
+            elif raw_qc_str.upper().startswith("SKIPPED"):
+                st_qc = "SKIPPED"
             else:
                 st_qc = "PENDING"
 
@@ -344,8 +344,8 @@ elif st.session_state.slide == 2:
             with st.container(border=True):
                 if st_qc == "APPROVED":
                     badge_html = "<span style='background:#10B981;color:white;padding:3px 8px;border-radius:6px;font-size:12px;font-weight:bold;'>✅ APPROVED QC</span>"
-                elif st_qc == "HOLD":
-                    badge_html = "<span style='background:#DC2626;color:white;padding:3px 8px;border-radius:6px;font-size:12px;font-weight:bold;'>⛔ HOLD / KARANTINA</span>"
+                elif st_qc == "SKIPPED":
+                    badge_html = "<span style='background:#D97706;color:white;padding:3px 8px;border-radius:6px;font-size:12px;font-weight:bold;'>⏭️ SKIPPED QC</span>"
                 else:
                     badge_html = "<span style='background:#F59E0B;color:black;padding:3px 8px;border-radius:6px;font-size:12px;font-weight:bold;'>⏳ MENUNGGU QC</span>"
 
@@ -362,9 +362,9 @@ elif st.session_state.slide == 2:
                     st.caption(f"Status Tercatat: **{r['Raw_QC']}**")
 
                 cat_input = st.text_input(
-                    "Catatan / Alasan QC:",
+                    "Catatan / Alasan QC (Wajib diisi jika SKIP):",
                     value=r["Catatan_QC"],
-                    placeholder="Wajib diisi jika HOLD (Cth: Penyok / Dimensi out-spec)",
+                    placeholder="Wajib diisi jika SKIP (Cth: Uji lab belum selesai / Spec customer beda)",
                     key=f"note_qc_{jk_aktif}_{cust_aktif}_{pn_now}_{lot_now}_{idx}"
                 )
 
@@ -403,36 +403,75 @@ elif st.session_state.slide == 2:
                             st.rerun()
 
                 with c_b2:
-                    if st.button("⛔ HOLD", use_container_width=True, key=f"hold_btn_{pn_now}_{lot_now}_{idx}"):
-                        if not cat_input.strip():
-                            st.error("⚠️ Isi alasan penahanan pada kolom Catatan sebelum klik HOLD!")
+                    if st.button("⏭️ SKIP", use_container_width=True, key=f"skip_btn_{pn_now}_{lot_now}_{idx}"):
+                        alasan_skip_clean = cat_input.strip()
+                        if not alasan_skip_clean:
+                            st.error("⚠️ Alasan SKIP wajib diisi oleh QC sebelum melewati lot ini!")
                         else:
-                            with st.spinner("Menyimpan status HOLD QC..."):
+                            with st.spinner("Menyimpan status SKIP & mengalihkan plot ke FIFO berikutnya..."):
                                 core.update_qc_slot_terplot(
                                     jk_aktif, cust_aktif, pn_now, lot_now,
-                                    "HOLD", st.session_state.operator, cat_input
+                                    "SKIPPED", st.session_state.operator, alasan_skip_clean
                                 )
-                                ket_log = f"Customer: {cust_aktif} ({jk_aktif}) | QC: {st.session_state.operator} | Rak: {r['Lokasi']} | Alasan: {cat_input.strip()}"
+                                sub_res = core.auto_substitusi_fifo_skip(
+                                    jk_aktif, cust_aktif, pn_now, lot_now, alasan_skip=alasan_skip_clean
+                                )
+
+                                ket_log = (
+                                    f"Customer: {cust_aktif} ({jk_aktif}) | QC: {st.session_state.operator} | "
+                                    f"Rak: {r['Lokasi']} | Alasan Skip: {alasan_skip_clean}"
+                                )
                                 core.catat_log_mutasi(
-                                    "APPROVAL QC (HOLD)", r["Lokasi"], "LOT",
+                                    "APPROVAL QC (SKIPPED)", r["Lokasi"], "LOT",
                                     nama_now, pn_now, lot_now, r["Pallet"], r["Pecahan"], 0, ket_log
                                 )
+
+                                ganti_lines_tele = []
+                                for pg in sub_res["pengganti_list"]:
+                                    pec_pg = f" + {pg['Dus']} {pg['Satuan']}" if pg["Dus"] > 0 else ""
+                                    core.catat_log_mutasi(
+                                        "AUTO-SUBSTITUSI FIFO (SKIP QC)", pg["Lokasi"], "LOT",
+                                        nama_now, pn_now, pg["Lot Number"], pg["Pallet"], pg["Dus"], 0,
+                                        f"Ganti Lot SKIP {lot_now} ({alasan_skip_clean}) -> {pg['Lot Number']} ({cust_aktif} | {jk_aktif})"
+                                    )
+                                    ganti_lines_tele.append(
+                                        f"• Rak <b>{core.escape_html(pg['Lokasi'])}</b> | "
+                                        f"Lot <code>{core.escape_html(pg['Lot Number'])}</code>: "
+                                        f"<b>{pg['Pallet']}P{pec_pg}</b> ({pg['QC_Status']})"
+                                    )
+
                                 pesan_tele = (
-                                    f"⛔ <b>HOLD QC (KARANTINA) - RACK NAVIGATOR</b>\n"
+                                    f"⏭️ <b>SKIP QC & AUTO-SUBSTITUSI FIFO - RACK NAVIGATOR</b>\n"
                                     f"━━━━━━━━━━━━━━━━━━\n"
                                     f"📅 <b>Jadwal Kirim:</b> {core.escape_html(jk_aktif)}\n"
                                     f"🏢 <b>Customer:</b> {core.escape_html(cust_aktif)}\n"
                                     f"📦 <b>Item:</b> {core.escape_html(nama_now)}\n"
-                                    f"🏷️ <b>Lot:</b> <code>{core.escape_html(lot_now)}</code>\n"
-                                    f"📊 <b>Qty Plot:</b> {r['Pallet']} Palet{pec_txt} (Rak: {core.escape_html(r['Lokasi'])})\n"
-                                    f"🔴 <b>Status:</b> <b>HOLD / DITAHAN QC</b>\n"
+                                    f"🏷️ <b>Lot Di-Skip:</b> <code>{core.escape_html(lot_now)}</code> "
+                                    f"({r['Pallet']} Palet{pec_txt} | Rak: {core.escape_html(r['Lokasi'])})\n"
                                     f"🔬 <b>Petugas QC:</b> {core.escape_html(st.session_state.operator)}\n"
-                                    f"📝 <b>Alasan:</b> <i>{core.escape_html(cat_input.strip())}</i>\n"
+                                    f"📝 <b>Alasan Skip QC:</b> <i>{core.escape_html(alasan_skip_clean)}</i>\n"
                                 )
+                                if ganti_lines_tele:
+                                    pesan_tele += (
+                                        f"🔄 <b>Pengganti Otomatis (Strict FIFO):</b>\n"
+                                        + "\n".join(ganti_lines_tele) + "\n"
+                                    )
+                                if sub_res["kurang_utuh"] > 0 or sub_res["kurang_pecahan"] > 0:
+                                    pesan_tele += (
+                                        f"⚠️ <b>Kekurangan Stok Bebas:</b> {sub_res['kurang_utuh']} Palet"
+                                        + (f" + {sub_res['kurang_pecahan']} {r['Satuan']}" if sub_res["kurang_pecahan"] > 0 else "")
+                                        + "\n"
+                                    )
                                 core.kirim_notif_telegram(pesan_tele)
 
                                 reset_qc_cache()
-                                st.toast(f"Lot {lot_now} ditandai HOLD!", icon="⛔")
+                                if ganti_lines_tele:
+                                    st.toast(
+                                        f"Lot {lot_now} di-SKIP & otomatis diganti {len(ganti_lines_tele)} lot FIFO!",
+                                        icon="🔄"
+                                    )
+                                else:
+                                    st.toast(f"Lot {lot_now} di-SKIP (tidak ada stok bebas pengganti).", icon="⏭️")
                                 st.rerun()
 
                 with c_b3:
@@ -457,7 +496,7 @@ elif st.session_state.slide == 2:
             "Pallet": "Palet Utuh",
             "Pecahan": "Pecahan (Dus/Sak)",
             "Status_QC": "Status QC",
-            "Catatan_QC": "Catatan QC"
+            "Catatan_QC": "Catatan / Alasan QC"
         })
         st.dataframe(df_rekap_view, hide_index=True, use_container_width=True)
 
