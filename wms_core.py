@@ -271,7 +271,6 @@ def kirim_notif_telegram(pesan_html: str) -> bool:
 
 
 # ==========================================================
-# ==========================================================
 # 3. ATURAN ZONA RAK & HELPER KAPASITAS
 # ==========================================================
 def get_kolom_valid_baris(baris_int: int) -> list:
@@ -330,7 +329,23 @@ def hitung_zone_penalty(kolom, baris_int: int, target_item, part_num) -> int:
         return 1 if (not in_jdo_zone and 1 <= baris_int <= 16) else 2
 
     return 1 if in_jdo_zone else 0
-    
+
+
+def hitung_blok_ujung(pallets_sorted: list, target_item_clean: str, sisi_masuk: str) -> int:
+    seq = pallets_sorted if sisi_masuk == "DEPAN" else list(reversed(pallets_sorted))
+    count = 0
+    for p in seq:
+        if str(p.get("Nama Produk", "")).strip() == target_item_clean:
+            count += 1
+        else:
+            break
+    return count
+
+
+def _kapasitas_baris(baris_int: int):
+    return (31, 32) if baris_int <= 16 else (44, 46)
+
+
 # ==========================================================
 # 4. ADAPTER SUPABASE (TABEL RACKING & JSON STORE)
 # ==========================================================
@@ -732,7 +747,7 @@ def hitung_kandidat_rak_inbound(semua_data, target_item, part_num, sisi_masuk: s
         for b in BARIS_RAK_UTAMA
         for k in get_kolom_valid_baris(b)
     }
-    
+
     for d in semua_data:
         k = str(d.get("Kolom", "")).strip().upper()
         try:
@@ -1563,6 +1578,7 @@ def proses_inbound_multi_transaction(
             raise ValueError(
                 f"Rak {k_pilih}-{b_int} bukan zona khusus untuk {item_name} (wajib Kolom F baris 5-16 atau Kolom G baris 17-28)."
             )
+
         all_col = data_per_kolom[k_pilih]
         rak_ini = sorted(
             [d for d in all_col if int(float(d.get("Baris", 0) or 0)) == b_int],
@@ -2507,7 +2523,7 @@ def render_alur_inbound_terpadu(
         st.markdown(f"### {judul_inbound}")
         st.info(format_nama_warna_bold(st.session_state.item))
         if str(st.session_state.pilih_part).strip().upper() in PART_KHUSUS_TOP_TIER:
-            st.caption("🏗️ *Item Zona Khusus: Utama di Rak F1–F16, jika penuh dialihkan ke G17–G28.*")
+            st.caption("🏗️ *Item Zona Khusus: Utama di Rak F5–F16, jika penuh dialihkan ke G17–G28.*")
 
         satuan_otomatis = get_satuan_kemasan(st.session_state.pilih_part)
         opsi_sisi = [
@@ -2630,7 +2646,7 @@ def render_alur_inbound_terpadu(
 
             if df_kandidat.empty:
                 st.error(
-                    "❌ Seluruh rak zona khusus JDO (F1–F16 & G17–G28) penuh!"
+                    "❌ Seluruh rak zona khusus JDO (F5–F16 & G17–G28) penuh!"
                     if part_aktif in PART_KHUSUS_TOP_TIER
                     else "❌ Seluruh rak penuh atau tidak memenuhi syarat posisi item!"
                 )
@@ -2644,7 +2660,7 @@ def render_alur_inbound_terpadu(
 
                 total_kapasitas_gudang = int(df_kandidat["SisaSlot"].sum()) if not df_kandidat.empty else 0
                 if total_kapasitas_gudang < total_slot_butuh:
-                    zona_teks = "zona khusus JDO (F1–F16 & G17–G28)" if part_aktif in PART_KHUSUS_TOP_TIER else "gudang"
+                    zona_teks = "zona khusus JDO (F5–F16 & G17–G28)" if part_aktif in PART_KHUSUS_TOP_TIER else "gudang"
                     st.error(
                         f"❌ Total sisa kapasitas {zona_teks} ({total_kapasitas_gudang} palet) tidak mencukupi untuk menampung {total_slot_butuh} palet!"
                     )
