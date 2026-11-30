@@ -1,6 +1,5 @@
 import io
 import re
-from datetime import datetime, timedelta, timezone
 import pandas as pd
 import streamlit as st
 import wms_core as core
@@ -17,7 +16,6 @@ core.inject_custom_css(
 )
 
 OPERATOR_QC = ["Admin QC"]
-TABEL_RAK = getattr(core, "DB_RAK", getattr(core, "NAMA_DATABASE", "uji_coba_rak"))
 
 
 def get_password_qc():
@@ -29,125 +27,8 @@ def get_password_qc():
     return "rqc2026"
 
 
-def clean_str(val):
-    if hasattr(core, "clean_str"):
-        return core.clean_str(val)
-    if val is None or (isinstance(val, float) and pd.isna(val)):
-        return ""
-    s = str(val).strip()
-    return "" if s.lower() in ["nan", "none", "<na>"] else s
-
-
 def get_waktu_jkt_str():
-    if hasattr(core, "get_waktu_jkt"):
-        return core.get_waktu_jkt().strftime("%d-%m-%Y %H:%M WIB")
-    return (datetime.now(timezone.utc) + timedelta(hours=7)).strftime("%d-%m-%Y %H:%M WIB")
-
-
-def parse_tgl_kirim_sort(tgl_str):
-    if hasattr(core, "parse_tgl_kirim_sort"):
-        return core.parse_tgl_kirim_sort(tgl_str)
-    try:
-        return datetime.strptime(clean_str(tgl_str), "%d-%m-%Y")
-    except Exception:
-        return datetime(2099, 12, 31)
-
-
-def parse_fifo_lot_key(lot_str):
-    s = clean_str(lot_str)
-    m_sh = re.search(r'([123])(\d{2})(\d{2})(\d{2})$', s)
-    if m_sh:
-        sh, dd, mm, yy = m_sh.groups()
-        return f"{yy}{mm}{dd}{sh}"
-    m_dt = re.search(r'(\d{2})(\d{2})(\d{2})$', s)
-    if m_dt:
-        dd, mm, yy = m_dt.groups()
-        return f"{yy}{mm}{dd}0"
-    return "9999999"
-
-
-def _simpan_doc_kolom_supabase(doc_id, arr_data):
-    """Menyimpan array slot racking per doc_id ('Kolom_A', dst.) ke Supabase."""
-    if hasattr(core, "simpan_kolom_racking"):
-        core.simpan_kolom_racking(doc_id, arr_data)
-        return
-    core.supabase.table(TABEL_RAK).upsert({
-        "doc_id": doc_id,
-        "data": arr_data,
-        "updated_at": datetime.now(timezone.utc).isoformat()
-    }, on_conflict="doc_id").execute()
-
-
-def update_qc_slot_terplot(jadwal_kirim, target_penerima, part_num, lot_num, status_qc, operator_qc, catatan_qc=""):
-    """
-    Memperbarui atribut Approval QC khusus pada slot-slot yang ter-plot di Supabase
-    untuk (Jadwal Kirim, Target Penerima, Part Number, Lot Number) sekaligus menyinkronkan
-    status QC ke master qc_approval via core.simpan_approval_qc_lot bila tersedia.
-    """
-    jk_target = clean_str(jadwal_kirim)
-    tp_target = clean_str(target_penerima)
-    pn_target = clean_str(part_num).upper()
-    lot_target = clean_str(lot_num)
-    cat_clean = clean_str(catatan_qc)
-
-    if status_qc == "APPROVED":
-        label_qc = f"APPROVED ({operator_qc})" + (f" - {cat_clean}" if cat_clean else "")
-    elif status_qc == "HOLD":
-        label_qc = f"HOLD ({operator_qc})" + (f" - {cat_clean}" if cat_clean else "")
-    else:
-        label_qc = ""
-
-    res = core.supabase.table(TABEL_RAK).select("doc_id, data").execute()
-    rows = res.data or []
-    kolom_terdampak = []
-    nama_item_found = ""
-
-    for rec in rows:
-        doc_id = clean_str(rec.get("doc_id"))
-        if not doc_id or doc_id == "Kolom_S":
-            continue
-
-        arr = rec.get("data")
-        if isinstance(arr, str):
-            import json
-            arr = json.loads(arr)
-        if not isinstance(arr, list) or not arr:
-            continue
-
-        changed = False
-        for item in arr:
-            if not isinstance(item, dict):
-                continue
-            if (
-                clean_str(item.get("Jadwal Kirim")) == jk_target
-                and clean_str(item.get("Target Penerima")) == tp_target
-                and clean_str(item.get("Part Number")).upper() == pn_target
-                and clean_str(item.get("Lot Number")) == lot_target
-            ):
-                item["Approval QC"] = label_qc
-                if not nama_item_found:
-                    nama_item_found = clean_str(item.get("Nama Produk"))
-                changed = True
-
-        if changed:
-            _simpan_doc_kolom_supabase(doc_id, arr)
-            kolom_terdampak.append(doc_id.replace("Kolom_", ""))
-
-    if kolom_terdampak:
-        if hasattr(core, "get_all_racking_data"):
-            core.get_all_racking_data.clear()
-        if hasattr(core, "get_qc_approval_map"):
-            core.get_qc_approval_map.clear()
-
-    try:
-        if hasattr(core, "simpan_approval_qc_lot"):
-            core.simpan_approval_qc_lot(
-                pn_target, nama_item_found, lot_target, status_qc, operator_qc, cat_clean
-            )
-    except Exception:
-        pass
-
-    return kolom_terdampak
+    return core.get_waktu_jkt().strftime("%d-%m-%Y %H:%M WIB")
 
 
 # ==========================================================
@@ -168,10 +49,8 @@ for k, v in DEFAULT_STATE.items():
 
 def reset_qc_cache():
     st.session_state.qc_cache_data = None
-    if hasattr(core, "get_all_racking_data"):
-        core.get_all_racking_data.clear()
-    if hasattr(core, "get_qc_approval_map"):
-        core.get_qc_approval_map.clear()
+    core.get_all_racking_data.clear()
+    core.get_qc_approval_map.clear()
 
 
 # ==========================================================
@@ -241,8 +120,8 @@ df_all = pd.DataFrame(semua_data) if semua_data else pd.DataFrame()
 
 if not df_all.empty:
     for col_opt in ["Jadwal Kirim", "Target Penerima", "Approval QC", "Keterangan", "Catatan"]:
-        df_all[col_opt] = df_all[col_opt].apply(clean_str) if col_opt in df_all.columns else ""
-    df_all["Kolom_Clean"] = df_all["Kolom"].apply(clean_str).str.upper() if "Kolom" in df_all.columns else ""
+        df_all[col_opt] = df_all[col_opt].apply(core.clean_str) if col_opt in df_all.columns else ""
+    df_all["Kolom_Clean"] = df_all["Kolom"].apply(core.clean_str).str.upper() if "Kolom" in df_all.columns else ""
     df_all["Baris_Int"] = pd.to_numeric(df_all["Baris"], errors="coerce").fillna(0).astype(int) if "Baris" in df_all.columns else 0
     df_plotted = df_all[
         (df_all["Kolom_Clean"] != "S") &
@@ -269,7 +148,7 @@ if st.session_state.slide == 1:
     else:
         daftar_jadwal = sorted(
             df_plotted["Jadwal Kirim"].unique().tolist(),
-            key=parse_tgl_kirim_sort
+            key=core.parse_tgl_kirim_sort
         )
 
         idx_default_jk = 0
@@ -302,7 +181,7 @@ if st.session_state.slide == 1:
                 "Pending": pend_cnt
             })
 
-        st.markdown(f"**Daftar Pengiriman Tanggal `{pilih_jadwal}` ({len(cust_cards)} Customer):**")
+        st.markdown(f"**Daftar Pengiriman Tanggal `{pilih_jadwal}` ({len(cust_cards)} Customer / Pool):**")
 
         for idx_c, cc in enumerate(cust_cards):
             with st.container(border=True):
@@ -356,13 +235,13 @@ elif st.session_state.slide == 2:
     ].copy() if not df_plotted.empty else pd.DataFrame()
 
     if df_target.empty:
-        st.warning("⚠️ Data plotting untuk customer ini sudah tidak ditemukan (kemungkinan sudah diturunkan ke Staging atau dibatalkan PPIC).")
+        st.warning("⚠️ Data plotting untuk jadwal ini sudah tidak ditemukan (kemungkinan sudah diturunkan ke Staging atau dibatalkan PPIC).")
     else:
         daftar_grup = []
         for (pn_v, nama_v, lot_v), grp in df_target.groupby(["Part Number", "Nama Produk", "Lot Number"]):
-            pn_str = clean_str(pn_v).upper()
-            nama_str = clean_str(nama_v)
-            lot_str = clean_str(lot_v)
+            pn_str = core.clean_str(pn_v).upper()
+            nama_str = core.clean_str(nama_v)
+            lot_str = core.clean_str(lot_v)
 
             is_pec_mask = grp["Keterangan"].str.contains("Pecahan|Eceran", case=False, na=False)
             jml_p = int((~is_pec_mask).sum())
@@ -387,7 +266,7 @@ elif st.session_state.slide == 2:
                 "Part Number": pn_str,
                 "Nama Produk": nama_str,
                 "Lot Number": lot_str,
-                "FIFO_Key": parse_fifo_lot_key(lot_str),
+                "FIFO_Key": core.parse_fifo_key(lot_str),
                 "Pallet": jml_p,
                 "Pecahan": jml_d,
                 "Satuan": core.get_satuan_kemasan(pn_str),
@@ -416,7 +295,7 @@ elif st.session_state.slide == 2:
                     with st.spinner("Menyimpan Approval QC untuk seluruh lot pending..."):
                         ringkas_tele = []
                         for _, rp in df_pending_only.iterrows():
-                            update_qc_slot_terplot(
+                            core.update_qc_slot_terplot(
                                 jk_aktif, cust_aktif,
                                 rp["Part Number"], rp["Lot Number"],
                                 "APPROVED", st.session_state.operator, cat_massal
@@ -493,7 +372,7 @@ elif st.session_state.slide == 2:
                 with c_b1:
                     if st.button("✅ APPROVE", type="primary", use_container_width=True, key=f"app_btn_{pn_now}_{lot_now}_{idx}"):
                         with st.spinner("Menyimpan approval QC..."):
-                            update_qc_slot_terplot(
+                            core.update_qc_slot_terplot(
                                 jk_aktif, cust_aktif, pn_now, lot_now,
                                 "APPROVED", st.session_state.operator, cat_input
                             )
@@ -529,7 +408,7 @@ elif st.session_state.slide == 2:
                             st.error("⚠️ Isi alasan penahanan pada kolom Catatan sebelum klik HOLD!")
                         else:
                             with st.spinner("Menyimpan status HOLD QC..."):
-                                update_qc_slot_terplot(
+                                core.update_qc_slot_terplot(
                                     jk_aktif, cust_aktif, pn_now, lot_now,
                                     "HOLD", st.session_state.operator, cat_input
                                 )
@@ -559,7 +438,7 @@ elif st.session_state.slide == 2:
                 with c_b3:
                     if st_qc != "PENDING":
                         if st.button("🔄 Reset", use_container_width=True, key=f"rst_btn_{pn_now}_{lot_now}_{idx}"):
-                            update_qc_slot_terplot(
+                            core.update_qc_slot_terplot(
                                 jk_aktif, cust_aktif, pn_now, lot_now,
                                 "PENDING", st.session_state.operator, ""
                             )
