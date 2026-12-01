@@ -1,0 +1,1100 @@
+import hmac
+from datetime import datetime, timedelta
+import pandas as pd
+import streamlit as st
+
+from .algorithms import hitung_kandidat_rak_inbound
+from .config import NAMA_DATABASE, PART_KHUSUS_TOP_TIER, db
+from .db_store import (
+    _sync_kolom_to_supabase,
+    catat_log_mutasi,
+    get_all_racking_data,
+    get_df_master_terfilter,
+    get_qc_approval_map,
+    get_status_qc_lot,
+    hapus_draft_inbound,
+    muat_draft_inbound,
+    muat_draft_outbound,
+    muat_undo_firestore,
+    simpan_draft_inbound,
+    simpan_undo_firestore,
+    tutup_undo_firestore,
+)
+from .rules import _kapasitas_baris
+from .transactions import proses_inbound_multi_transaction, proses_pengambilan_stok
+from .utils import (
+    _parse_dt_wib,
+    escape_html,
+    format_nama_warna_bold,
+    get_satuan_kemasan,
+    get_waktu_jkt,
+    kirim_notif_telegram,
+)
+
+
+def inject_custom_css(accent_color: str = "#10B981", accent_border: str = "#059669", accent_bg_rgba: str = "rgba(16, 185, 129, 0.1)"):
+    st.markdown(
+        f"""
+        <style>
+            #MainMenu {{visibility: hidden;}}
+            header {{visibility: hidden;}}
+            footer {{visibility: hidden;}}
+
+            .stButton>button {{
+                min-height: 70px;
+                height: auto;
+                font-size: 16px;
+                font-weight: 600;
+                border-radius: 12px;
+                white-space: pre-wrap;
+                word-wrap: break-word;
+                text-align: left;
+                padding: 14px;
+                box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1);
+                transition: all 0.15s ease-in-out;
+            }}
+
+            button[kind="primary"] {{
+                background-color: {accent_color} !important;
+                border-color: {accent_border} !important;
+                color: white !important;
+                font-size: 18px !important;
+                text-align: center !important;
+            }}
+
+            .btn-undo > button {{
+                background-color: #DC2626 !important;
+                border-color: #EF4444 !important;
+                color: white !important;
+                text-align: center !important;
+            }}
+
+            .btn-center > button {{
+                text-align: center !important;
+                font-size: 19px !important;
+            }}
+
+            .btn-header-action > button {{
+                min-height: 58px !important;
+                padding: 8px 10px !important;
+                font-size: 13px !important;
+                text-align: center !important;
+            }}
+
+            .btn-compact > button {{
+                min-height: 44px !important;
+                padding: 8px 12px !important;
+                font-size: 14px !important;
+                text-align: center !important;
+            }}
+
+            .progress-container {{
+                font-size: 13px;
+                font-weight: 500;
+                margin-bottom: 15px;
+                padding-bottom: 10px;
+                border-bottom: 1px solid var(--border-color);
+                text-align: center;
+            }}
+            .step-active {{ color: {accent_color}; font-weight: bold; background: {accent_bg_rgba}; padding: 4px 8px; border-radius: 6px; }}
+            .step-inactive {{ color: var(--text-color); opacity: 0.6; }}
+
+            .db-info-box {{
+                background-color: var(--secondary-background-color);
+                border: 1px solid var(--border-color);
+                padding: 10px 14px;
+                border-radius: 10px;
+                margin-bottom: 10px;
+            }}
+
+            .cek-fisik-box {{
+                background-color: var(--secondary-background-color);
+                border-left: 5px solid {accent_color};
+                padding: 12px 14px;
+                border-radius: 8px;
+                margin: 10px 0;
+            }}
+
+            .btn-gramasi > button {{ font-size: 20px !important; text-align: center !important; }}
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def render_progress_bar(current_slide: int, mode_transaksi: str):
+    config_steps = {
+        "STAGING": (["Pilih Rak", "Produk & Lot", "Outbound"], {1: 1, 2: 2, 3: 3}),
+        "QC": (["Jadwal & Customer", "Approval Lot"], {1: 1, 2: 2}),
+        "OUTBOUND_PLOT": (["Jadwal & Customer", "Turun ke Staging", "Selesai"], {1: 1, 2: 2, 3: 3}),
+        "OUTBOUND_QC": (["Kategori", "Gramasi", "Item", "Rak Approved", "Staging"], {2: 1, 3: 2, 4: 3, 5: 4, 6: 5}),
+        "INBOUND": (["Aksi", "Kategori", "Item", "Input", "Lokasi", "Selesai"], {1: 1, 2: 2, 3: 2, 4: 3, 5: 4, 6: 5, 7: 6}),
+        "INBOUND_SISA": (["Aksi", "Kategori", "Item", "Input", "Lokasi", "Selesai"], {1: 1, 2: 2, 3: 2, 4: 3, 5: 4, 6: 5, 7: 6}),
+        "WIP": (["Aksi", "Kategori", "Item", "Lokasi", "Selesai"], {1: 1, 2: 2, 3: 2, 4: 3, 5: 4, 6: 5}),
+        "OUTBOUND": (["Aksi", "Kategori", "Item", "Lokasi", "Selesai"], {1: 1, 2: 2, 3: 2, 4: 3, 5: 4, 6: 5}),
+    }
+    steps, idx_map = config_steps.get(
+        mode_transaksi,
+        (["Aksi", "Kategori", "Item", "Proses", "Selesai"], {1: 1, 2: 2, 3: 2, 4: 3, 5: 4, 6: 5, 7: 5}),
+    )
+
+    curr_step = idx_map.get(current_slide, 1)
+    parts = [
+        f"<span class='{'step-active' if i == curr_step else 'step-inactive'}'>{s}</span>"
+        for i, s in enumerate(steps, 1)
+    ]
+    st.markdown(
+        "<div class='progress-container'>" + " <span style='opacity: 0.5;'>➔</span> ".join(parts) + "</div>",
+        unsafe_allow_html=True,
+    )
+
+
+def render_header_dan_undo(app_title, accent_color, prefix_app, mode_badge="", reset_keys=None, show_undo=True):
+    col_hdr, col_sync, col_op = st.columns([2.6, 1.2, 1.2])
+    with col_hdr:
+        st.markdown(
+            f"""
+            <div class="db-info-box">
+                <div style="font-size: 14px; font-weight: bold; color: {accent_color};">
+                    🧭 {app_title}
+                </div>
+                <div style="font-size: 12px; opacity: 0.85; margin-top: 2px;">
+                    👤 <strong>{st.session_state.operator}</strong>  |  📡 {NAMA_DATABASE}{mode_badge}
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+    with col_sync:
+        st.markdown('<div class="btn-header-action">', unsafe_allow_html=True)
+        if st.button("🔄 Sinkronkan\nStok", use_container_width=True, help="Muat ulang data rak & status QC terbaru"):
+            get_all_racking_data.clear()
+            get_qc_approval_map.clear()
+            st.toast("Data rak & QC berhasil disinkronkan!", icon="🔄")
+            st.rerun()
+        st.markdown("</div>", unsafe_allow_html=True)
+    with col_op:
+        st.markdown('<div class="btn-header-action">', unsafe_allow_html=True)
+        if st.button("👤 Ganti\nOperator", use_container_width=True):
+            st.session_state.operator = None
+            st.session_state.undo_record = None
+            st.session_state.inbound_draft = None
+            st.session_state.outbound_draft = None
+            if reset_keys:
+                for rk in reset_keys:
+                    st.session_state[rk] = None
+            st.session_state.slide = 0
+            st.rerun()
+        st.markdown("</div>", unsafe_allow_html=True)
+
+    if not show_undo:
+        return
+
+    undo_rec = st.session_state.get("undo_record")
+    if undo_rec and undo_rec.get("status") == "DONE":
+        masih_berlaku = True
+        created_dt = _parse_dt_wib(undo_rec.get("created_at"))
+        if created_dt is not None and (get_waktu_jkt() - created_dt) > timedelta(minutes=30):
+            masih_berlaku = False
+            st.session_state.undo_record = None
+
+        if masih_berlaku:
+            mode_undo = undo_rec.get("mode", "TRANSAKSI")
+            created_txt = str(undo_rec.get("created_at", ""))
+            jam_txt = created_txt[-8:] if len(created_txt) >= 8 else created_txt
+            with st.container(border=True):
+                st.success(f"✅ **BERHASIL ({mode_undo}):** {undo_rec.get('action_msg', '')}")
+                st.caption(f"⏱️ Opsi Undo tersedia selama 30 menit (Input pukul {jam_txt} WIB)")
+                c_u1, c_u2 = st.columns(2)
+                with c_u1:
+                    st.markdown('<div class="btn-undo">', unsafe_allow_html=True)
+                    if st.button("⏪ BATALKAN (UNDO)", use_container_width=True):
+                        with st.spinner("Memulihkan posisi stok..."):
+                            kol_terdampak = []
+                            for kol, dat in undo_rec.get("undo_dict", {}).items():
+                                _sync_kolom_to_supabase(kol, dat)
+                                kol_terdampak.append(kol)
+
+                            get_all_racking_data.clear()
+                            tutup_undo_firestore(prefix_app, st.session_state.operator, "UNDONE")
+                            catat_log_mutasi(
+                                f"PEMBATALAN (UNDO {mode_undo})",
+                                ",".join(kol_terdampak),
+                                "ALL",
+                                "Koreksi Sistem",
+                                "-",
+                                "-",
+                                0,
+                                0,
+                                0,
+                                f"Dibatalkan oleh: {st.session_state.operator}",
+                            )
+                            pesan_undo = (
+                                f"⏪ <b>UNDO {mode_undo} - RACK NAVIGATOR</b>\n"
+                                f"━━━━━━━━━━━━━━━━━━\n"
+                                f"📍 <b>Kolom Dipulihkan:</b> {', '.join(kol_terdampak)}\n"
+                                f"👤 <b>Operator:</b> {escape_html(st.session_state.operator)}\n"
+                                f"🕒 <b>Waktu:</b> {get_waktu_jkt().strftime('%H:%M:%S WIB')}"
+                            )
+                            kirim_notif_telegram(pesan_undo)
+                            st.rerun()
+                    st.markdown("</div>", unsafe_allow_html=True)
+                with c_u2:
+                    if st.button("TUTUP / LANJUT", use_container_width=True):
+                        tutup_undo_firestore(prefix_app, st.session_state.operator, "CLOSED")
+                        st.rerun()
+
+    elif undo_rec and undo_rec.get("status") == "UNDONE":
+        with st.container(border=True):
+            st.warning("⏪ **Transaksi dibatalkan.** Stok kembali ke posisi semula.")
+            if st.button("TUTUP PESAN", use_container_width=True):
+                st.session_state.undo_record = None
+                st.rerun()
+
+
+def get_daftar_akun_operator() -> dict:
+    try:
+        raw_auth = dict(st.secrets["auth_operators"])
+        return {str(k).strip(): str(v).strip() for k, v in raw_auth.items() if str(k).strip()}
+    except Exception:
+        return {}
+
+
+def verifikasi_login_operator(username_input: str, password_input: str):
+    akun_map = get_daftar_akun_operator()
+    if not akun_map:
+        return False, "Konfigurasi [auth_operators] belum diatur di Streamlit Secrets."
+
+    u_clean = str(username_input).strip()
+    p_clean = str(password_input).strip()
+    if not u_clean or not p_clean:
+        return False, "Username dan PIN/Password wajib diisi."
+
+    for nama_terdaftar, pass_terdaftar in akun_map.items():
+        if nama_terdaftar.lower() == u_clean.lower():
+            if hmac.compare_digest(p_clean, pass_terdaftar):
+                return True, nama_terdaftar
+            return False, "PIN / Password salah!"
+
+    return False, f"Username '{u_clean}' tidak terdaftar."
+
+
+def _selesaikan_login(prefix_app: str, nama_op: str, slide_tujuan: int, default_mode, load_draft_type, sel_key: str):
+    st.session_state.operator = nama_op
+    if default_mode:
+        st.session_state.mode_transaksi = default_mode
+    muat_undo_firestore(prefix_app, nama_op)
+    if load_draft_type == "INBOUND":
+        muat_draft_inbound(prefix_app, nama_op)
+    elif load_draft_type == "OUTBOUND":
+        muat_draft_outbound(prefix_app, nama_op)
+    st.session_state[sel_key] = None
+    st.session_state.slide = slide_tujuan
+    st.rerun()
+
+
+def render_login_operator(
+    app_title, subtitle, accent_color, prefix_app, operator_list,
+    slide_tujuan: int = 1, default_mode=None, load_draft_type=None
+):
+    st.markdown(
+        f"""
+        <div class="db-info-box" style="text-align: center;">
+            <div style="font-size: 18px; font-weight: bold; color: {accent_color};">
+                🔐 {app_title}
+            </div>
+            <div style="font-size: 13px; opacity: 0.85; margin-top: 4px;">
+                {subtitle}
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    sel_key = f"_login_selected_user_{prefix_app}"
+    if sel_key not in st.session_state:
+        st.session_state[sel_key] = None
+
+    if st.session_state[sel_key] is None:
+        st.markdown("**1. Pilih Nama Operator Bertugas:**")
+        st.markdown('<div class="btn-center">', unsafe_allow_html=True)
+        for i in range(0, len(operator_list), 2):
+            cols = st.columns(2)
+            for j in range(2):
+                if i + j < len(operator_list):
+                    op_now = operator_list[i + j]
+                    with cols[j]:
+                        if st.button(f"👤 {op_now}", key=f"sel_op_{prefix_app}_{op_now}", use_container_width=True):
+                            st.session_state[sel_key] = op_now
+                            st.rerun()
+        st.markdown("</div>", unsafe_allow_html=True)
+
+        st.write("")
+        with st.expander("➕ Login Username Manual / Operator Pengganti"):
+            with st.form(key=f"form_manual_login_{prefix_app}", clear_on_submit=False):
+                u_man = st.text_input("Username", placeholder="Cth: Operator_Pengganti")
+                p_man = st.text_input("PIN / Password", type="password", placeholder="Masukkan PIN/Password...")
+                if st.form_submit_button("🔓 MASUK", type="primary", use_container_width=True):
+                    ok, res = verifikasi_login_operator(u_man, p_man)
+                    if ok:
+                        _selesaikan_login(prefix_app, res, slide_tujuan, default_mode, load_draft_type, sel_key)
+                    else:
+                        st.error(f"❌ {res}")
+    else:
+        nama_dipilih = st.session_state[sel_key]
+        if st.button("🔙 GANTI NAMA OPERATOR", key=f"back_sel_op_{prefix_app}"):
+            st.session_state[sel_key] = None
+            st.rerun()
+
+        with st.container(border=True):
+            st.markdown(
+                f"<div style='text-align:center;font-size:17px;margin-bottom:8px;'>"
+                f"Login sebagai: <strong style='color:{accent_color};'>👤 {escape_html(nama_dipilih)}</strong>"
+                f"</div>",
+                unsafe_allow_html=True,
+            )
+            with st.form(key=f"form_pin_login_{prefix_app}", clear_on_submit=True):
+                pin_input = st.text_input("Masukkan PIN / Password:", type="password", placeholder="••••")
+                if st.form_submit_button("🔓 VERIFIKASI & MASUK", type="primary", use_container_width=True):
+                    ok, res = verifikasi_login_operator(nama_dipilih, pin_input)
+                    if ok:
+                        _selesaikan_login(prefix_app, res, slide_tujuan, default_mode, load_draft_type, sel_key)
+                    else:
+                        st.error(f"❌ {res}")
+
+
+def render_pemilihan_produk(df_master: pd.DataFrame, allow_back_to_slide1: bool = True):
+    df_aktif = get_df_master_terfilter(df_master)
+
+    if st.session_state.slide == 2:
+        if allow_back_to_slide1 and st.button("🔙 GANTI AKSI"):
+            st.session_state.mode_transaksi = None
+            st.session_state.slide = 1
+            st.rerun()
+
+        st.markdown("### Pilih Kategori Produk")
+        if st.session_state.get("mode_transaksi") == "WIP":
+            st.caption("🏭 *Menampilkan khusus item bahan WIP (Seluruh Preform, Cup Color, & Cup Mountea/JDB).*")
+
+        urutan_kategori = ["PREFORM", "CUP NATURAL", "CUP COLOR", "CUP PRINTING", "CAP"]
+        kategori_ada = [k for k in urutan_kategori if k in set(df_aktif["Kategori"].unique())] or urutan_kategori
+
+        for i in range(0, len(kategori_ada), 2):
+            cols = st.columns(2)
+            for j in range(2):
+                if i + j < len(kategori_ada):
+                    kat = kategori_ada[i + j]
+                    lbl = "CAP (TUTUP)" if kat == "CAP" else kat
+                    with cols[j]:
+                        if st.button(lbl, key=f"kat_{kat}", use_container_width=True):
+                            st.session_state.kategori = kat
+                            st.session_state.slide = 3
+                            st.rerun()
+
+    elif st.session_state.slide == 3:
+        if st.button("🔙 KEMBALI"):
+            st.session_state.slide = 2
+            st.rerun()
+        st.markdown(f"### Gramasi: **{st.session_state.kategori}**")
+        list_gramasi = sorted(df_aktif[df_aktif["Kategori"] == st.session_state.kategori]["Gramasi"].unique())
+
+        st.markdown('<div class="btn-gramasi">', unsafe_allow_html=True)
+        for i in range(0, len(list_gramasi), 2):
+            cols = st.columns(2)
+            for j in range(2):
+                if i + j < len(list_gramasi):
+                    with cols[j]:
+                        if st.button(f"{list_gramasi[i + j]}", key=f"g_{i + j}", use_container_width=True):
+                            st.session_state.gramasi = list_gramasi[i + j]
+                            st.session_state.slide = 4
+                            st.rerun()
+        st.markdown("</div>", unsafe_allow_html=True)
+
+    elif st.session_state.slide == 4:
+        if st.button("🔙 KEMBALI"):
+            st.session_state.slide = 3
+            st.rerun()
+        st.markdown("### Pilih Item Spesifik")
+        st.caption(f"{st.session_state.kategori} | {st.session_state.gramasi}")
+
+        df_item = df_aktif[(df_aktif["Kategori"] == st.session_state.kategori) & (df_aktif["Gramasi"] == st.session_state.gramasi)]
+        kemasan_badge = {"D": "[📦 DUS] ", "G": "[📦 DUS] ", "C": "[👝 SAK] ", "A": "[🗃️ NICTAINER] "}
+        for idx, row in df_item.iterrows():
+            nama_brg = row["Nama Barang"]
+            part_num = str(row["Part Number"]).strip().upper()
+            tipe_kemasan = kemasan_badge.get(part_num[-1], "") if part_num else ""
+            if st.button(f"{tipe_kemasan}{format_nama_warna_bold(nama_brg)}", use_container_width=True, key=f"btn_item_{idx}"):
+                st.session_state.item = nama_brg
+                st.session_state.pilih_part = part_num
+                st.session_state.slide = 5
+                st.rerun()
+
+
+def render_alur_inbound_terpadu(
+    prefix_app, judul_inbound, default_sisi_masuk: str = "BELAKANG",
+    jenis_log: str = "INBOUND (Remote)", judul_tele: str = "INBOUND - RACK NAVIGATOR",
+    mode_undo_label: str = "INBOUND", reset_keys=None
+):
+    if st.session_state.slide == 5:
+        if st.button("🔙 GANTI ITEM"):
+            st.session_state.slide = 4 if st.session_state.get("gramasi") else 2
+            st.rerun()
+
+        st.markdown(f"### {judul_inbound}")
+        st.info(format_nama_warna_bold(st.session_state.item))
+        if str(st.session_state.pilih_part).strip().upper() in PART_KHUSUS_TOP_TIER:
+            st.caption("🏗️ *Item Zona Khusus: Utama di Rak F5–F16, jika penuh dialihkan ke G17–G28.*")
+
+        satuan_otomatis = get_satuan_kemasan(st.session_state.pilih_part)
+        opsi_sisi = [
+            "BELAKANG (Normal - Lanjut Antrean Belakang)",
+            "DEPAN (Push-Back - Dorong Stok Lama ke Dalam)",
+        ]
+        idx_default_sisi = 1 if st.session_state.get("in_sisi_masuk", default_sisi_masuk) == "DEPAN" else 0
+
+        with st.container(border=True):
+            st.markdown("**🏷️ Susun Nomor Lot Produksi:**")
+            mode_lot_manual = st.checkbox("✏️ Input Manual (Jika format lot non-standar)", value=False, key=f"chk_lot_man_{prefix_app}")
+
+            if mode_lot_manual:
+                in_lot = st.text_input("Nomor Lot Manual", value=st.session_state.get("in_lot") or "", placeholder="Cth: 1A1231126").strip().upper()
+            else:
+                lot_awal = str(st.session_state.get("in_lot") or "").strip().upper()
+                opsi_mesin, opsi_grup, opsi_shift = ["1", "2", "3", "4", "5"], ["A", "B", "C", "D"], ["1", "2", "3"]
+                idx_m, idx_g, idx_s = 0, 0, 0
+                tgl_default = get_waktu_jkt().date()
+
+                if len(lot_awal) == 9:
+                    if lot_awal[0] in opsi_mesin:
+                        idx_m = opsi_mesin.index(lot_awal[0])
+                    if lot_awal[1] in opsi_grup:
+                        idx_g = opsi_grup.index(lot_awal[1])
+                    if lot_awal[2] in opsi_shift:
+                        idx_s = opsi_shift.index(lot_awal[2])
+                    try:
+                        tgl_default = datetime.strptime(lot_awal[3:], "%d%m%y").date()
+                    except Exception:
+                        pass
+
+                c_l1, c_l2, c_l3, c_l4 = st.columns([1, 1, 1, 1.8])
+                with c_l1:
+                    sel_mesin = st.selectbox("Mesin", opsi_mesin, index=idx_m, key=f"lot_m_{prefix_app}")
+                with c_l2:
+                    sel_grup = st.selectbox("Grup", opsi_grup, index=idx_g, key=f"lot_g_{prefix_app}")
+                with c_l3:
+                    sel_shift = st.selectbox("Shift", opsi_shift, index=idx_s, key=f"lot_s_{prefix_app}")
+                with c_l4:
+                    sel_tgl = st.date_input("Tanggal", value=tgl_default, format="DD/MM/YYYY", key=f"lot_d_{prefix_app}")
+
+                in_lot = f"{sel_mesin}{sel_grup}{sel_shift}{sel_tgl.strftime('%d%m%y')}"
+                st.markdown(
+                    f"<div style='background:rgba(16,185,129,0.12); border:1px solid #10B981; "
+                    f"padding:8px 12px; border-radius:8px; text-align:center; margin-top:4px;'>"
+                    f"Hasil Nomor Lot: <span style='font-size:20px; font-weight:bold; letter-spacing:1.5px;'>{in_lot}</span>"
+                    f"</div>",
+                    unsafe_allow_html=True,
+                )
+
+        with st.container(border=True):
+            c_q1, c_q2 = st.columns(2)
+            with c_q1:
+                in_qty_p = st.number_input(
+                    "Berapa Pallet Utuh?",
+                    min_value=0,
+                    value=st.session_state.get("in_qty_p") if st.session_state.get("in_qty_p") is not None else 1,
+                )
+            with c_q2:
+                in_qty_c = st.number_input(
+                    f"Qty Pecahan ({satuan_otomatis})",
+                    min_value=0,
+                    value=st.session_state.get("in_qty_c") if st.session_state.get("in_qty_c") is not None else 0,
+                )
+            sisi_pilihan = st.radio("🚪 Pintu Masuk Shuttle Racking:", options=opsi_sisi, index=idx_default_sisi)
+
+        st.write("")
+        if st.button("🔍 HITUNG ALOKASI RAK OTOMATIS", type="primary", use_container_width=True):
+            if not in_lot.strip():
+                st.error("⚠️ Nomor Lot wajib diisi!")
+            elif in_qty_p == 0 and in_qty_c == 0:
+                st.error("⚠️ Masukkan minimal 1 kuantitas!")
+            else:
+                st.session_state.in_lot = in_lot.strip().upper()
+                st.session_state.in_qty_p = in_qty_p
+                st.session_state.in_qty_c = in_qty_c
+                st.session_state.in_tipe_c = satuan_otomatis
+                st.session_state.in_sisi_masuk = "DEPAN" if sisi_pilihan.startswith("DEPAN") else "BELAKANG"
+                st.session_state.in_rak_skip = []
+                st.session_state.slide = 6
+                st.rerun()
+
+    elif st.session_state.slide == 6:
+        if st.button("🔙 UBAH INPUT"):
+            st.session_state.in_rak_skip = []
+            st.session_state.slide = 5
+            st.rerun()
+
+        if st.session_state.get("in_rak_skip") is None:
+            st.session_state.in_rak_skip = []
+
+        sisi_masuk = st.session_state.get("in_sisi_masuk", default_sisi_masuk)
+        sisi_label = "Depan" if sisi_masuk == "DEPAN" else "Belakang"
+        sisi_color = "#3B82F6" if sisi_masuk == "DEPAN" else "#10B981"
+        part_aktif = str(st.session_state.pilih_part).strip().upper()
+        lot_aktif = str(st.session_state.in_lot or "").strip()
+        qty_p_in = int(st.session_state.in_qty_p or 0)
+        qty_c_in = int(st.session_state.in_qty_c or 0)
+        satuan_c = st.session_state.in_tipe_c
+        total_slot_butuh = qty_p_in + (1 if qty_c_in > 0 else 0)
+
+        st.markdown("### Rekomendasi Lokasi Rak")
+        teks_pec_hdr = f" + {qty_c_in} {satuan_c}" if qty_c_in > 0 else ""
+        with st.container(border=True):
+            st.markdown(f"📦 {format_nama_warna_bold(st.session_state.item)}")
+            st.markdown(
+                f"<div style='font-size:13px; opacity:0.9;'>Lot: <strong>{lot_aktif}</strong>  |  "
+                f"Total: <strong>{qty_p_in} Pallet{teks_pec_hdr}</strong>  |  "
+                f"Masuk: <span style='color:{sisi_color}; font-weight:bold;'>{sisi_label.upper()}</span></div>",
+                unsafe_allow_html=True,
+            )
+
+        with st.spinner("📐 Mencari lorong rak terbaik..."):
+            semua_data = get_all_racking_data()
+            df_kandidat = hitung_kandidat_rak_inbound(
+                semua_data, st.session_state.item, part_aktif, sisi_masuk=sisi_masuk, target_lot=lot_aktif
+            )
+            in_is_sac = part_aktif.endswith("C")
+
+            if df_kandidat.empty:
+                st.error(
+                    "❌ Seluruh rak zona khusus JDO (F5–F16 & G17–G28) penuh!"
+                    if part_aktif in PART_KHUSUS_TOP_TIER
+                    else "❌ Seluruh rak penuh atau tidak memenuhi syarat posisi item!"
+                )
+            else:
+                if in_is_sac:
+                    st.caption("🛡️ *Rak Sak sisa ≤ 1 slot otomatis dilewati (toleransi panjang fisik).*")
+
+                rak_skip_list = st.session_state.in_rak_skip
+                if rak_skip_list:
+                    df_kandidat = df_kandidat[~df_kandidat["Loc"].isin(rak_skip_list)].reset_index(drop=True)
+
+                total_kapasitas_gudang = int(df_kandidat["SisaSlot"].sum()) if not df_kandidat.empty else 0
+                if total_kapasitas_gudang < total_slot_butuh:
+                    zona_teks = "zona khusus JDO (F5–F16 & G17–G28)" if part_aktif in PART_KHUSUS_TOP_TIER else "gudang"
+                    st.error(
+                        f"❌ Total sisa kapasitas {zona_teks} ({total_kapasitas_gudang} palet) tidak mencukupi untuk menampung {total_slot_butuh} palet!"
+                    )
+                else:
+                    rencana_alokasi = []
+                    sisa_utuh, sisa_pecahan = qty_p_in, qty_c_in
+
+                    for _, row in df_kandidat.iterrows():
+                        if sisa_utuh == 0 and sisa_pecahan == 0:
+                            break
+                        kap = int(row["SisaSlot"])
+                        ambil_p = min(sisa_utuh, kap)
+                        sisa_utuh -= ambil_p
+                        kap_sisa = kap - ambil_p
+
+                        ambil_c = sisa_pecahan if (sisa_utuh == 0 and sisa_pecahan > 0 and kap_sisa >= 1) else 0
+                        if ambil_c > 0:
+                            sisa_pecahan = 0
+
+                        if ambil_p > 0 or ambil_c > 0:
+                            rencana_alokasi.append(
+                                {
+                                    "Kolom": row["Kolom"],
+                                    "Baris": int(row["Baris"]),
+                                    "qty_p": ambil_p,
+                                    "qty_c": ambil_c,
+                                    "Status": row["Status"],
+                                    "IsiEksisting": row["IsiEksisting"],
+                                    "SisaSlot": int(row["SisaSlot"]),
+                                }
+                            )
+
+                    draft_sig = f"S6|{st.session_state.item}|{lot_aktif}|{qty_p_in}|{qty_c_in}|{sisi_masuk}|" + ",".join(
+                        f"{x['Kolom']}-{x['Baris']}:{x['qty_p']}:{x['qty_c']}" for x in rencana_alokasi
+                    )
+                    if st.session_state.get("_last_draft_sig") != draft_sig:
+                        simpan_draft_inbound(
+                            prefix_app,
+                            st.session_state.operator,
+                            {
+                                "kategori": st.session_state.get("kategori") or "",
+                                "gramasi": st.session_state.get("gramasi") or "",
+                                "item": st.session_state.item,
+                                "pilih_part": part_aktif,
+                                "in_lot": lot_aktif,
+                                "in_qty_p": qty_p_in,
+                                "in_qty_c": qty_c_in,
+                                "in_tipe_c": satuan_c,
+                                "in_sisi_masuk": sisi_masuk,
+                                "in_rak_skip": rak_skip_list,
+                                "alokasi_terpilih": rencana_alokasi,
+                                "last_slide": 6,
+                            },
+                        )
+                        st.session_state["_last_draft_sig"] = draft_sig
+
+                    st.info("💾 **Draft tersimpan otomatis.** Layar HP/tablet aman dimatikan selama proses muat ke rak.")
+
+                    for i_alok, al in enumerate(rencana_alokasi, 1):
+                        loc_str = f"{al['Kolom']}-{al['Baris']}"
+                        teks_pec = f" + {al['qty_c']} {satuan_c}" if al["qty_c"] > 0 else ""
+                        slot_dipakai = al["qty_p"] + (1 if al["qty_c"] > 0 else 0)
+                        sisa_setelah = al["SisaSlot"] - slot_dipakai
+                        instruksi_baris = (
+                            f"Isi dari {sisi_label} sampai penuh ± {al['qty_p']} Pallet{teks_pec}"
+                            if sisa_setelah == 0
+                            else f"Isi dari {sisi_label} ± {al['qty_p']} Pallet{teks_pec}"
+                        )
+
+                        with st.container(border=True):
+                            c_info, c_skip = st.columns([3.3, 1.3])
+                            with c_info:
+                                st.markdown(f"<div style='font-size:20px; font-weight:bold;'>{i_alok}. 📍 RAK {loc_str}</div>", unsafe_allow_html=True)
+                                st.markdown(f"➡️ **{instruksi_baris}**")
+                                st.caption(f"Kondisi rak: {al['IsiEksisting']}")
+                            with c_skip:
+                                st.markdown('<div class="btn-compact">', unsafe_allow_html=True)
+                                if st.button("🚫 Lewati", key=f"skip_{prefix_app}_{loc_str}_{i_alok}", use_container_width=True):
+                                    st.session_state.in_rak_skip.append(loc_str)
+                                    st.rerun()
+                                st.markdown("</div>", unsafe_allow_html=True)
+
+                if rak_skip_list:
+                    c_sk1, c_sk2 = st.columns([3.2, 1.4])
+                    with c_sk1:
+                        st.caption(f"🚫 Dilewati: **{', '.join(rak_skip_list)}**")
+                    with c_sk2:
+                        st.markdown('<div class="btn-compact">', unsafe_allow_html=True)
+                        if st.button("↩️ Reset", key=f"reset_skip_{prefix_app}", use_container_width=True):
+                            st.session_state.in_rak_skip = []
+                            st.rerun()
+                        st.markdown("</div>", unsafe_allow_html=True)
+
+                if total_kapasitas_gudang >= total_slot_butuh:
+                    st.write("")
+                    if st.button("✅ LANJUT KE KONFIRMASI AKTUAL", type="primary", use_container_width=True):
+                        st.session_state.alokasi_terpilih = rencana_alokasi
+                        st.session_state.slide = 7
+                        st.rerun()
+
+    elif st.session_state.slide == 7:
+        if st.button("🔙 BATAL (UBAH ALOKASI)"):
+            st.session_state.slide = 6
+            st.rerun()
+
+        alokasi = st.session_state.alokasi_terpilih or []
+        sisi_masuk = st.session_state.get("in_sisi_masuk", default_sisi_masuk)
+        sisi_str = "DEPAN (Push-Back)" if sisi_masuk == "DEPAN" else "BELAKANG (Normal)"
+        target_p_awal = int(st.session_state.in_qty_p or 0)
+        target_c_awal = int(st.session_state.in_qty_c or 0)
+        satuan_c = st.session_state.in_tipe_c
+        in_is_sac = str(st.session_state.pilih_part).strip().upper().endswith("C")
+        lot_aktif = str(st.session_state.in_lot or "").strip()
+
+        st.markdown(f"### Konfirmasi Aktual {judul_inbound}")
+        with st.container(border=True):
+            st.markdown(format_nama_warna_bold(st.session_state.item))
+            st.markdown(f"**Lot:** `{lot_aktif}`  |  **Pintu:** {sisi_str}")
+            teks_pec_target = f", {target_c_awal} {satuan_c}" if target_c_awal > 0 else ""
+            st.caption(f"Rencana Awal: {target_p_awal} Pallet Utuh{teks_pec_target} *(Ubah angka di bawah jika aktual lapangan berbeda)*")
+
+        st.markdown("**Penempatan Aktual per Lorong Rak:**")
+        alokasi_aktual = []
+        indeks_hapus = None
+
+        for idx_a, al in enumerate(alokasi):
+            b_int = int(al["Baris"])
+            max_sac, max_dus = _kapasitas_baris(b_int)
+            max_fisik_baris = max_sac if in_is_sac else max_dus
+
+            with st.container(border=True):
+                c_hdr1, c_hdr2 = st.columns([3.5, 1.2])
+                with c_hdr1:
+                    st.markdown(f"📍 **Rak {al['Kolom']}-{b_int}**  |  <span style='font-size:12px;'>{al['Status']}</span>", unsafe_allow_html=True)
+                with c_hdr2:
+                    if len(alokasi) > 1:
+                        st.markdown('<div class="btn-compact">', unsafe_allow_html=True)
+                        if st.button("🗑️ Hapus", key=f"del_alok_{prefix_app}_{idx_a}", use_container_width=True):
+                            indeks_hapus = idx_a
+                        st.markdown("</div>", unsafe_allow_html=True)
+
+                c_in1, c_in2 = st.columns(2)
+                with c_in1:
+                    val_p = st.number_input(
+                        "Pallet Utuh Aktual", min_value=0, max_value=max_fisik_baris, step=1,
+                        value=int(al["qty_p"]), key=f"akt_p_{prefix_app}_{al['Kolom']}_{b_int}_{idx_a}",
+                    )
+                with c_in2:
+                    val_c = st.number_input(
+                        f"Pecahan Aktual ({satuan_c})", min_value=0, step=1,
+                        value=int(al["qty_c"]), key=f"akt_c_{prefix_app}_{al['Kolom']}_{b_int}_{idx_a}",
+                    )
+                alokasi_aktual.append({"Kolom": al["Kolom"], "Baris": b_int, "qty_p": val_p, "qty_c": val_c, "Status": al["Status"]})
+
+        if indeks_hapus is not None:
+            alokasi.pop(indeks_hapus)
+            st.session_state.alokasi_terpilih = alokasi
+            st.rerun()
+
+        st.session_state.alokasi_terpilih = alokasi_aktual
+
+        draft_sig_s7 = f"S7|{st.session_state.item}|{lot_aktif}|{target_p_awal}|{target_c_awal}|{sisi_masuk}|" + ",".join(
+            f"{x['Kolom']}-{x['Baris']}:{x['qty_p']}:{x['qty_c']}" for x in alokasi_aktual
+        )
+        if st.session_state.get("_last_draft_sig") != draft_sig_s7:
+            simpan_draft_inbound(
+                prefix_app,
+                st.session_state.operator,
+                {
+                    "kategori": st.session_state.get("kategori") or "",
+                    "gramasi": st.session_state.get("gramasi") or "",
+                    "item": st.session_state.item,
+                    "pilih_part": st.session_state.pilih_part,
+                    "in_lot": lot_aktif,
+                    "in_qty_p": target_p_awal,
+                    "in_qty_c": target_c_awal,
+                    "in_tipe_c": satuan_c,
+                    "in_sisi_masuk": sisi_masuk,
+                    "in_rak_skip": st.session_state.get("in_rak_skip") or [],
+                    "alokasi_terpilih": alokasi_aktual,
+                    "last_slide": 7,
+                },
+            )
+            st.session_state["_last_draft_sig"] = draft_sig_s7
+
+        total_p_aktual = sum(x["qty_p"] for x in alokasi_aktual)
+        total_c_aktual = sum(x["qty_c"] for x in alokasi_aktual)
+        sisa_p_belum = target_p_awal - total_p_aktual
+        sisa_c_belum = target_c_awal - total_c_aktual
+
+        if sisa_p_belum > 0 or sisa_c_belum > 0:
+            st.warning(
+                f"⚠️ **Ada sisa belum ditempatkan:** **{max(0, sisa_p_belum)} Pallet**"
+                + (f", **{max(0, sisa_c_belum)} {satuan_c}**" if sisa_c_belum > 0 else "")
+                + " (karena rak sebelumnya sudah penuh di fisik)."
+            )
+            semua_data = get_all_racking_data()
+            df_kandidat_sisa = hitung_kandidat_rak_inbound(
+                semua_data, st.session_state.item, st.session_state.pilih_part, sisi_masuk=sisi_masuk, target_lot=lot_aktif
+            )
+            rak_sudah_dipakai = {f"{x['Kolom']}-{x['Baris']}" for x in alokasi_aktual}
+
+            if not df_kandidat_sisa.empty:
+                df_opsi_tambah = df_kandidat_sisa[~df_kandidat_sisa["Loc"].isin(rak_sudah_dipakai)].reset_index(drop=True)
+                if not df_opsi_tambah.empty:
+                    opsi_label = [f"{r['Loc']} | {r['Status']} (Sisa {r['SisaSlot']} slot)" for _, r in df_opsi_tambah.head(15).iterrows()]
+                    c_add1, c_add2 = st.columns([2.6, 1.4])
+                    with c_add1:
+                        pilih_rak_tambahan = st.selectbox(
+                            "Pilih Rak Berikutnya untuk Sisa Palet:",
+                            options=opsi_label,
+                            label_visibility="collapsed",
+                            key=f"sel_add_rak_{prefix_app}_{len(alokasi_aktual)}",
+                        )
+                    with c_add2:
+                        st.markdown('<div class="btn-compact">', unsafe_allow_html=True)
+                        if st.button("➕ Tambah Rak", use_container_width=True, key=f"btn_add_rak_{prefix_app}"):
+                            row_t = df_opsi_tambah.iloc[opsi_label.index(pilih_rak_tambahan)]
+                            alokasi_aktual.append(
+                                {
+                                    "Kolom": row_t["Kolom"],
+                                    "Baris": int(row_t["Baris"]),
+                                    "qty_p": max(0, sisa_p_belum),
+                                    "qty_c": max(0, sisa_c_belum),
+                                    "Status": row_t["Status"],
+                                }
+                            )
+                            st.session_state.alokasi_terpilih = alokasi_aktual
+                            st.rerun()
+                        st.markdown("</div>", unsafe_allow_html=True)
+        elif sisa_p_belum < 0 or sisa_c_belum < 0:
+            st.info(
+                f"ℹ️ **Aktual lebih besar dari rencana awal:** Total terinput **{total_p_aktual} Pallet**"
+                + (f", **{total_c_aktual} {satuan_c}**" if total_c_aktual > 0 else "")
+                + ". Pastikan angka fisik sudah sesuai sebelum menyimpan."
+            )
+
+        st.write("")
+        catatan_operator = st.text_input("📝 CATATAN (Opsional)", placeholder="Cth: Aktual muat 29 palet, 1 pindah ke rak sebelah")
+        st.write("")
+
+        alokasi_valid = [x for x in alokasi_aktual if x["qty_p"] > 0 or x["qty_c"] > 0]
+        if not alokasi_valid:
+            st.error("⚠️ Masukkan minimal 1 kuantitas aktual pada rak tujuan.")
+        else:
+            if st.button("📥 MASUKKAN KE DATABASE SEKARANG", type="primary", use_container_width=True):
+                with st.spinner("Memasukkan data aktual ke rak..."):
+                    qc_map = get_qc_approval_map()
+                    qc_info_lot = get_status_qc_lot(qc_map, st.session_state.pilih_part, lot_aktif)
+                    label_qc_awal = (
+                        f"{qc_info_lot['status']} ({qc_info_lot.get('qc_by', '-')})"
+                        if qc_info_lot.get("status") in {"APPROVED", "SKIPPED"}
+                        else ""
+                    )
+
+                    kolom_unik = sorted(list(set(al["Kolom"] for al in alokasi_valid)))
+                    doc_refs_dict = {kol: db.collection(NAMA_DATABASE).document(f"Kolom_{kol}") for kol in kolom_unik}
+                    transaction = db.transaction()
+
+                    try:
+                        backup_kolom = proses_inbound_multi_transaction(
+                            transaction,
+                            doc_refs_dict,
+                            alokasi_valid,
+                            lot_aktif,
+                            st.session_state.pilih_part,
+                            st.session_state.item,
+                            satuan_c,
+                            catatan_operator,
+                            sisi_masuk=sisi_masuk,
+                            approval_qc=label_qc_awal,
+                        )
+
+                        teks_keterangan = f"Op: {st.session_state.operator} | Sisi: {sisi_str}"
+                        if total_p_aktual != target_p_awal or total_c_aktual != target_c_awal:
+                            teks_keterangan += f" | Rencana:{target_p_awal}P -> Aktual:{total_p_aktual}P"
+                        if catatan_operator.strip():
+                            teks_keterangan += f" | Catatan: {catatan_operator.strip()}"
+
+                        ringkasan_rak = []
+                        for al in alokasi_valid:
+                            catat_log_mutasi(
+                                jenis_log,
+                                al["Kolom"],
+                                al["Baris"],
+                                st.session_state.item,
+                                st.session_state.pilih_part,
+                                lot_aktif,
+                                al["qty_p"],
+                                al["qty_c"],
+                                0,
+                                teks_keterangan,
+                            )
+                            p_str = f"+{al['qty_c']}{satuan_c}" if al["qty_c"] > 0 else ""
+                            ringkasan_rak.append(f"{al['Kolom']}-{al['Baris']} ({al['qty_p']}P{p_str})")
+
+                        lokasi_gabungan = ", ".join(ringkasan_rak)
+                        pecahan_tele = f", {total_c_aktual} {satuan_c}" if total_c_aktual > 0 else ""
+
+                        pesan_tele = (
+                            f"📥 <b>{judul_tele}</b>\n"
+                            f"━━━━━━━━━━━━━━━━━━\n"
+                            f"📦 <b>Item:</b> {escape_html(st.session_state.item)}\n"
+                            f"🏷️ <b>Lot:</b> <code>{escape_html(lot_aktif)}</code>\n"
+                            f"📊 <b>Total Aktual:</b> {total_p_aktual} Pallet{pecahan_tele}\n"
+                            f"📍 <b>Penempatan:</b> {escape_html(lokasi_gabungan)} ({sisi_str})\n"
+                            f"👤 <b>Operator:</b> {escape_html(st.session_state.operator)}\n"
+                        )
+                        if catatan_operator.strip():
+                            pesan_tele += f"📝 <b>Catatan:</b> <i>{escape_html(catatan_operator.strip())}</i>\n"
+                        kirim_notif_telegram(pesan_tele)
+
+                        hapus_draft_inbound(prefix_app, st.session_state.operator)
+                        st.session_state.pop("_last_draft_sig", None)
+                        get_all_racking_data.clear()
+
+                        msg_sukses = f"{total_p_aktual} Pallet{pecahan_tele} masuk ke {lokasi_gabungan} ({sisi_str})."
+                        simpan_undo_firestore(prefix_app, st.session_state.operator, backup_kolom, msg_sukses, mode_label=mode_undo_label)
+
+                        st.toast(msg_sukses, icon="✅")
+                        keys_clear = [
+                            "kategori", "gramasi", "item", "pilih_part", "mode_transaksi",
+                            "in_lot", "in_qty_p", "in_qty_c", "in_tipe_c", "in_sisi_masuk", "in_rak_skip", "alokasi_terpilih",
+                        ] + (list(reset_keys) if reset_keys else [])
+                        for k in set(keys_clear):
+                            if k in st.session_state:
+                                st.session_state[k] = None
+                        st.session_state.slide = 1
+                        st.rerun()
+
+                    except ValueError as err:
+                        st.error(f"❌ Validasi Kapasitas: {err}")
+                    except Exception as err:
+                        st.error(f"❌ Kesalahan Sistem: {err}")
+
+
+def render_alur_pengambilan_terpadu(
+    prefix_app, df_master, judul_ambil, label_tombol_eksekusi,
+    jenis_log, judul_tele, mode_undo_label, reset_keys
+):
+    k_pilih = st.session_state.get(reset_keys["kolom"])
+    b_pilih = st.session_state.get(reset_keys["baris"])
+    lot_pilih = st.session_state.get(reset_keys["lot"])
+    init_p = int(st.session_state.get(reset_keys["max_p"]) or 0)
+    init_d = int(st.session_state.get(reset_keys["max_d"]) or 0)
+    catatan_rak_lama = st.session_state.get(reset_keys["catatan"]) or ""
+
+    row_m = df_master[df_master["Nama Barang"] == st.session_state.item]
+    total_pcs_pallet = int(row_m.iloc[0]["Total_Pcs_Pallet"]) if not row_m.empty and int(row_m.iloc[0]["Total_Pcs_Pallet"]) > 0 else 1
+    pcs_per_box = int(row_m.iloc[0]["Pcs_Per_Box"]) if not row_m.empty and int(row_m.iloc[0]["Pcs_Per_Box"]) > 0 else 1
+    pcs_per_sac = int(row_m.iloc[0]["Pcs_Per_Sac"]) if not row_m.empty and int(row_m.iloc[0]["Pcs_Per_Sac"]) > 0 else 1
+
+    satuan = get_satuan_kemasan(st.session_state.pilih_part)
+    pcs_per_pecahan = pcs_per_sac if satuan == "Sak" else pcs_per_box
+    pecahan_per_pallet = max(1, total_pcs_pallet // pcs_per_pecahan) if pcs_per_pecahan > 0 else 1
+    total_pcs_init = (init_p * total_pcs_pallet) + (init_d * pcs_per_pecahan)
+
+    st.markdown(f"### {judul_ambil}")
+    with st.container(border=True):
+        st.markdown(format_nama_warna_bold(st.session_state.item))
+        st.markdown(f"**Lokasi:** Rak {k_pilih}-{b_pilih}  |  **Lot:** `{lot_pilih}`")
+        st.info(f"📦 **Stok Tercatat di Rak:** **{init_p} Pallet**, **{init_d} {satuan}** ({total_pcs_init:,} Pcs)")
+
+    st.markdown("**1. Berapa yang Diambil Forklift?**")
+    default_ambil_p = 1 if init_p > 0 else 0
+    default_ambil_d = init_d if init_p == 0 else 0
+
+    c_amb1, c_amb2 = st.columns(2)
+    with c_amb1:
+        ambil_p = st.number_input(
+            "Pallet Utuh Diambil", min_value=0, max_value=init_p, step=1,
+            value=default_ambil_p, key=f"amb_p_{prefix_app}_{k_pilih}_{b_pilih}_{lot_pilih}",
+        )
+    with c_amb2:
+        max_ambil_d = init_d if init_p == 0 else max(init_d, pecahan_per_pallet - 1)
+        ambil_d = st.number_input(
+            f"Pecahan Diambil ({satuan})", min_value=0, max_value=max_ambil_d, step=1,
+            value=default_ambil_d, key=f"amb_d_{prefix_app}_{k_pilih}_{b_pilih}_{lot_pilih}",
+        )
+
+    pcs_diambil_input = (ambil_p * total_pcs_pallet) + (ambil_d * pcs_per_pecahan)
+    pcs_sisa_hitung = max(0, total_pcs_init - pcs_diambil_input)
+    sisa_p_hitung = pcs_sisa_hitung // total_pcs_pallet if total_pcs_pallet > 0 else max(0, init_p - ambil_p)
+    sisa_pcs_rem = pcs_sisa_hitung % total_pcs_pallet if total_pcs_pallet > 0 else 0
+    sisa_d_hitung = sisa_pcs_rem // pcs_per_pecahan if pcs_per_pecahan > 0 else max(0, init_d - ambil_d)
+
+    st.markdown(
+        f"""
+        <div class="cek-fisik-box">
+            <div style="font-size: 13px; opacity: 0.85;">👀 <strong>CEK FISIK LORONG RAK {k_pilih}-{b_pilih}:</strong></div>
+            <div style="font-size: 20px; font-weight: bold; margin-top: 4px;">
+                Sisa di rak harus tinggal: <u>{sisa_p_hitung} Pallet, {sisa_d_hitung} {satuan}</u>
+            </div>
+            <div style="font-size: 12px; opacity: 0.8; margin-top: 2px;">
+                ({pcs_sisa_hitung:,} Pcs) — Pastikan jumlah palet tersisa di lorong sesuai!
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    with st.expander("🛠️ Tidak aktual? Koreksi disini"):
+        st.caption("Ubah angka di bawah jika setelah diambil ternyata sisa fisik di lorong tidak sama dengan hitungan di atas:")
+        max_sisa_d_kor = max(init_d, pecahan_per_pallet - 1) if pecahan_per_pallet > 1 else max(init_d, 100)
+        c_kor1, c_kor2 = st.columns(2)
+        with c_kor1:
+            sisa_pallet_final = st.number_input(
+                "Sisa Pallet Utuh Aktual", min_value=0, max_value=init_p, step=1,
+                value=int(sisa_p_hitung), key=f"kor_p_{prefix_app}_{k_pilih}_{b_pilih}_{lot_pilih}_{ambil_p}_{ambil_d}",
+            )
+        with c_kor2:
+            sisa_dus_final = st.number_input(
+                f"Sisa Pecahan Aktual ({satuan})", min_value=0, max_value=max_sisa_d_kor, step=1,
+                value=int(sisa_d_hitung), key=f"kor_d_{prefix_app}_{k_pilih}_{b_pilih}_{lot_pilih}_{ambil_p}_{ambil_d}",
+            )
+
+    total_pcs_final = (sisa_pallet_final * total_pcs_pallet) + (sisa_dus_final * pcs_per_pecahan)
+    selisih_pcs_total = total_pcs_init - total_pcs_final
+    keluar_pallet_eq = selisih_pcs_total // total_pcs_pallet if total_pcs_pallet > 0 else 0
+    sisa_pcs_temp = selisih_pcs_total % total_pcs_pallet if total_pcs_pallet > 0 else selisih_pcs_total
+    keluar_dus_eq = sisa_pcs_temp // pcs_per_pecahan if pcs_per_pecahan > 0 else 0
+
+    ada_koreksi_fisik = (sisa_pallet_final != sisa_p_hitung) or (sisa_dus_final != sisa_d_hitung)
+    if ada_koreksi_fisik and selisih_pcs_total > 0:
+        st.warning(
+            f"⚠️ **Koreksi Sisa Aktif:** Tercatat keluar **{selisih_pcs_total:,} Pcs** "
+            f"({keluar_pallet_eq} Pallet, {keluar_dus_eq} {satuan}), sisa akhir rak menjadi **{sisa_pallet_final} Pallet, {sisa_dus_final} {satuan}**."
+        )
+    elif pcs_diambil_input > total_pcs_init:
+        st.error("❌ Jumlah diambil melebihi stok yang tersedia di rak!")
+    elif selisih_pcs_total <= 0:
+        st.warning("⚠️ Masukkan minimal 1 Pallet atau Pecahan yang diambil.")
+
+    catatan_operator = st.text_input("📝 CATATAN (Opsional)", placeholder="Cth: Suplai Mesin 3")
+    st.write("")
+
+    if selisih_pcs_total > 0 and pcs_diambil_input <= total_pcs_init:
+        if st.button(label_tombol_eksekusi, type="primary", use_container_width=True):
+            with st.spinner("Menyimpan transaksi ke database..."):
+                doc_ref = db.collection(NAMA_DATABASE).document(f"Kolom_{k_pilih}")
+                transaction = db.transaction()
+
+                try:
+                    data_sebelum_update = proses_pengambilan_stok(
+                        transaction,
+                        doc_ref,
+                        k_pilih,
+                        b_pilih,
+                        lot_pilih,
+                        st.session_state.pilih_part,
+                        st.session_state.item,
+                        init_p,
+                        init_d,
+                        sisa_pallet_final,
+                        sisa_dus_final,
+                        satuan,
+                        catatan_rak_lama,
+                    )
+
+                    teks_keterangan = (
+                        f"Op: {st.session_state.operator} | Ambil: {ambil_p}P {ambil_d}{satuan[0]} | "
+                        f"Awal: {init_p}P {init_d}{satuan[0]} -> Sisa: {sisa_pallet_final}P {sisa_dus_final}{satuan[0]}"
+                    )
+                    if ada_koreksi_fisik:
+                        teks_keterangan += f" [Koreksi Fisik dari {sisa_p_hitung}P {sisa_d_hitung}{satuan[0]}]"
+                    if catatan_operator.strip():
+                        teks_keterangan += f" | Catatan: {catatan_operator.strip()}"
+
+                    catat_log_mutasi(
+                        jenis_log,
+                        k_pilih,
+                        b_pilih,
+                        st.session_state.item,
+                        st.session_state.pilih_part,
+                        lot_pilih,
+                        keluar_pallet_eq,
+                        keluar_dus_eq,
+                        selisih_pcs_total,
+                        teks_keterangan,
+                    )
+
+                    pesan_tele = (
+                        f"📤 <b>{judul_tele}</b>\n"
+                        f"━━━━━━━━━━━━━━━━━━\n"
+                        f"📦 <b>Item:</b> {escape_html(st.session_state.item)}\n"
+                        f"📍 <b>Rak:</b> {k_pilih}-{b_pilih} | <b>Lot:</b> <code>{escape_html(lot_pilih)}</code>\n"
+                        f"📊 <b>Keluar:</b> <b>{selisih_pcs_total:,} Pcs</b> ({keluar_pallet_eq} Pallet, {keluar_dus_eq} {satuan})\n"
+                        f"📉 <b>Stok Rak:</b> {init_p}P {init_d}{satuan} ➔ <b>{sisa_pallet_final}P {sisa_dus_final}{satuan}</b>\n"
+                        f"👤 <b>Operator:</b> {escape_html(st.session_state.operator)}\n"
+                    )
+                    if ada_koreksi_fisik:
+                        pesan_tele += f"⚠️ <i>Koreksi sisa fisik (hitungan awal: {sisa_p_hitung}P {sisa_d_hitung}{satuan})</i>\n"
+                    if catatan_operator.strip():
+                        pesan_tele += f"📝 <b>Catatan:</b> <i>{escape_html(catatan_operator.strip())}</i>\n"
+                    kirim_notif_telegram(pesan_tele)
+
+                    get_all_racking_data.clear()
+                    msg_sukses = (
+                        f"Keluar {selisih_pcs_total:,} Pcs ({keluar_pallet_eq}P {keluar_dus_eq}{satuan}) "
+                        f"dari Rak {k_pilih}-{b_pilih}. Sisa: {sisa_pallet_final}P {sisa_dus_final}{satuan}."
+                    )
+                    simpan_undo_firestore(
+                        prefix_app, st.session_state.operator, {k_pilih: data_sebelum_update}, msg_sukses, mode_label=mode_undo_label
+                    )
+
+                    st.toast(msg_sukses, icon="✅")
+                    keys_clear = ["kategori", "gramasi", "item", "pilih_part", "mode_transaksi"] + list(reset_keys.values())
+                    for k in set(keys_clear):
+                        if k in st.session_state:
+                            st.session_state[k] = None
+                    st.session_state.slide = 1
+                    st.rerun()
+
+                except ValueError as err:
+                    st.error(f"❌ Transaksi Dibatalkan: {err}")
+                except Exception as err:
+                    st.error(f"❌ Kesalahan Sistem: {err}")
