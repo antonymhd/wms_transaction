@@ -1,0 +1,737 @@
+import math
+import pandas as pd
+
+from .config import BARIS_RAK_UTAMA, MAX_TAIL_PALLETS_MULTI_ITEM
+from .db_store import (
+    _sync_kolom_to_supabase,
+    get_all_racking_data,
+    get_qc_approval_map,
+    get_status_qc_lot,
+)
+from .rules import (
+    _kapasitas_baris,
+    get_kolom_valid_baris,
+    hitung_blok_ujung,
+    hitung_zone_penalty,
+    is_rak_valid_untuk_produk,
+)
+from .utils import (
+    _safe_int_val,
+    clean_str,
+    get_satuan_kemasan,
+    parse_fifo_key,
+    parse_keterangan,
+    parse_lifo_rank,
+    parse_qc_detail_label,
+)
+
+
+def hitung_kandidat_rak_inbound(
+    semua_data,
+    target_item,
+    part_num,
+    sisi_masuk: str = "BELAKANG",
+    target_lot: str = "",
+) -> pd.DataFrame:
+    slot_map = {
+        f"{k}-{b}": []
+        for b in BARIS_RAK_UTAMA
+        for k in get_kolom_valid_baris(b)
+    }
+
+    for d in (semua_data or []):
+        k = clean_str(d.get("Kolom")).upper()
+        b = _safe_int_val(d.get("Baris"), 0)
+        if f"{k}-{b}" in slot_map:
+            slot_map[f"{k}-{b}"].append(d)
+
+    part_clean = clean_str(part_num).upper()
+    in_is_sac = part_clean.endswith("C")
+    target_item_clean = clean_str(target_item)
+    target_item_upper = target_item_clean.upper()
+    target_lot_clean = clean_str(target_lot).upper()
+    sisi_clean = "DEPAN" if clean_str(sisi_masuk).upper() == "DEPAN" else "BELAKANG"
+
+    kandidat_rak = []
+
+    for loc, pallets in slot_map.items():
+        k, b_str = loc.split("-")
+        b = int(b_str)
+
+        if not is_rak_valid_untuk_produk(k, b, part_clean):
+            continue
+
+        zone_penalty = hitung_zone_penalty(k, b, target_item_clean, part_clean)
+        max_sac, max_dus = _kapasitas_baris(b)
+        max_target = max_sac if in_is_sac else max_dus
+
+        pallets_sorted = sorted(
+            pallets,
+            key=lambda x: _safe_int_val(x.get("Pallet Ke"), 0),
+        )
+
+        used_cap = 0.0
+        distinct_items = set()
+        distinct_lots = set()
+        sejenis_lots = []
+        has_sac = False
+        jml_sejenis = 0
+
+        for p in pallets_sorted:
+            p_name = clean_str(p.get("Nama Produk"))
+            p_lot = clean_str(p.get("Lot Number"))
+            if p_name:
+                distinct_items.add(p_name)
+                if p_name.upper() == target_item_upper:
+                    jml_sejenis += 1
+                    if p_lot:
+                        sejenis_lots.append(p_lot)
+            if p_lot:
+                distinct_lots.add(p_lot)
+
+            p_part = clean_str(p.get("Part Number")).upper()
+            if p_part.endswith("C"):
+                has_sac = True
+                used_cap += 1.0 / max_sac
+            else:
+                used_cap += 1.0 / max_dus
+
+        sisa_cap = max(0.0, 1.0001 - used_cap)
+        sisa_slot_pallet = int(math.floor(sisa_cap * max_target))
+
+        if (in_is_sac or has_sac) and sisa_slot_pallet <= 1:
+            continue
+        if sisa_slot_pallet <= 0:
+            continue
+
+        distinct_items_upper = {x.upper() for x in distinct_items}
+        has_same_item = target_item_upper in distinct_items_upper
+
+        if len(distinct_items) >= 2 and not has_same_item:
+            continue
+
+        sama_lot = any(l.upper() == target_lot_clean for l in sejenis_lots) if target_lot_clean else False
+        newest_rank = max([parse_lifo_rank(l) for l in sejenis_lots], default=0)
+
+        if has_same_item and len(distinct_items) == 1 and sama_lot:
+            prio = 1
+            status = "🟢 Gabung Lot Sama"
+            isi_eksisting = f"{jml_sejenis} Pallet (Lot {target_lot_clean or sejenis_lots[0]})"
+            sub_sort = (0, -newest_rank, -used_cap)
+
+        elif has_same_item and len(distinct_items) == 1:
+            prio = 2
+            lot_ujung = clean_str((pallets_sorted[0] if sisi_clean == "DEPAN" else pallets_sorted[-1]).get("Lot Number"))
+            status = "🟢 Gabung Item Sama (Beda Lot)"
+            isi_eksisting = f"{jml_sejenis} Pallet (Lot {lot_ujung or 'lain'})"
+            sub_sort = (0, -newest_rank, -used_cap)
+
+        elif len(distinct_items) == 0:
+            prio = 3
+            status = "⚪ Lorong Kosong"
+            isi_eksisting = f"Kosong (Kapasitas {max_target} Pallet)"
+            sub_sort = (0, 0, 0.0)
+
+        elif has_same_item and len(distinct_items) == 2:
+            item_ujung = clean_str((pallets_sorted[0] if sisi_clean == "DEPAN" else pallets_sorted[-1]).get("Nama Produk"))
+            if item_ujung.upper() != target_item_upper:
+                continue
+            prio = 4
+            status = f"🔵 Lorong 2 Item (Sejenis di {sisi_clean.title()})"
+            item_lain = [x for x in distinct_items if x.upper() != target_item_upper][0]
+            nama_ringkas = f"{item_lain[:16]}..." if len(item_lain) > 16 else item_lain
+            isi_eksisting = f"{jml_sejenis}P sejenis + {len(pallets_sorted) - jml_sejenis}P {nama_ringkas}"
+            sub_sort = (0 if sama_lot else 1, -newest_rank, -used_cap)
+
+        elif has_same_item and len(distinct_items) >= 3:
+            item_ujung = clean_str((pallets_sorted[0] if sisi_clean == "DEPAN" else pallets_sorted[-1]).get("Nama Produk"))
+            if item_ujung.upper() != target_item_upper:
+                continue
+            blok_ujung = hitung_blok_ujung(pallets_sorted, target_item_clean, sisi_clean)
+            sisa_kuota_ujung = MAX_TAIL_PALLETS_MULTI_ITEM - blok_ujung
+            if sisa_kuota_ujung <= 0:
+                continue
+            sisa_slot_pallet = min(sisa_slot_pallet, sisa_kuota_ujung)
+            prio = 5
+            status = f"🟣 Lorong {len(distinct_items)} Item (Sisa Ekor Maks. {sisa_slot_pallet}P)"
+            isi_eksisting = f"{len(distinct_items)} item campur | Ujung {sisi_clean.lower()}: {blok_ujung}P sejenis"
+            sub_sort = (0 if sama_lot else 1, -newest_rank, blok_ujung)
+
+        elif len(distinct_items) == 1 and not has_same_item:
+            prio = 5
+            status = "🟡 Campur (Max 2 Item)"
+            item_lain = list(distinct_items)[0]
+            lot_str = ", ".join(sorted(list(distinct_lots))[:2])
+            nama_ringkas = f"{item_lain[:16]}..." if len(item_lain) > 16 else item_lain
+            isi_eksisting = f"{len(pallets_sorted)}P {nama_ringkas} (Lot: {lot_str})"
+            sub_sort = (1, 0, used_cap)
+
+        else:
+            continue
+
+        kandidat_rak.append(
+            {
+                "Loc": loc,
+                "Kolom": k,
+                "Baris": b,
+                "Priority": prio,
+                "ZonePenalty": zone_penalty,
+                "Status": status,
+                "IsiEksisting": isi_eksisting,
+                "UsedCap": used_cap,
+                "SubSort": sub_sort,
+                "MaxTarget": max_target,
+                "SisaSlot": sisa_slot_pallet,
+            }
+        )
+
+    if not kandidat_rak:
+        return pd.DataFrame()
+
+    return (
+        pd.DataFrame(kandidat_rak)
+        .sort_values(
+            by=["ZonePenalty", "Priority", "SubSort", "Kolom", "Baris"],
+            ascending=[True, True, True, True, True],
+        )
+        .reset_index(drop=True)
+    )
+
+
+def cari_lokasi_stok_hibrida(semua_data, target_item, exclude_staging: bool = False) -> pd.DataFrame:
+    if not semua_data:
+        return pd.DataFrame()
+
+    df_all = pd.DataFrame(semua_data)
+    if exclude_staging:
+        df_all = df_all[df_all["Kolom"].apply(clean_str).str.upper() != "S"].copy()
+
+    df_all["Kolom_Clean"] = df_all["Kolom"].apply(clean_str).str.upper()
+    df_all["Baris_Int"] = df_all["Baris"].apply(lambda v: _safe_int_val(v, 0))
+    df_all["Pallet_Ke_Num"] = df_all["Pallet Ke"].apply(lambda v: _safe_int_val(v, 0))
+    df_all["Nama_Clean"] = df_all["Nama Produk"].apply(clean_str)
+    df_all["Lot_Clean"] = df_all["Lot Number"].apply(clean_str)
+    df_all["Part_Clean"] = df_all["Part Number"].apply(clean_str).str.upper()
+    df_all["Catatan"] = df_all["Catatan"].apply(clean_str) if "Catatan" in df_all.columns else ""
+    df_all["Approval QC"] = df_all["Approval QC"].apply(clean_str) if "Approval QC" in df_all.columns else ""
+
+    target_upper = clean_str(target_item).upper()
+    df_target = df_all[
+        (df_all["Nama_Clean"].str.upper() == target_upper) & (df_all["Part_Clean"] != "")
+    ].copy()
+    if df_target.empty:
+        return pd.DataFrame()
+
+    df_target["Group_Key"] = (
+        df_target["Kolom_Clean"] + "_" + df_target["Baris_Int"].astype(str) + "_" + df_target["Lot_Clean"]
+    )
+
+    rekap_lokasi = []
+    for _, df_group in df_target.groupby("Group_Key"):
+        kol = str(df_group.iloc[0]["Kolom_Clean"])
+        bar = int(df_group.iloc[0]["Baris_Int"])
+        lot = str(df_group.iloc[0]["Lot_Clean"])
+        catatan = str(df_group.iloc[0]["Catatan"])
+        app_qc_col = str(df_group.iloc[0]["Approval QC"])
+        part_num = str(df_group.iloc[0]["Part_Clean"])
+        satuan_str = get_satuan_kemasan(part_num)
+
+        is_pec_mask = df_group["Keterangan"].astype(str).str.contains("Pecahan|Eceran", case=False, na=False)
+        jml_utuh = int((~is_pec_mask).sum())
+        jml_dus = sum(parse_keterangan(k)[0] for k in df_group.loc[is_pec_mask, "Keterangan"])
+
+        min_pos_target = df_group["Pallet_Ke_Num"].min()
+        max_pos_target = df_group["Pallet_Ke_Num"].max()
+        df_aisle = df_all[(df_all["Kolom_Clean"] == kol) & (df_all["Baris_Int"] == bar)]
+
+        is_other = ~((df_aisle["Nama_Clean"].str.upper() == target_upper) & (df_aisle["Lot_Clean"] == lot))
+        df_penghalang_depan = df_aisle[is_other & (df_aisle["Pallet_Ke_Num"] < min_pos_target)]
+        df_penghalang_belakang = df_aisle[is_other & (df_aisle["Pallet_Ke_Num"] > max_pos_target)]
+
+        jml_depan = len(df_penghalang_depan)
+        jml_belakang = len(df_penghalang_belakang)
+
+        if jml_depan == 0:
+            akses_rank, min_penghalang, sisi_akses, info_penghalang = 0, 0, "DEPAN", ""
+        elif jml_belakang == 0:
+            akses_rank, min_penghalang, sisi_akses, info_penghalang = 1, 0, "BELAKANG", ""
+        else:
+            akses_rank = 2
+            if jml_depan <= jml_belakang:
+                min_penghalang, sisi_akses, df_blok = jml_depan, "TERHALANG_DEPAN", df_penghalang_depan
+            else:
+                min_penghalang, sisi_akses, df_blok = jml_belakang, "TERHALANG_BELAKANG", df_penghalang_belakang
+
+            item_blok = [x for x in df_blok["Nama_Clean"].tolist() if x]
+            item_blok_uniq = list(dict.fromkeys(item_blok))
+            if len(item_blok_uniq) == 1 and item_blok_uniq[0].upper() == target_upper:
+                lot_blok = list(dict.fromkeys([x for x in df_blok["Lot_Clean"].tolist() if x]))
+                info_penghalang = f"Lot {', '.join(lot_blok[:2])}"
+            else:
+                nama_blok = [x.split(",")[-1].strip() if "," in x else x[:16] for x in item_blok_uniq[:2]]
+                info_penghalang = ", ".join(nama_blok)
+
+        rekap_lokasi.append(
+            {
+                "Kolom": kol,
+                "Baris": bar,
+                "Lot Number": lot,
+                "FIFO_Key": parse_fifo_key(lot),
+                "Pallet": jml_utuh,
+                "Dus": jml_dus,
+                "Satuan": satuan_str,
+                "Catatan": catatan,
+                "Approval QC": app_qc_col,
+                "Part": part_num,
+                "AksesRank": akses_rank,
+                "MinPenghalang": min_penghalang,
+                "SisiAkses": sisi_akses,
+                "InfoPenghalang": info_penghalang,
+            }
+        )
+
+    return (
+        pd.DataFrame(rekap_lokasi)
+        .sort_values(
+            by=["MinPenghalang", "FIFO_Key", "Pallet", "Dus", "AksesRank", "Lot Number", "Kolom", "Baris"],
+            ascending=[True, True, True, True, True, True, True, True],
+        )
+        .reset_index(drop=True)
+    )
+
+
+def cari_lokasi_stok_outbound_qc(semua_data, target_item, qc_map):
+    df_all_loc = cari_lokasi_stok_hibrida(semua_data, target_item, exclude_staging=True)
+    if df_all_loc.empty:
+        return pd.DataFrame(), pd.DataFrame()
+
+    qc_map = qc_map or {}
+    qc_statuses, qc_bys, qc_notes = [], [], []
+    for _, row in df_all_loc.iterrows():
+        info = get_status_qc_lot(qc_map, row["Part"], row["Lot Number"], row.get("Approval QC", ""))
+        qc_statuses.append(info.get("status", "PENDING"))
+        qc_bys.append(info.get("qc_by", "-"))
+        qc_notes.append(info.get("catatan", ""))
+
+    df_all_loc["QC_Status"] = qc_statuses
+    df_all_loc["QC_By"] = qc_bys
+    df_all_loc["QC_Catatan"] = qc_notes
+
+    return (
+        df_all_loc[df_all_loc["QC_Status"] == "APPROVED"].reset_index(drop=True),
+        df_all_loc[df_all_loc["QC_Status"] != "APPROVED"].reset_index(drop=True),
+    )
+
+
+def scan_plotting_untuk_outbound(semua_data, jadwal_kirim, target_penerima, qc_map=None):
+    if not semua_data:
+        return pd.DataFrame(), pd.DataFrame()
+
+    jk_target = clean_str(jadwal_kirim)
+    tp_target = clean_str(target_penerima)
+    qc_map = qc_map or {}
+
+    df_all = pd.DataFrame(semua_data)
+    for col_opt in ["Jadwal Kirim", "Target Penerima", "Approval QC", "Keterangan", "Catatan"]:
+        df_all[col_opt] = df_all[col_opt].apply(clean_str) if col_opt in df_all.columns else ""
+
+    df_all["Kolom_Clean"] = df_all["Kolom"].apply(clean_str).str.upper()
+    df_all["Baris_Int"] = df_all["Baris"].apply(lambda v: _safe_int_val(v, 0))
+    df_all["Pallet_Ke_Num"] = df_all["Pallet Ke"].apply(lambda v: _safe_int_val(v, 0))
+    df_all["Part_Clean"] = df_all["Part Number"].apply(clean_str).str.upper()
+    df_all["Nama_Clean"] = df_all["Nama Produk"].apply(clean_str)
+    df_all["Lot_Clean"] = df_all["Lot Number"].apply(clean_str)
+
+    df_rak = df_all[df_all["Kolom_Clean"] != "S"].copy()
+    df_plot = df_rak[(df_rak["Jadwal Kirim"] == jk_target) & (df_rak["Target Penerima"] == tp_target)].copy()
+    if df_plot.empty:
+        return pd.DataFrame(), pd.DataFrame()
+
+    df_plot["Group_Key"] = (
+        df_plot["Kolom_Clean"]
+        + "_"
+        + df_plot["Baris_Int"].astype(str)
+        + "_"
+        + df_plot["Part_Clean"]
+        + "_"
+        + df_plot["Lot_Clean"]
+    )
+
+    rekap_rows = []
+    for _, grp in df_plot.groupby("Group_Key"):
+        kol = str(grp.iloc[0]["Kolom_Clean"])
+        bar = int(grp.iloc[0]["Baris_Int"])
+        pn = str(grp.iloc[0]["Part_Clean"])
+        nama = str(grp.iloc[0]["Nama_Clean"])
+        lot = str(grp.iloc[0]["Lot_Clean"])
+        cat_rak = str(grp.iloc[0]["Catatan"])
+        raw_qc = str(grp.iloc[0]["Approval QC"])
+        satuan_str = get_satuan_kemasan(pn)
+
+        info_qc = get_status_qc_lot(qc_map, pn, lot, raw_qc)
+        st_qc = info_qc.get("status", "PENDING")
+
+        is_pec_mask = grp["Keterangan"].str.contains("Pecahan|Eceran", case=False, na=False)
+        jml_utuh = int((~is_pec_mask).sum())
+        jml_dus = sum(parse_keterangan(k)[0] for k in grp.loc[is_pec_mask, "Keterangan"])
+
+        min_pos = grp["Pallet_Ke_Num"].min()
+        max_pos = grp["Pallet_Ke_Num"].max()
+
+        df_aisle = df_rak[(df_rak["Kolom_Clean"] == kol) & (df_rak["Baris_Int"] == bar)].sort_values("Pallet_Ke_Num")
+        is_penghalang_fisik = ~((df_aisle["Jadwal Kirim"] == jk_target) & (df_aisle["Target Penerima"] == tp_target))
+        is_rombongan_depan = (~is_penghalang_fisik) & (df_aisle["Pallet_Ke_Num"] < min_pos)
+
+        depan_blk = int((is_penghalang_fisik & (df_aisle["Pallet_Ke_Num"] < min_pos)).sum())
+        belakang_blk = int((is_penghalang_fisik & (df_aisle["Pallet_Ke_Num"] > max_pos)).sum())
+
+        if depan_blk == 0:
+            akses_rank, min_blk = 0, 0
+            sisi_akses = "DEPAN (FIFO - Lanjut Antrean)" if int(is_rombongan_depan.sum()) > 0 else "DEPAN (FIFO)"
+        elif belakang_blk == 0:
+            akses_rank, min_blk, sisi_akses = 1, 0, "BELAKANG (LIFO)"
+        else:
+            akses_rank = 2
+            if depan_blk <= belakang_blk:
+                min_blk, sisi_akses = depan_blk, f"TERHALANG DEPAN ({depan_blk}P)"
+            else:
+                min_blk, sisi_akses = belakang_blk, f"TERHALANG BELAKANG ({belakang_blk}P)"
+
+        rekap_rows.append(
+            {
+                "Kolom": kol,
+                "Baris": bar,
+                "Lokasi": f"{kol}-{bar}",
+                "Part Number": pn,
+                "Nama Produk": nama,
+                "Lot Number": lot,
+                "FIFO_Key": parse_fifo_key(lot),
+                "Pallet": jml_utuh,
+                "Dus": jml_dus,
+                "Satuan": satuan_str,
+                "AksesPintu": sisi_akses,
+                "AksesRank": akses_rank,
+                "MinPenghalang": min_blk,
+                "Catatan": cat_rak,
+                "RawQC": raw_qc,
+                "QC_Status": st_qc,
+                "QC_Peruntukan": info_qc.get("peruntukan", ""),
+                "QC_Catatan": info_qc.get("catatan", ""),
+            }
+        )
+
+    df_res = (
+        pd.DataFrame(rekap_rows)
+        .sort_values(
+            by=["FIFO_Key", "Part Number", "AksesRank", "Kolom", "Baris", "Lot Number"],
+            ascending=[True, True, True, True, True, True],
+        )
+        .reset_index(drop=True)
+    )
+
+    return (
+        df_res[df_res["QC_Status"] == "APPROVED"].reset_index(drop=True),
+        df_res[df_res["QC_Status"] != "APPROVED"].reset_index(drop=True),
+    )
+
+
+def auto_substitusi_fifo_skip(
+    jadwal_kirim,
+    target_penerima,
+    part_num,
+    lot_skip,
+    alasan_skip: str = "",
+    qc_map=None,
+    semua_data_override=None,
+    persist_changes: bool = True,
+) -> dict:
+    jk_target = clean_str(jadwal_kirim)
+    tp_target = clean_str(target_penerima)
+    pn_target = clean_str(part_num).upper()
+    lot_skip_clean = clean_str(lot_skip).upper()
+    alasan_clean = clean_str(alasan_skip)
+    qc_map = qc_map if qc_map is not None else (get_qc_approval_map() or {})
+    satuan_str = get_satuan_kemasan(pn_target)
+
+    semua_data = semua_data_override if semua_data_override is not None else (get_all_racking_data() or [])
+    if not semua_data:
+        return {
+            "butuh_utuh": 0, "butuh_pecahan": 0,
+            "terpenuhi_utuh": 0, "terpenuhi_pecahan": 0,
+            "kurang_utuh": 0, "kurang_pecahan": 0,
+            "alasan_skip": alasan_clean,
+            "pengganti_list": [], "kolom_terdampak": [],
+            "updated_data": semua_data,
+        }
+
+    kolom_map = {}
+    for d in semua_data:
+        k = clean_str(d.get("Kolom")).upper()
+        if k:
+            kolom_map.setdefault(k, []).append(d.copy())
+
+    butuh_utuh = 0
+    butuh_pecahan = 0
+    kolom_berubah = set()
+
+    for k, slots in kolom_map.items():
+        if k == "S":
+            continue
+        for s in slots:
+            if (
+                clean_str(s.get("Jadwal Kirim")) == jk_target
+                and clean_str(s.get("Target Penerima")) == tp_target
+                and clean_str(s.get("Part Number")).upper() == pn_target
+                and clean_str(s.get("Lot Number")).upper() == lot_skip_clean
+            ):
+                if not alasan_clean:
+                    parsed_s = parse_qc_detail_label(clean_str(s.get("Approval QC")))
+                    alasan_clean = parsed_s.get("catatan", "")
+
+                ket_s = clean_str(s.get("Keterangan")).lower()
+                if "pecahan" in ket_s or "eceran" in ket_s:
+                    butuh_pecahan += parse_keterangan(ket_s)[0]
+                else:
+                    butuh_utuh += 1
+                s["Jadwal Kirim"] = ""
+                s["Target Penerima"] = ""
+                kolom_berubah.add(k)
+
+    if butuh_utuh == 0 and butuh_pecahan == 0:
+        return {
+            "butuh_utuh": 0, "butuh_pecahan": 0,
+            "terpenuhi_utuh": 0, "terpenuhi_pecahan": 0,
+            "kurang_utuh": 0, "kurang_pecahan": 0,
+            "alasan_skip": alasan_clean,
+            "pengganti_list": [], "kolom_terdampak": [],
+            "updated_data": semua_data,
+        }
+
+    kandidat_utuh = []
+    kandidat_pecahan = []
+
+    for k, slots in kolom_map.items():
+        if k == "S":
+            continue
+        by_baris = {}
+        for idx_s, s in enumerate(slots):
+            b_int = _safe_int_val(s.get("Baris"), 0)
+            by_baris.setdefault(b_int, []).append((idx_s, s))
+
+        for b_int, aisle_items in by_baris.items():
+            aisle_sorted = sorted(aisle_items, key=lambda x: _safe_int_val(x[1].get("Pallet Ke"), 0))
+            for pos_idx, (orig_idx, s) in enumerate(aisle_sorted):
+                if clean_str(s.get("Part Number")).upper() != pn_target:
+                    continue
+                if clean_str(s.get("Jadwal Kirim")) != "" or clean_str(s.get("Target Penerima")) != "":
+                    continue
+                lot_s = clean_str(s.get("Lot Number"))
+                if lot_s.upper() == lot_skip_clean:
+                    continue
+
+                info_qc = get_status_qc_lot(qc_map, pn_target, lot_s, clean_str(s.get("Approval QC")))
+                st_qc = info_qc.get("status", "PENDING")
+                if st_qc == "SKIPPED":
+                    continue
+
+                depan_blk = sum(
+                    1 for _, p_other in aisle_sorted[:pos_idx]
+                    if clean_str(p_other.get("Part Number")).upper() != pn_target
+                    or clean_str(p_other.get("Lot Number")) != lot_s
+                )
+                belakang_blk = sum(
+                    1 for _, p_other in aisle_sorted[pos_idx + 1:]
+                    if clean_str(p_other.get("Part Number")).upper() != pn_target
+                    or clean_str(p_other.get("Lot Number")) != lot_s
+                )
+                akses_rank = 0 if depan_blk == 0 else (1 if belakang_blk == 0 else 2)
+                plt_ke = float(_safe_int_val(s.get("Pallet Ke"), 0))
+
+                ket_s = clean_str(s.get("Keterangan")).lower()
+                is_pec = "pecahan" in ket_s or "eceran" in ket_s
+                entry = {
+                    "kolom": k,
+                    "baris": b_int,
+                    "orig_idx": orig_idx,
+                    "pallet_ke": plt_ke,
+                    "lot": lot_s,
+                    "fifo_key": parse_fifo_key(lot_s),
+                    "akses_rank": akses_rank,
+                    "qc_status": st_qc,
+                    "qty_pec": parse_keterangan(ket_s)[0] if is_pec else 0,
+                }
+                if is_pec:
+                    kandidat_pecahan.append(entry)
+                else:
+                    kandidat_utuh.append(entry)
+
+    kandidat_utuh.sort(key=lambda x: (x["fifo_key"], x["akses_rank"], x["kolom"], x["baris"], x["pallet_ke"], x["lot"]))
+    kandidat_pecahan.sort(key=lambda x: (x["fifo_key"], x["akses_rank"], x["kolom"], x["baris"], x["pallet_ke"], x["lot"]))
+
+    terpenuhi_utuh = 0
+    terpenuhi_pecahan = 0
+    rekap_pengganti = {}
+
+    def _catat_pengganti(k_id, b_id, lot_id, qc_st, add_p=0, add_d=0):
+        key_g = (k_id, b_id, lot_id, qc_st)
+        if key_g not in rekap_pengganti:
+            rekap_pengganti[key_g] = {"Pallet": 0, "Dus": 0}
+        rekap_pengganti[key_g]["Pallet"] += add_p
+        rekap_pengganti[key_g]["Dus"] += add_d
+
+    for cand in kandidat_utuh:
+        if terpenuhi_utuh >= butuh_utuh:
+            break
+        k_c = cand["kolom"]
+        slot_target = kolom_map[k_c][cand["orig_idx"]]
+        slot_target["Jadwal Kirim"] = jk_target
+        slot_target["Target Penerima"] = tp_target
+        kolom_berubah.add(k_c)
+        terpenuhi_utuh += 1
+        _catat_pengganti(k_c, cand["baris"], cand["lot"], cand["qc_status"], add_p=1)
+
+    if butuh_pecahan > 0:
+        sisa_butuh_pec = butuh_pecahan
+        pec_splits_to_insert = []
+
+        for cand in kandidat_pecahan:
+            if sisa_butuh_pec <= 0:
+                break
+            k_c = cand["kolom"]
+            slot_target = kolom_map[k_c][cand["orig_idx"]]
+            qty_slot = cand["qty_pec"]
+            if qty_slot <= 0:
+                continue
+
+            if qty_slot <= sisa_butuh_pec:
+                slot_target["Jadwal Kirim"] = jk_target
+                slot_target["Target Penerima"] = tp_target
+                kolom_berubah.add(k_c)
+                terpenuhi_pecahan += qty_slot
+                sisa_butuh_pec -= qty_slot
+                _catat_pengganti(k_c, cand["baris"], cand["lot"], cand["qc_status"], add_d=qty_slot)
+            else:
+                sisa_slot = qty_slot - sisa_butuh_pec
+                slot_target["Keterangan"] = f"Pecahan: {sisa_butuh_pec} {satuan_str}"
+                slot_target["Jadwal Kirim"] = jk_target
+                slot_target["Target Penerima"] = tp_target
+
+                slot_sisa_bebas = slot_target.copy()
+                slot_sisa_bebas.pop("id", None)
+                slot_sisa_bebas["Keterangan"] = f"Pecahan: {sisa_slot} {satuan_str}"
+                slot_sisa_bebas["Jadwal Kirim"] = ""
+                slot_sisa_bebas["Target Penerima"] = ""
+
+                pec_splits_to_insert.append((k_c, cand["baris"], cand["orig_idx"], slot_sisa_bebas))
+                kolom_berubah.add(k_c)
+                terpenuhi_pecahan += sisa_butuh_pec
+                _catat_pengganti(k_c, cand["baris"], cand["lot"], cand["qc_status"], add_d=sisa_butuh_pec)
+                sisa_butuh_pec = 0
+
+        if pec_splits_to_insert:
+            by_col_insert = {}
+            for k_c, b_c, idx_c, new_s in pec_splits_to_insert:
+                by_col_insert.setdefault(k_c, []).append((idx_c, new_s))
+
+            for k_c, ins_list in by_col_insert.items():
+                for idx_c, new_s in sorted(ins_list, key=lambda x: x[0], reverse=True):
+                    kolom_map[k_c].insert(idx_c + 1, new_s)
+
+                by_b = {}
+                for s in kolom_map[k_c]:
+                    by_b.setdefault(_safe_int_val(s.get("Baris"), 0), []).append(s)
+                rebuilt = []
+                for b_id in sorted(by_b.keys()):
+                    b_sorted = sorted(by_b[b_id], key=lambda x: _safe_int_val(x.get("Pallet Ke"), 0))
+                    for i_p, item_s in enumerate(b_sorted, 1):
+                        item_s["Pallet Ke"] = float(i_p)
+                    rebuilt.extend(b_sorted)
+                kolom_map[k_c] = rebuilt
+
+    if persist_changes:
+        for k_upd in sorted(kolom_berubah):
+            _sync_kolom_to_supabase(k_upd, kolom_map[k_upd])
+        if kolom_berubah:
+            get_all_racking_data.clear()
+
+    updated_data = []
+    for k_all, slots_all in kolom_map.items():
+        updated_data.extend(slots_all)
+
+    pengganti_list = []
+    for (k_g, b_g, lot_g, qc_g), qty_g in sorted(
+        rekap_pengganti.items(), key=lambda x: (parse_fifo_key(x[0][2]), x[0][0], x[0][1])
+    ):
+        pengganti_list.append(
+            {
+                "Kolom": k_g,
+                "Baris": b_g,
+                "Lokasi": f"{k_g}-{b_g}",
+                "Lot Number": lot_g,
+                "Pallet": qty_g["Pallet"],
+                "Dus": qty_g["Dus"],
+                "Satuan": satuan_str,
+                "QC_Status": qc_g,
+            }
+        )
+
+    return {
+        "butuh_utuh": butuh_utuh,
+        "butuh_pecahan": butuh_pecahan,
+        "terpenuhi_utuh": terpenuhi_utuh,
+        "terpenuhi_pecahan": terpenuhi_pecahan,
+        "kurang_utuh": max(0, butuh_utuh - terpenuhi_utuh),
+        "kurang_pecahan": max(0, butuh_pecahan - terpenuhi_pecahan),
+        "alasan_skip": alasan_clean,
+        "pengganti_list": pengganti_list,
+        "kolom_terdampak": sorted(list(kolom_berubah)),
+        "updated_data": updated_data,
+    }
+
+
+def sinkronkan_auto_substitusi_jadwal(jadwal_kirim, target_penerima, qc_map=None) -> list:
+    jk_target = clean_str(jadwal_kirim)
+    tp_target = clean_str(target_penerima)
+    qc_map = qc_map if qc_map is not None else (get_qc_approval_map() or {})
+    semua_data = get_all_racking_data() or []
+
+    skip_pairs = {}
+    for d in semua_data:
+        if clean_str(d.get("Kolom")).upper() == "S":
+            continue
+        if clean_str(d.get("Jadwal Kirim")) == jk_target and clean_str(d.get("Target Penerima")) == tp_target:
+            pn = clean_str(d.get("Part Number")).upper()
+            lot = clean_str(d.get("Lot Number"))
+            raw_qc = clean_str(d.get("Approval QC"))
+            info_qc = get_status_qc_lot(qc_map, pn, lot, raw_qc)
+            if info_qc.get("status") == "SKIPPED":
+                skip_pairs[(pn, lot)] = info_qc.get("catatan", "")
+
+    hasil_all = []
+    ada_perubahan_db = False
+    working_data = [d.copy() for d in semua_data]
+
+    for (pn_s, lot_s), alasan_s in sorted(skip_pairs.items()):
+        res_sub = auto_substitusi_fifo_skip(
+            jk_target,
+            tp_target,
+            pn_s,
+            lot_s,
+            alasan_skip=alasan_s,
+            qc_map=qc_map,
+            semua_data_override=working_data,
+            persist_changes=True,
+        )
+        if res_sub["butuh_utuh"] > 0 or res_sub["butuh_pecahan"] > 0:
+            if res_sub["kolom_terdampak"]:
+                ada_perubahan_db = True
+                working_data = res_sub["updated_data"]
+            res_sub.pop("updated_data", None)
+            res_sub["part_num"] = pn_s
+            res_sub["lot_skip"] = lot_s
+            hasil_all.append(res_sub)
+
+    if ada_perubahan_db:
+        get_all_racking_data.clear()
+
+    return hasil_all
