@@ -153,13 +153,13 @@ def hitung_kandidat_rak_inbound(
                 continue
             sisa_slot_pallet = min(sisa_slot_pallet, sisa_kuota_ujung)
             prio = 5
-            status = f"🟣 Lorong {len(distinct_items)} Item (Sisa Ekor Maks. {sisa_slot_pallet}P)"
+            status = f"🟡 Lorong {len(distinct_items)} Item (Sisa Ekor Maks. {sisa_slot_pallet}P)"
             isi_eksisting = f"{len(distinct_items)} item campur | Ujung {sisi_clean.lower()}: {blok_ujung}P sejenis"
             sub_sort = (0 if sama_lot else 1, -newest_rank, blok_ujung)
 
         elif len(distinct_items) == 1 and not has_same_item:
             prio = 5
-            status = "🟡 Campur (Max 2 Item)"
+            status = "🟠 Campur (Max 2 Item)"
             item_lain = list(distinct_items)[0]
             lot_str = ", ".join(sorted(list(distinct_lots))[:2])
             nama_ringkas = f"{item_lain[:16]}..." if len(item_lain) > 16 else item_lain
@@ -456,11 +456,15 @@ def auto_substitusi_fifo_skip(
     semua_data = semua_data_override if semua_data_override is not None else (get_all_racking_data() or [])
     if not semua_data:
         return {
-            "butuh_utuh": 0, "butuh_pecahan": 0,
-            "terpenuhi_utuh": 0, "terpenuhi_pecahan": 0,
-            "kurang_utuh": 0, "kurang_pecahan": 0,
+            "butuh_utuh": 0,
+            "butuh_pecahan": 0,
+            "terpenuhi_utuh": 0,
+            "terpenuhi_pecahan": 0,
+            "kurang_utuh": 0,
+            "kurang_pecahan": 0,
             "alasan_skip": alasan_clean,
-            "pengganti_list": [], "kolom_terdampak": [],
+            "pengganti_list": [],
+            "kolom_terdampak": [],
             "updated_data": semua_data,
         }
 
@@ -499,11 +503,15 @@ def auto_substitusi_fifo_skip(
 
     if butuh_utuh == 0 and butuh_pecahan == 0:
         return {
-            "butuh_utuh": 0, "butuh_pecahan": 0,
-            "terpenuhi_utuh": 0, "terpenuhi_pecahan": 0,
-            "kurang_utuh": 0, "kurang_pecahan": 0,
+            "butuh_utuh": 0,
+            "butuh_pecahan": 0,
+            "terpenuhi_utuh": 0,
+            "terpenuhi_pecahan": 0,
+            "kurang_utuh": 0,
+            "kurang_pecahan": 0,
             "alasan_skip": alasan_clean,
-            "pengganti_list": [], "kolom_terdampak": [],
+            "pengganti_list": [],
+            "kolom_terdampak": [],
             "updated_data": semua_data,
         }
 
@@ -535,12 +543,14 @@ def auto_substitusi_fifo_skip(
                     continue
 
                 depan_blk = sum(
-                    1 for _, p_other in aisle_sorted[:pos_idx]
+                    1
+                    for _, p_other in aisle_sorted[:pos_idx]
                     if clean_str(p_other.get("Part Number")).upper() != pn_target
                     or clean_str(p_other.get("Lot Number")) != lot_s
                 )
                 belakang_blk = sum(
-                    1 for _, p_other in aisle_sorted[pos_idx + 1:]
+                    1
+                    for _, p_other in aisle_sorted[pos_idx + 1:]
                     if clean_str(p_other.get("Part Number")).upper() != pn_target
                     or clean_str(p_other.get("Lot Number")) != lot_s
                 )
