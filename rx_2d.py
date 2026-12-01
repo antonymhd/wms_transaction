@@ -7,6 +7,7 @@ import re
 import io
 import copy
 import math
+import hmac
 from datetime import datetime, timedelta, timezone
 import plotly.express as px
 
@@ -31,6 +32,7 @@ DEFAULT_SESSION_STATE = {
     'plot_target_item': "",
     'plot_search_ready': False,
     'active_plots_list': None,
+    'plot_authenticated': False,
 }
 for k_st, v_st in DEFAULT_SESSION_STATE.items():
     if k_st not in st.session_state:
@@ -2266,554 +2268,586 @@ with tab_log:
 # TAB 4: PLOTTING JADWAL OUTBOUND — MULTI-PENERIMA PURE POOL
 # ==========================================================
 with tab_plot:
-    st.markdown("### 📅 Plotting Jadwal Outbound (Multi-Penerima Pure Pool)")
-    st.caption(
-        "Pilih item produk (`PART_NUMBER — Nama Barang`), lalu masukkan satu atau beberapa penerima pengiriman. "
-        "Seluruh kebutuhan digabung menjadi satu tarikan **Strict FIFO** agar stok di lorong saling menopang antar truk."
-    )
+    if not st.session_state.get('plot_authenticated', False):
+        st.markdown("### 🔒 Akses Terbatas — Plotting Outbound (PPIC)")
+        st.info("Halaman ini dilindungi password. Silakan masukkan password Admin untuk membuka fitur Plotting Outbound.")
 
-    df_master_plot = load_master_produk()
-    if df_master_plot.empty:
-        st.error("❌ Master_Produk.csv tidak ditemukan atau kosong.")
+        col_auth1, col_auth2 = st.columns([2, 1])
+        with col_auth1:
+            pwd_plot_input = st.text_input(
+                "Password Akses Plotting:",
+                type="password",
+                placeholder="Masukkan password...",
+                key="pwd_plot_tab_input"
+            )
+        with col_auth2:
+            st.write("")
+            st.write("")
+            btn_login_plot = st.button("🔓 Buka Akses Plotting", type="primary", use_container_width=True, key="btn_login_plot_tab")
+
+        if btn_login_plot:
+            if hmac.compare_digest(str(pwd_plot_input), "Admin123"):
+                st.session_state['plot_authenticated'] = True
+                st.rerun()
+            else:
+                st.error("❌ Password salah! Akses ditolak.")
     else:
-        df_master_plot = df_master_plot.dropna(subset=['Nama Barang', 'Part Number']).copy()
-        df_master_plot['Part_Clean'] = df_master_plot['Part Number'].apply(clean_str).str.upper()
-        df_master_plot['Nama_Clean'] = df_master_plot['Nama Barang'].apply(clean_str)
-        df_master_plot['Display_Option'] = df_master_plot['Part_Clean'] + " — " + df_master_plot['Nama_Clean']
-        df_master_plot = df_master_plot.drop_duplicates(subset=['Part_Clean']).sort_values('Part_Clean').reset_index(drop=True)
+        col_hd_pl1, col_hd_pl2 = st.columns([4, 1])
+        with col_hd_pl1:
+            st.markdown("### 📅 Plotting Jadwal Outbound (Multi-Penerima Pure Pool)")
+        with col_hd_pl2:
+            if st.button("🔒 Kunci Tab Plotting", use_container_width=True, key="btn_lock_plot_tab"):
+                st.session_state['plot_authenticated'] = False
+                st.session_state['plot_search_ready'] = False
+                st.rerun()
 
-        opsi_produk_plot = df_master_plot['Display_Option'].tolist()
-        pilih_opsi_plot = st.selectbox(
-            "1. Pilih Item Produk (Ketik Part Number atau Nama Barang):",
-            options=opsi_produk_plot,
-            key="plot_single_item_sel"
+        st.caption(
+            "Pilih item produk (`PART_NUMBER — Nama Barang`), lalu masukkan satu atau beberapa penerima pengiriman. "
+            "Seluruh kebutuhan digabung menjadi satu tarikan **Strict FIFO** agar stok di lorong saling menopang antar truk."
         )
 
-        row_m_plot = df_master_plot[df_master_plot['Display_Option'] == pilih_opsi_plot].iloc[0]
-        part_plot_clean = row_m_plot['Part_Clean']
-        pilih_item_plot = row_m_plot['Nama_Clean']
-        satuan_plot = get_satuan_kemasan(part_plot_clean)
-        isi_pallet_master, pcs_satuan_master = get_master_konversi(df_master_plot, part_plot_clean)
-
-        mode_input_plot = st.radio(
-            "Satuan Input Kebutuhan Delivery (Multi-Penerima Pool):",
-            [
-                "🔢 Input dalam Pcs (Otomatis Gabung & Bulatkan ke Palet + Dus/Sak)",
-                "📦 Input Manual Palet Utuh & Dus/Sak per Penerima"
-            ],
-            horizontal=True,
-            key="plot_mode_satuan"
-        )
-
-        qty_plot_palet = 0
-        qty_plot_dus = 0
-        qty_plot_pcs = 0
-        konversi_valid = True
-        penerima_valid_list = []
-        baris_tanpa_nama = False
-
-        st.markdown("**2. Daftar Penerima & Kebutuhan Pengiriman (Tambah Baris `+` untuk Multi-Customer)**")
-
-        if mode_input_plot.startswith("🔢"):
-            df_init_pool_pcs = pd.DataFrame([
-                {"Nama Penerima": "", "Kebutuhan (Pcs)": max(isi_pallet_master, 1000)}
-            ])
-            edited_pool_pcs = st.data_editor(
-                df_init_pool_pcs,
-                column_config={
-                    "Nama Penerima": st.column_config.TextColumn(
-                        "Nama Penerima / Customer",
-                        help="Cth: PT Tirta Fresindo Jaya",
-                        width="large"
-                    ),
-                    "Kebutuhan (Pcs)": st.column_config.NumberColumn(
-                        "Kebutuhan (Pcs)",
-                        min_value=0,
-                        step=100,
-                        format="%d"
-                    ),
-                },
-                num_rows="dynamic",
-                hide_index=True,
-                use_container_width=True,
-                key="plot_pool_pcs_editor"
-            )
-
-            for _, r_p in edited_pool_pcs.iterrows():
-                nm_p = clean_str(r_p.get("Nama Penerima"))
-                q_p = safe_int(r_p.get("Kebutuhan (Pcs)"), 0)
-                if q_p > 0 and not nm_p:
-                    baris_tanpa_nama = True
-                if nm_p and q_p > 0:
-                    penerima_valid_list.append((nm_p, q_p, f"{q_p:,} pcs"))
-                    qty_plot_pcs += q_p
-
-            if isi_pallet_master > 0:
-                if qty_plot_pcs > 0:
-                    hasil_konv = hitung_kebutuhan_palet_dus(int(qty_plot_pcs), isi_pallet_master, pcs_satuan_master)
-                    qty_plot_palet = hasil_konv['palet_utuh']
-                    qty_plot_dus = hasil_konv['dus_sak']
-                    total_pcs_bulat = hasil_konv['total_pcs_plot']
-                    selisih_pcs = hasil_konv['selisih_pcs']
-
-                    satuan_info_str = f" | `1 {satuan_plot} = {pcs_satuan_master:,} pcs`" if pcs_satuan_master > 0 else ""
-                    pecahan_str = f" + **{qty_plot_dus} {satuan_plot}**" if qty_plot_dus > 0 else ""
-                    st.info(
-                        f"📐 **Master (`{part_plot_clean}`):** `1 Palet = {isi_pallet_master:,} pcs`{satuan_info_str}\n\n"
-                        f"🔄 **Total Pool ({len(penerima_valid_list)} Penerima): {qty_plot_pcs:,} pcs** ➔ "
-                        f"Dibulatkan menjadi **{qty_plot_palet} Palet Utuh**{pecahan_str} "
-                        f"(`{total_pcs_bulat:,} pcs`, cadangan pembulatan `+{selisih_pcs:,} pcs`)"
-                    )
-                else:
-                    konversi_valid = False
-            else:
-                konversi_valid = False
-                st.error(
-                    f"❌ Data `Isi 1 Pallet (pcs)` untuk `{part_plot_clean}` belum terisi di `Master_Produk.csv`. "
-                    f"Gunakan mode input manual."
-                )
+        df_master_plot = load_master_produk()
+        if df_master_plot.empty:
+            st.error("❌ Master_Produk.csv tidak ditemukan atau kosong.")
         else:
-            df_init_pool_man = pd.DataFrame([
-                {"Nama Penerima": "", "Palet Utuh": 1, "Pecahan": 0}
-            ])
-            edited_pool_man = st.data_editor(
-                df_init_pool_man,
-                column_config={
-                    "Nama Penerima": st.column_config.TextColumn(
-                        "Nama Penerima / Customer",
-                        help="Cth: PT Tirta Fresindo Jaya",
-                        width="large"
-                    ),
-                    "Palet Utuh": st.column_config.NumberColumn("Palet Utuh", min_value=0, step=1, format="%d"),
-                    "Pecahan": st.column_config.NumberColumn(f"Pecahan ({satuan_plot.title()})", min_value=0, step=1, format="%d"),
-                },
-                num_rows="dynamic",
-                hide_index=True,
-                use_container_width=True,
-                key="plot_pool_man_editor"
+            df_master_plot = df_master_plot.dropna(subset=['Nama Barang', 'Part Number']).copy()
+            df_master_plot['Part_Clean'] = df_master_plot['Part Number'].apply(clean_str).str.upper()
+            df_master_plot['Nama_Clean'] = df_master_plot['Nama Barang'].apply(clean_str)
+            df_master_plot['Display_Option'] = df_master_plot['Part_Clean'] + " — " + df_master_plot['Nama_Clean']
+            df_master_plot = df_master_plot.drop_duplicates(subset=['Part_Clean']).sort_values('Part_Clean').reset_index(drop=True)
+
+            opsi_produk_plot = df_master_plot['Display_Option'].tolist()
+            pilih_opsi_plot = st.selectbox(
+                "1. Pilih Item Produk (Ketik Part Number atau Nama Barang):",
+                options=opsi_produk_plot,
+                key="plot_single_item_sel"
             )
 
-            for _, r_m in edited_pool_man.iterrows():
-                nm_m = clean_str(r_m.get("Nama Penerima"))
-                p_m = safe_int(r_m.get("Palet Utuh"), 0)
-                d_m = safe_int(r_m.get("Pecahan"), 0)
-                if (p_m > 0 or d_m > 0) and not nm_m:
-                    baris_tanpa_nama = True
-                if nm_m and (p_m > 0 or d_m > 0):
-                    ringkas_unit = f"{p_m}P" + (f"+{d_m}{satuan_plot}" if d_m > 0 else "")
-                    penerima_valid_list.append((nm_m, 0, ringkas_unit))
-                    qty_plot_palet += p_m
-                    qty_plot_dus += d_m
+            row_m_plot = df_master_plot[df_master_plot['Display_Option'] == pilih_opsi_plot].iloc[0]
+            part_plot_clean = row_m_plot['Part_Clean']
+            pilih_item_plot = row_m_plot['Nama_Clean']
+            satuan_plot = get_satuan_kemasan(part_plot_clean)
+            isi_pallet_master, pcs_satuan_master = get_master_konversi(df_master_plot, part_plot_clean)
 
-            if qty_plot_palet == 0 and qty_plot_dus == 0:
-                konversi_valid = False
-            else:
-                est_man_pcs = ((qty_plot_palet * isi_pallet_master) + (qty_plot_dus * pcs_satuan_master)) if isi_pallet_master > 0 else 0
-                st.info(
-                    f"📦 **Total Pool ({len(penerima_valid_list)} Penerima):** "
-                    f"**{qty_plot_palet} Palet Utuh** + **{qty_plot_dus} {satuan_plot}**"
-                    + (f" *(Setara **{est_man_pcs:,} pcs**)*" if est_man_pcs > 0 else "")
-                )
+            mode_input_plot = st.radio(
+                "Satuan Input Kebutuhan Delivery (Multi-Penerima Pool):",
+                [
+                    "🔢 Input dalam Pcs (Otomatis Gabung & Bulatkan ke Palet + Dus/Sak)",
+                    "📦 Input Manual Palet Utuh & Dus/Sak per Penerima"
+                ],
+                horizontal=True,
+                key="plot_mode_satuan"
+            )
 
-        if baris_tanpa_nama:
-            st.warning("⚠️ Ada baris dengan jumlah kebutuhan > 0 yang belum diisi **Nama Penerima**-nya.")
+            qty_plot_palet = 0
+            qty_plot_dus = 0
+            qty_plot_pcs = 0
+            konversi_valid = True
+            penerima_valid_list = []
+            baris_tanpa_nama = False
 
-        if len(penerima_valid_list) == 1:
-            target_penerima_pool_str = penerima_valid_list[0][0]
-        elif len(penerima_valid_list) > 1:
+            st.markdown("**2. Daftar Penerima & Kebutuhan Pengiriman (Tambah Baris `+` untuk Multi-Customer)**")
+
             if mode_input_plot.startswith("🔢"):
-                target_penerima_pool_str = "POOL: " + " | ".join(f"{nm} ({pcs:,})" for nm, pcs, _ in penerima_valid_list)
-            else:
-                target_penerima_pool_str = "POOL: " + " | ".join(f"{nm} ({lbl})" for nm, _, lbl in penerima_valid_list)
-        else:
-            target_penerima_pool_str = ""
-
-        c_opt_pl1, c_opt_pl2 = st.columns(2)
-        with c_opt_pl1:
-            pakai_buffer_1 = st.checkbox(
-                "🛡️ Tambahkan 1 Palet Buffer Antisipasi (Untuk Total Pool)",
-                value=True,
-                help="Cukup 1 palet buffer untuk seluruh gabungan penerima agar operator forklift tidak kekurangan stok di lorong.",
-                key="plot_chk_buffer"
-            )
-        with c_opt_pl2:
-            ikut_pecahan_fifo = st.checkbox(
-                "🧹 Prioritaskan slot pecahan tertua (FIFO) di rak",
-                value=True,
-                help="Menyerap sisa pecahan dus/sak tertua agar tidak tertinggal menjadi stok mati di rak.",
-                key="plot_chk_pecahan_fifo"
-            )
-
-        if st.button("🔍 Cari Lot & Lokasi Racking (Strict FIFO)", type="primary", use_container_width=True, disabled=not konversi_valid, key="btn_cari_lot_plot"):
-            with st.spinner("Memindai seluruh rak A–G untuk mencari stok bebas (Strict FIFO)..."):
-                all_rak_records = load_all_rak_from_supabase()
-                st.session_state['plot_all_records_cache'] = all_rak_records
-                st.session_state['plot_target_part'] = part_plot_clean
-                st.session_state['plot_target_item'] = pilih_item_plot
-                st.session_state['plot_search_ready'] = True
-
-        if st.session_state.get('plot_search_ready') and st.session_state.get('plot_target_part') == part_plot_clean and konversi_valid:
-            all_rak_records = st.session_state.get('plot_all_records_cache', [])
-            df_kandidat = scan_stok_bebas_untuk_plotting(all_rak_records, part_plot_clean, strict_fifo_shift=True)
-
-            if df_kandidat.empty:
-                st.warning(f"⚠️ Tidak ditemukan stok bebas (belum ter-plot) untuk **{pilih_item_plot}** (`{part_plot_clean}`) di rak A–G.")
-            else:
-                target_p_total = int(qty_plot_palet) + (1 if pakai_buffer_1 and (qty_plot_palet > 0 or qty_plot_dus > 0) else 0)
-                target_d_total = int(qty_plot_dus)
-
-                auto_pecahan_map = {}
-                total_pcs_dari_pecahan = 0
-                total_dus_dari_pecahan = 0
-
-                if ikut_pecahan_fifo:
-                    for idx_r, r_k in df_kandidat.iterrows():
-                        avail_d = safe_int(r_k['Stok Dus/Sak'])
-                        if avail_d <= 0:
-                            continue
-                        if mode_input_plot.startswith("🔢"):
-                            if total_pcs_dari_pecahan >= int(qty_plot_pcs):
-                                break
-                            auto_pecahan_map[idx_r] = avail_d
-                            total_dus_dari_pecahan += avail_d
-                            if pcs_satuan_master > 0:
-                                total_pcs_dari_pecahan += avail_d * pcs_satuan_master
-                        else:
-                            if target_d_total > 0 and total_dus_dari_pecahan < target_d_total:
-                                auto_pecahan_map[idx_r] = avail_d
-                                total_dus_dari_pecahan += avail_d
-                            elif target_d_total == 0:
-                                auto_pecahan_map[idx_r] = avail_d
-                                total_dus_dari_pecahan += avail_d
-
-                if mode_input_plot.startswith("🔢") and isi_pallet_master > 0 and ikut_pecahan_fifo and total_pcs_dari_pecahan > 0:
-                    sisa_pcs_setelah_pecahan = max(0, int(qty_plot_pcs) - total_pcs_dari_pecahan)
-                    if sisa_pcs_setelah_pecahan > 0:
-                        konv_sisa = hitung_kebutuhan_palet_dus(sisa_pcs_setelah_pecahan, isi_pallet_master, pcs_satuan_master)
-                        p_sisa_need = konv_sisa['palet_utuh']
-                        d_sisa_need = konv_sisa['dus_sak']
-                    else:
-                        p_sisa_need = 0
-                        d_sisa_need = 0
-                    target_p_total = p_sisa_need + (1 if pakai_buffer_1 else 0)
-                    target_d_total = d_sisa_need
-                elif not mode_input_plot.startswith("🔢") and ikut_pecahan_fifo and total_dus_dari_pecahan > 0:
-                    target_d_total = max(0, target_d_total - total_dus_dari_pecahan)
-
-                sisa_p_need = target_p_total
-                sisa_d_need = target_d_total
-                plot_p_list, plot_d_list = [], []
-
-                for idx_r, r_k in df_kandidat.iterrows():
-                    avail_p = safe_int(r_k['Stok Utuh'])
-                    avail_d = safe_int(r_k['Stok Dus/Sak'])
-
-                    take_p = min(avail_p, sisa_p_need)
-                    sisa_p_need -= take_p
-
-                    if idx_r in auto_pecahan_map:
-                        take_d = auto_pecahan_map[idx_r]
-                    else:
-                        take_d = min(avail_d, sisa_d_need)
-                        sisa_d_need -= take_d
-
-                    plot_p_list.append(take_p)
-                    plot_d_list.append(take_d)
-
-                if sisa_d_need > 0:
-                    for idx_r, r_k in df_kandidat.iterrows():
-                        avail_p = safe_int(r_k['Stok Utuh'])
-                        if plot_p_list[idx_r] < avail_p:
-                            plot_p_list[idx_r] += 1
-                            sisa_d_need = 0
-                            break
-
-                col_plot_satuan = f'Plot {satuan_plot.title()}'
-                df_kandidat['Plot Utuh'] = plot_p_list
-                df_kandidat[col_plot_satuan] = plot_d_list
-                df_kandidat = evaluasi_akses_dinamis_plot(df_kandidat, all_rak_records, part_plot_clean, col_plot_satuan)
-
-                st.divider()
-                st.markdown(f"**3. Hasil Kandidat Lot & Lokasi Rak untuk `{part_plot_clean} — {pilih_item_plot}`**")
-
-                tot_plot_p_prev = int(df_kandidat['Plot Utuh'].sum())
-                tot_plot_d_prev = int(df_kandidat[col_plot_satuan].sum())
-
-                info_target_str = f"Rencana Ter-plot: **{tot_plot_p_prev} Palet Utuh**"
-                if tot_plot_d_prev > 0:
-                    info_target_str += f" + **{tot_plot_d_prev} {satuan_plot}**"
-                if mode_input_plot.startswith("🔢") and isi_pallet_master > 0:
-                    est_total_pcs = (tot_plot_p_prev * isi_pallet_master) + (tot_plot_d_prev * pcs_satuan_master)
-                    info_target_str += f" *(Kebutuhan Pool: {qty_plot_pcs:,} pcs ➔ Estimasi Muat: **{est_total_pcs:,} pcs**)*"
-                elif isi_pallet_master > 0:
-                    est_total_pcs = (tot_plot_p_prev * isi_pallet_master) + (tot_plot_d_prev * pcs_satuan_master)
-                    info_target_str += f" *(Setara **{est_total_pcs:,} pcs**)*"
-
-                st.caption(info_target_str + ". *Silakan sesuaikan kolom `PLOT PALET` / `PLOT DUS/SAK` jika perlu.*")
-
-                if sisa_p_need > 0 or sisa_d_need > 0:
-                    st.warning(
-                        f"⚠️ Stok bebas di gudang kurang **{sisa_p_need} Palet** "
-                        f"{f'dan **{sisa_d_need} {satuan_plot}**' if sisa_d_need > 0 else ''} dari target plotting!"
-                    )
-
-                cols_tampil = [
-                    'Lokasi', 'Lot Number', 'Akses Pintu', 'Stok Utuh', 'Stok Dus/Sak',
-                    'Plot Utuh', col_plot_satuan, 'Status QC', 'Catatan Rak'
-                ]
-                edited_plot_df = st.data_editor(
-                    df_kandidat[cols_tampil],
+                df_init_pool_pcs = pd.DataFrame([
+                    {"Nama Penerima": "", "Kebutuhan (Pcs)": max(isi_pallet_master, 1000)}
+                ])
+                edited_pool_pcs = st.data_editor(
+                    df_init_pool_pcs,
                     column_config={
-                        'Lokasi': st.column_config.TextColumn("Lokasi Rak", disabled=True),
-                        'Lot Number': st.column_config.TextColumn("No. Lot (FIFO)", disabled=True),
-                        'Akses Pintu': st.column_config.TextColumn("Akses Pintu (Dinamis)", disabled=True),
-                        'Stok Utuh': st.column_config.NumberColumn("Stok Palet", disabled=True),
-                        'Stok Dus/Sak': st.column_config.NumberColumn(f"Stok {satuan_plot.title()}", disabled=True),
-                        'Plot Utuh': st.column_config.NumberColumn("🎯 PLOT PALET", min_value=0, required=True),
-                        col_plot_satuan: st.column_config.NumberColumn(f"🎯 PLOT {satuan_plot.upper()}", min_value=0, required=True),
-                        'Status QC': st.column_config.TextColumn("Status QC", disabled=True),
-                        'Catatan Rak': st.column_config.TextColumn("Catatan Rak", disabled=True),
+                        "Nama Penerima": st.column_config.TextColumn(
+                            "Nama Penerima / Customer",
+                            help="Cth: PT Tirta Fresindo Jaya",
+                            width="large"
+                        ),
+                        "Kebutuhan (Pcs)": st.column_config.NumberColumn(
+                            "Kebutuhan (Pcs)",
+                            min_value=0,
+                            step=100,
+                            format="%d"
+                        ),
                     },
+                    num_rows="dynamic",
                     hide_index=True,
                     use_container_width=True,
-                    key=f"editor_plotting_{part_plot_clean}_{target_p_total}_{target_d_total}_{ikut_pecahan_fifo}"
+                    key="plot_pool_pcs_editor"
                 )
 
-                st.markdown("**4. Konfirmasi Jadwal Kirim & Label Target Penerima (Pool)**")
-                c_dst1, c_dst2 = st.columns([1.2, 2.3])
-                with c_dst1:
-                    tgl_kirim_input = st.date_input(
-                        "Tanggal Jadwal Kirim:",
-                        value=get_waktu_jkt().date() + timedelta(days=1),
-                        format="DD/MM/YYYY",
-                        key="plot_tgl_kirim"
-                    )
-                with c_dst2:
-                    target_penerima_final_input = st.text_input(
-                        "Label Target Penerima yang Disematkan ke Slot Rak:",
-                        value=target_penerima_pool_str,
-                        help="Otomatis terisi dari daftar penerima di Langkah 2. Dapat disesuaikan bila perlu.",
-                        key=f"plot_label_final_{hash(target_penerima_pool_str)}"
-                    )
+                for _, r_p in edited_pool_pcs.iterrows():
+                    nm_p = clean_str(r_p.get("Nama Penerima"))
+                    q_p = safe_int(r_p.get("Kebutuhan (Pcs)"), 0)
+                    if q_p > 0 and not nm_p:
+                        baris_tanpa_nama = True
+                    if nm_p and q_p > 0:
+                        penerima_valid_list.append((nm_p, q_p, f"{q_p:,} pcs"))
+                        qty_plot_pcs += q_p
 
-                if st.button("✅ Simpan Plotting Pool ke Database", type="primary", use_container_width=True, key="btn_simpan_plotting"):
-                    cust_clean = clean_str(target_penerima_final_input)
-                    tgl_kirim_str = tgl_kirim_input.strftime("%d-%m-%Y")
+                if isi_pallet_master > 0:
+                    if qty_plot_pcs > 0:
+                        hasil_konv = hitung_kebutuhan_palet_dus(int(qty_plot_pcs), isi_pallet_master, pcs_satuan_master)
+                        qty_plot_palet = hasil_konv['palet_utuh']
+                        qty_plot_dus = hasil_konv['dus_sak']
+                        total_pcs_bulat = hasil_konv['total_pcs_plot']
+                        selisih_pcs = hasil_konv['selisih_pcs']
 
-                    if baris_tanpa_nama:
-                        st.error("⚠️ Lengkapi terlebih dahulu Nama Penerima pada tabel di Langkah 2!")
-                    elif not cust_clean or not penerima_valid_list:
-                        st.error("⚠️ Minimal 1 Nama Penerima dan kebutuhan pengiriman wajib diisi!")
+                        satuan_info_str = f" | `1 {satuan_plot} = {pcs_satuan_master:,} pcs`" if pcs_satuan_master > 0 else ""
+                        pecahan_str = f" + **{qty_plot_dus} {satuan_plot}**" if qty_plot_dus > 0 else ""
+                        st.info(
+                            f"📐 **Master (`{part_plot_clean}`):** `1 Palet = {isi_pallet_master:,} pcs`{satuan_info_str}\n\n"
+                            f"🔄 **Total Pool ({len(penerima_valid_list)} Penerima): {qty_plot_pcs:,} pcs** ➔ "
+                            f"Dibulatkan menjadi **{qty_plot_palet} Palet Utuh**{pecahan_str} "
+                            f"(`{total_pcs_bulat:,} pcs`, cadangan pembulatan `+{selisih_pcs:,} pcs`)"
+                        )
                     else:
-                        alokasi_valid = []
-                        err_plot = ""
-                        for _, r_ed in edited_plot_df.iterrows():
-                            p_ambil = safe_int(r_ed['Plot Utuh'])
-                            d_ambil = safe_int(r_ed[col_plot_satuan])
-                            if p_ambil == 0 and d_ambil == 0:
+                        konversi_valid = False
+                else:
+                    konversi_valid = False
+                    st.error(
+                        f"❌ Data `Isi 1 Pallet (pcs)` untuk `{part_plot_clean}` belum terisi di `Master_Produk.csv`. "
+                        f"Gunakan mode input manual."
+                    )
+            else:
+                df_init_pool_man = pd.DataFrame([
+                    {"Nama Penerima": "", "Palet Utuh": 1, "Pecahan": 0}
+                ])
+                edited_pool_man = st.data_editor(
+                    df_init_pool_man,
+                    column_config={
+                        "Nama Penerima": st.column_config.TextColumn(
+                            "Nama Penerima / Customer",
+                            help="Cth: PT Tirta Fresindo Jaya",
+                            width="large"
+                        ),
+                        "Palet Utuh": st.column_config.NumberColumn("Palet Utuh", min_value=0, step=1, format="%d"),
+                        "Pecahan": st.column_config.NumberColumn(f"Pecahan ({satuan_plot.title()})", min_value=0, step=1, format="%d"),
+                    },
+                    num_rows="dynamic",
+                    hide_index=True,
+                    use_container_width=True,
+                    key="plot_pool_man_editor"
+                )
+
+                for _, r_m in edited_pool_man.iterrows():
+                    nm_m = clean_str(r_m.get("Nama Penerima"))
+                    p_m = safe_int(r_m.get("Palet Utuh"), 0)
+                    d_m = safe_int(r_m.get("Pecahan"), 0)
+                    if (p_m > 0 or d_m > 0) and not nm_m:
+                        baris_tanpa_nama = True
+                    if nm_m and (p_m > 0 or d_m > 0):
+                        ringkas_unit = f"{p_m}P" + (f"+{d_m}{satuan_plot}" if d_m > 0 else "")
+                        penerima_valid_list.append((nm_m, 0, ringkas_unit))
+                        qty_plot_palet += p_m
+                        qty_plot_dus += d_m
+
+                if qty_plot_palet == 0 and qty_plot_dus == 0:
+                    konversi_valid = False
+                else:
+                    est_man_pcs = ((qty_plot_palet * isi_pallet_master) + (qty_plot_dus * pcs_satuan_master)) if isi_pallet_master > 0 else 0
+                    st.info(
+                        f"📦 **Total Pool ({len(penerima_valid_list)} Penerima):** "
+                        f"**{qty_plot_palet} Palet Utuh** + **{qty_plot_dus} {satuan_plot}**"
+                        + (f" *(Setara **{est_man_pcs:,} pcs**)*" if est_man_pcs > 0 else "")
+                    )
+
+            if baris_tanpa_nama:
+                st.warning("⚠️ Ada baris dengan jumlah kebutuhan > 0 yang belum diisi **Nama Penerima**-nya.")
+
+            if len(penerima_valid_list) == 1:
+                target_penerima_pool_str = penerima_valid_list[0][0]
+            elif len(penerima_valid_list) > 1:
+                if mode_input_plot.startswith("🔢"):
+                    target_penerima_pool_str = "POOL: " + " | ".join(f"{nm} ({pcs:,})" for nm, pcs, _ in penerima_valid_list)
+                else:
+                    target_penerima_pool_str = "POOL: " + " | ".join(f"{nm} ({lbl})" for nm, _, lbl in penerima_valid_list)
+            else:
+                target_penerima_pool_str = ""
+
+            c_opt_pl1, c_opt_pl2 = st.columns(2)
+            with c_opt_pl1:
+                pakai_buffer_1 = st.checkbox(
+                    "🛡️ Tambahkan 1 Palet Buffer Antisipasi (Untuk Total Pool)",
+                    value=True,
+                    help="Cukup 1 palet buffer untuk seluruh gabungan penerima agar operator forklift tidak kekurangan stok di lorong.",
+                    key="plot_chk_buffer"
+                )
+            with c_opt_pl2:
+                ikut_pecahan_fifo = st.checkbox(
+                    "🧹 Prioritaskan slot pecahan tertua (FIFO) di rak",
+                    value=True,
+                    help="Menyerap sisa pecahan dus/sak tertua agar tidak tertinggal menjadi stok mati di rak.",
+                    key="plot_chk_pecahan_fifo"
+                )
+
+            if st.button("🔍 Cari Lot & Lokasi Racking (Strict FIFO)", type="primary", use_container_width=True, disabled=not konversi_valid, key="btn_cari_lot_plot"):
+                with st.spinner("Memindai seluruh rak A–G untuk mencari stok bebas (Strict FIFO)..."):
+                    all_rak_records = load_all_rak_from_supabase()
+                    st.session_state['plot_all_records_cache'] = all_rak_records
+                    st.session_state['plot_target_part'] = part_plot_clean
+                    st.session_state['plot_target_item'] = pilih_item_plot
+                    st.session_state['plot_search_ready'] = True
+
+            if st.session_state.get('plot_search_ready') and st.session_state.get('plot_target_part') == part_plot_clean and konversi_valid:
+                all_rak_records = st.session_state.get('plot_all_records_cache', [])
+                df_kandidat = scan_stok_bebas_untuk_plotting(all_rak_records, part_plot_clean, strict_fifo_shift=True)
+
+                if df_kandidat.empty:
+                    st.warning(f"⚠️ Tidak ditemukan stok bebas (belum ter-plot) untuk **{pilih_item_plot}** (`{part_plot_clean}`) di rak A–G.")
+                else:
+                    target_p_total = int(qty_plot_palet) + (1 if pakai_buffer_1 and (qty_plot_palet > 0 or qty_plot_dus > 0) else 0)
+                    target_d_total = int(qty_plot_dus)
+
+                    auto_pecahan_map = {}
+                    total_pcs_dari_pecahan = 0
+                    total_dus_dari_pecahan = 0
+
+                    if ikut_pecahan_fifo:
+                        for idx_r, r_k in df_kandidat.iterrows():
+                            avail_d = safe_int(r_k['Stok Dus/Sak'])
+                            if avail_d <= 0:
                                 continue
-                            if p_ambil > safe_int(r_ed['Stok Utuh']) or d_ambil > safe_int(r_ed['Stok Dus/Sak']):
-                                err_plot = f"❌ Jumlah plot pada Rak {r_ed['Lokasi']} (Lot {r_ed['Lot Number']}) melebihi stok bebas tersedia!"
-                                break
-                            alokasi_valid.append({
-                                'Lokasi': r_ed['Lokasi'],
-                                'Kolom': r_ed['Lokasi'].split("-")[0],
-                                'Baris': safe_int(r_ed['Lokasi'].split("-")[1]),
-                                'Lot': clean_str(r_ed['Lot Number']),
-                                'Akses': clean_str(r_ed['Akses Pintu']),
-                                'Plot_P': p_ambil,
-                                'Plot_D': d_ambil
-                            })
+                            if mode_input_plot.startswith("🔢"):
+                                if total_pcs_dari_pecahan >= int(qty_plot_pcs):
+                                    break
+                                auto_pecahan_map[idx_r] = avail_d
+                                total_dus_dari_pecahan += avail_d
+                                if pcs_satuan_master > 0:
+                                    total_pcs_dari_pecahan += avail_d * pcs_satuan_master
+                            else:
+                                if target_d_total > 0 and total_dus_dari_pecahan < target_d_total:
+                                    auto_pecahan_map[idx_r] = avail_d
+                                    total_dus_dari_pecahan += avail_d
+                                elif target_d_total == 0:
+                                    auto_pecahan_map[idx_r] = avail_d
+                                    total_dus_dari_pecahan += avail_d
 
-                        if err_plot:
-                            st.error(err_plot)
-                        elif not alokasi_valid:
-                            st.warning("⚠️ Tidak ada palet/pecahan yang di-plot (semua bernilai 0).")
+                    if mode_input_plot.startswith("🔢") and isi_pallet_master > 0 and ikut_pecahan_fifo and total_pcs_dari_pecahan > 0:
+                        sisa_pcs_setelah_pecahan = max(0, int(qty_plot_pcs) - total_pcs_dari_pecahan)
+                        if sisa_pcs_setelah_pecahan > 0:
+                            konv_sisa = hitung_kebutuhan_palet_dus(sisa_pcs_setelah_pecahan, isi_pallet_master, pcs_satuan_master)
+                            p_sisa_need = konv_sisa['palet_utuh']
+                            d_sisa_need = konv_sisa['dus_sak']
                         else:
-                            with st.spinner("Menyematkan Jadwal Kirim & Target Penerima Pool ke slot rak..."):
-                                try:
-                                    kolom_terlibat = sorted({x['Kolom'] for x in alokasi_valid})
-                                    fresh_map = {}
-                                    ver_map = {}
-                                    work_map = {}
-                                    for k in kolom_terlibat:
-                                        arr = load_kolom_from_supabase(k)
-                                        fresh_map[k] = copy.deepcopy(arr)
-                                        ver_map[k] = st.session_state['kolom_versions'].get(k)
-                                        work_map[k] = copy.deepcopy(arr)
+                            p_sisa_need = 0
+                            d_sisa_need = 0
+                        target_p_total = p_sisa_need + (1 if pakai_buffer_1 else 0)
+                        target_d_total = d_sisa_need
+                    elif not mode_input_plot.startswith("🔢") and ikut_pecahan_fifo and total_dus_dari_pecahan > 0:
+                        target_d_total = max(0, target_d_total - total_dus_dari_pecahan)
 
-                                    ok_pl = True
-                                    err_tx_pl = ""
-                                    for al in alokasi_valid:
-                                        k_id, b_num, lot_id = al['Kolom'], al['Baris'], al['Lot']
-                                        need_p, need_d = al['Plot_P'], al['Plot_D']
-                                        dari_belakang = "BELAKANG" in al['Akses'].upper()
+                    sisa_p_need = target_p_total
+                    sisa_d_need = target_d_total
+                    plot_p_list, plot_d_list = [], []
 
-                                        baris_items = [
-                                            d for d in work_map[k_id]
-                                            if is_same_baris(d, b_num)
-                                            and clean_str(d.get('Part Number')).upper() == part_plot_clean
-                                            and clean_str(d.get('Lot Number')) == lot_id
-                                            and clean_str(d.get('Jadwal Kirim')) == ""
-                                            and clean_str(d.get('Target Penerima')) == ""
-                                        ]
-                                        baris_items.sort(
-                                            key=lambda x: safe_float(x.get('Pallet Ke'), 0.0),
-                                            reverse=dari_belakang
-                                        )
+                    for idx_r, r_k in df_kandidat.iterrows():
+                        avail_p = safe_int(r_k['Stok Utuh'])
+                        avail_d = safe_int(r_k['Stok Dus/Sak'])
 
-                                        tagged_p = 0
-                                        slot_pecahan_butuh = 1 if need_d > 0 else 0
-                                        tagged_slot_pec = 0
+                        take_p = min(avail_p, sisa_p_need)
+                        sisa_p_need -= take_p
 
-                                        for slot_d in baris_items:
-                                            ket_s = clean_str(slot_d.get('Keterangan')).lower()
-                                            is_pec = ('pecahan' in ket_s or 'eceran' in ket_s)
-                                            if not is_pec and tagged_p < need_p:
-                                                slot_d['Jadwal Kirim'] = tgl_kirim_str
-                                                slot_d['Target Penerima'] = cust_clean
-                                                tagged_p += 1
-                                            elif is_pec and tagged_slot_pec < slot_pecahan_butuh:
-                                                slot_d['Jadwal Kirim'] = tgl_kirim_str
-                                                slot_d['Target Penerima'] = cust_clean
-                                                tagged_slot_pec += 1
+                        if idx_r in auto_pecahan_map:
+                            take_d = auto_pecahan_map[idx_r]
+                        else:
+                            take_d = min(avail_d, sisa_d_need)
+                            sisa_d_need -= take_d
 
-                                        if tagged_p < need_p or tagged_slot_pec < slot_pecahan_butuh:
-                                            ok_pl = False
-                                            err_tx_pl = f"❌ Stok bebas di Rak {k_id}-{b_num} (Lot {lot_id}) berubah sebelum disimpan. Silakan klik 'Cari Lot & Lokasi Racking' ulang."
-                                            break
+                        plot_p_list.append(take_p)
+                        plot_d_list.append(take_d)
 
-                                    if not ok_pl:
-                                        st.error(err_tx_pl)
-                                    else:
-                                        for k_u in kolom_terlibat:
-                                            save_kolom_to_supabase(k_u, work_map[k_u], expected_version=ver_map[k_u])
+                    if sisa_d_need > 0:
+                        for idx_r, r_k in df_kandidat.iterrows():
+                            avail_p = safe_int(r_k['Stok Utuh'])
+                            if plot_p_list[idx_r] < avail_p:
+                                plot_p_list[idx_r] += 1
+                                sisa_d_need = 0
+                                break
 
-                                        tot_pl_p = sum(x['Plot_P'] for x in alokasi_valid)
-                                        tot_pl_d = sum(x['Plot_D'] for x in alokasi_valid)
-                                        tot_pl_pcs = ((tot_pl_p * isi_pallet_master) + (tot_pl_d * pcs_satuan_master)) if isi_pallet_master > 0 else 0
-                                        ringkas_lok = ", ".join(
-                                            f"{x['Lokasi']} ({x['Lot']}: {x['Plot_P']}P"
-                                            + (f"+{x['Plot_D']}{satuan_plot}" if x['Plot_D'] > 0 else "")
-                                            + ")"
-                                            for x in alokasi_valid
-                                        )
-                                        req_pcs_note = f" | Total Req Pool: {qty_plot_pcs:,} pcs" if mode_input_plot.startswith("🔢") else ""
-                                        det_pl = f"Jadwal: {tgl_kirim_str} | Penerima: {cust_clean}{req_pcs_note} | Lokasi: {ringkas_lok}"
+                    col_plot_satuan = f'Plot {satuan_plot.title()}'
+                    df_kandidat['Plot Utuh'] = plot_p_list
+                    df_kandidat[col_plot_satuan] = plot_d_list
+                    df_kandidat = evaluasi_akses_dinamis_plot(df_kandidat, all_rak_records, part_plot_clean, col_plot_satuan)
 
-                                        catat_log_mutasi(
-                                            "PLOTTING OUTBOUND (PPIC)", ",".join(kolom_terlibat), "PLOT",
-                                            pilih_item_plot, part_plot_clean, "-",
-                                            tot_pl_p, tot_pl_d, 0,
-                                            keterangan=det_pl,
-                                            tujuan_kategori=f"PLOT: {cust_clean} ({tgl_kirim_str})",
-                                            detail_sistem=det_pl,
-                                            total_pcs=tot_pl_pcs
-                                        )
-                                        clear_all_rak_caches()
-                                        st.session_state['plot_search_ready'] = False
-                                        st.session_state.update({
-                                            'undo_dict': copy.deepcopy(fresh_map),
-                                            'action_msg': f"Plotting Pool {tot_pl_p}P {tot_pl_d} {satuan_plot} '{pilih_item_plot}' ({cust_clean} | Jadwal {tgl_kirim_str}) tersimpan!",
-                                            'action_status': 'DONE'
-                                        })
-                                        st.rerun()
-                                except Exception as e:
-                                    st.error(f"❌ Gagal menyimpan plotting: {e}")
+                    st.divider()
+                    st.markdown(f"**3. Hasil Kandidat Lot & Lokasi Rak untuk `{part_plot_clean} — {pilih_item_plot}`**")
 
-    # --- MONITOR & BATALKAN PLOTTING AKTIF ---
-    st.divider()
-    st.subheader("📋 Daftar Plotting Aktif di Gudang")
-    if st.button("🔄 Muat Daftar Plotting Aktif", key="btn_load_active_plots"):
-        all_act = load_all_rak_from_supabase()
-        active_rows = []
-        for item_ac in all_act:
-            jk = clean_str(item_ac.get('Jadwal Kirim'))
-            tp = clean_str(item_ac.get('Target Penerima'))
-            if jk or tp:
-                ket_ac = clean_str(item_ac.get('Keterangan')).lower()
-                is_pec_ac = ('pecahan' in ket_ac or 'eceran' in ket_ac)
-                pec_val_ac = parse_keterangan(ket_ac)[0] if is_pec_ac else 0
-                active_rows.append({
-                    'Jadwal Kirim': jk,
-                    'Target Penerima': tp,
-                    'Lokasi': f"{clean_str(item_ac.get('Kolom'))}-{safe_int(item_ac.get('Baris'))}",
-                    'Part Number': clean_str(item_ac.get('Part Number')),
-                    'Nama Produk': clean_str(item_ac.get('Nama Produk')),
-                    'Lot Number': clean_str(item_ac.get('Lot Number')),
-                    'Approval QC': clean_str(item_ac.get('Approval QC')) or "Menunggu QC",
-                    'Pallet_Utuh': 0 if is_pec_ac else 1,
-                    'Qty_Pecahan': pec_val_ac
-                })
-        st.session_state['active_plots_list'] = active_rows
+                    tot_plot_p_prev = int(df_kandidat['Plot Utuh'].sum())
+                    tot_plot_d_prev = int(df_kandidat[col_plot_satuan].sum())
 
-    if st.session_state.get('active_plots_list') is not None:
-        act_list = st.session_state['active_plots_list']
-        if not act_list:
-            st.info("Saat ini tidak ada palet yang sedang dalam status Plotting Outbound.")
-        else:
-            df_act = pd.DataFrame(act_list)
-            df_act_grp = df_act.groupby(
-                ['Jadwal Kirim', 'Target Penerima', 'Lokasi', 'Part Number', 'Nama Produk', 'Lot Number', 'Approval QC'],
-                as_index=False
-            ).agg(
-                Pallet_Utuh=('Pallet_Utuh', 'sum'),
-                Qty_Pecahan=('Qty_Pecahan', 'sum')
-            )
-            st.dataframe(df_act_grp, hide_index=True, use_container_width=True)
+                    info_target_str = f"Rencana Ter-plot: **{tot_plot_p_prev} Palet Utuh**"
+                    if tot_plot_d_prev > 0:
+                        info_target_str += f" + **{tot_plot_d_prev} {satuan_plot}**"
+                    if mode_input_plot.startswith("🔢") and isi_pallet_master > 0:
+                        est_total_pcs = (tot_plot_p_prev * isi_pallet_master) + (tot_plot_d_prev * pcs_satuan_master)
+                        info_target_str += f" *(Kebutuhan Pool: {qty_plot_pcs:,} pcs ➔ Estimasi Muat: **{est_total_pcs:,} pcs**)*"
+                    elif isi_pallet_master > 0:
+                        est_total_pcs = (tot_plot_p_prev * isi_pallet_master) + (tot_plot_d_prev * pcs_satuan_master)
+                        info_target_str += f" *(Setara **{est_total_pcs:,} pcs**)*"
 
-            with st.expander("🗑️ Batalkan Plotting Aktif (Lepas Kunci Jadwal Kirim)"):
-                df_act_grp['Label_Batal'] = df_act_grp.apply(
-                    lambda r: f"[{r['Jadwal Kirim']}] {r['Target Penerima']} | Rak {r['Lokasi']} | {r['Nama Produk']} (Lot {r['Lot Number']}) — {int(r['Pallet_Utuh'])}P {int(r['Qty_Pecahan'])} Pecahan",
-                    axis=1
+                    st.caption(info_target_str + ". *Silakan sesuaikan kolom `PLOT PALET` / `PLOT DUS/SAK` jika perlu.*")
+
+                    if sisa_p_need > 0 or sisa_d_need > 0:
+                        st.warning(
+                            f"⚠️ Stok bebas di gudang kurang **{sisa_p_need} Palet** "
+                            f"{f'dan **{sisa_d_need} {satuan_plot}**' if sisa_d_need > 0 else ''} dari target plotting!"
+                        )
+
+                    cols_tampil = [
+                        'Lokasi', 'Lot Number', 'Akses Pintu', 'Stok Utuh', 'Stok Dus/Sak',
+                        'Plot Utuh', col_plot_satuan, 'Status QC', 'Catatan Rak'
+                    ]
+                    edited_plot_df = st.data_editor(
+                        df_kandidat[cols_tampil],
+                        column_config={
+                            'Lokasi': st.column_config.TextColumn("Lokasi Rak", disabled=True),
+                            'Lot Number': st.column_config.TextColumn("No. Lot (FIFO)", disabled=True),
+                            'Akses Pintu': st.column_config.TextColumn("Akses Pintu (Dinamis)", disabled=True),
+                            'Stok Utuh': st.column_config.NumberColumn("Stok Palet", disabled=True),
+                            'Stok Dus/Sak': st.column_config.NumberColumn(f"Stok {satuan_plot.title()}", disabled=True),
+                            'Plot Utuh': st.column_config.NumberColumn("🎯 PLOT PALET", min_value=0, required=True),
+                            col_plot_satuan: st.column_config.NumberColumn(f"🎯 PLOT {satuan_plot.upper()}", min_value=0, required=True),
+                            'Status QC': st.column_config.TextColumn("Status QC", disabled=True),
+                            'Catatan Rak': st.column_config.TextColumn("Catatan Rak", disabled=True),
+                        },
+                        hide_index=True,
+                        use_container_width=True,
+                        key=f"editor_plotting_{part_plot_clean}_{target_p_total}_{target_d_total}_{ikut_pecahan_fifo}"
+                    )
+
+                    st.markdown("**4. Konfirmasi Jadwal Kirim & Label Target Penerima (Pool)**")
+                    c_dst1, c_dst2 = st.columns([1.2, 2.3])
+                    with c_dst1:
+                        tgl_kirim_input = st.date_input(
+                            "Tanggal Jadwal Kirim:",
+                            value=get_waktu_jkt().date() + timedelta(days=1),
+                            format="DD/MM/YYYY",
+                            key="plot_tgl_kirim"
+                        )
+                    with c_dst2:
+                        target_penerima_final_input = st.text_input(
+                            "Label Target Penerima yang Disematkan ke Slot Rak:",
+                            value=target_penerima_pool_str,
+                            help="Otomatis terisi dari daftar penerima di Langkah 2. Dapat disesuaikan bila perlu.",
+                            key=f"plot_label_final_{hash(target_penerima_pool_str)}"
+                        )
+
+                    if st.button("✅ Simpan Plotting Pool ke Database", type="primary", use_container_width=True, key="btn_simpan_plotting"):
+                        cust_clean = clean_str(target_penerima_final_input)
+                        tgl_kirim_str = tgl_kirim_input.strftime("%d-%m-%Y")
+
+                        if baris_tanpa_nama:
+                            st.error("⚠️ Lengkapi terlebih dahulu Nama Penerima pada tabel di Langkah 2!")
+                        elif not cust_clean or not penerima_valid_list:
+                            st.error("⚠️ Minimal 1 Nama Penerima dan kebutuhan pengiriman wajib diisi!")
+                        else:
+                            alokasi_valid = []
+                            err_plot = ""
+                            for _, r_ed in edited_plot_df.iterrows():
+                                p_ambil = safe_int(r_ed['Plot Utuh'])
+                                d_ambil = safe_int(r_ed[col_plot_satuan])
+                                if p_ambil == 0 and d_ambil == 0:
+                                    continue
+                                if p_ambil > safe_int(r_ed['Stok Utuh']) or d_ambil > safe_int(r_ed['Stok Dus/Sak']):
+                                    err_plot = f"❌ Jumlah plot pada Rak {r_ed['Lokasi']} (Lot {r_ed['Lot Number']}) melebihi stok bebas tersedia!"
+                                    break
+                                alokasi_valid.append({
+                                    'Lokasi': r_ed['Lokasi'],
+                                    'Kolom': r_ed['Lokasi'].split("-")[0],
+                                    'Baris': safe_int(r_ed['Lokasi'].split("-")[1]),
+                                    'Lot': clean_str(r_ed['Lot Number']),
+                                    'Akses': clean_str(r_ed['Akses Pintu']),
+                                    'Plot_P': p_ambil,
+                                    'Plot_D': d_ambil
+                                })
+
+                            if err_plot:
+                                st.error(err_plot)
+                            elif not alokasi_valid:
+                                st.warning("⚠️ Tidak ada palet/pecahan yang di-plot (semua bernilai 0).")
+                            else:
+                                with st.spinner("Menyematkan Jadwal Kirim & Target Penerima Pool ke slot rak..."):
+                                    try:
+                                        kolom_terlibat = sorted({x['Kolom'] for x in alokasi_valid})
+                                        fresh_map = {}
+                                        ver_map = {}
+                                        work_map = {}
+                                        for k in kolom_terlibat:
+                                            arr = load_kolom_from_supabase(k)
+                                            fresh_map[k] = copy.deepcopy(arr)
+                                            ver_map[k] = st.session_state['kolom_versions'].get(k)
+                                            work_map[k] = copy.deepcopy(arr)
+
+                                        ok_pl = True
+                                        err_tx_pl = ""
+                                        for al in alokasi_valid:
+                                            k_id, b_num, lot_id = al['Kolom'], al['Baris'], al['Lot']
+                                            need_p, need_d = al['Plot_P'], al['Plot_D']
+                                            dari_belakang = "BELAKANG" in al['Akses'].upper()
+
+                                            baris_items = [
+                                                d for d in work_map[k_id]
+                                                if is_same_baris(d, b_num)
+                                                and clean_str(d.get('Part Number')).upper() == part_plot_clean
+                                                and clean_str(d.get('Lot Number')) == lot_id
+                                                and clean_str(d.get('Jadwal Kirim')) == ""
+                                                and clean_str(d.get('Target Penerima')) == ""
+                                            ]
+                                            baris_items.sort(
+                                                key=lambda x: safe_float(x.get('Pallet Ke'), 0.0),
+                                                reverse=dari_belakang
+                                            )
+
+                                            tagged_p = 0
+                                            slot_pecahan_butuh = 1 if need_d > 0 else 0
+                                            tagged_slot_pec = 0
+
+                                            for slot_d in baris_items:
+                                                ket_s = clean_str(slot_d.get('Keterangan')).lower()
+                                                is_pec = ('pecahan' in ket_s or 'eceran' in ket_s)
+                                                if not is_pec and tagged_p < need_p:
+                                                    slot_d['Jadwal Kirim'] = tgl_kirim_str
+                                                    slot_d['Target Penerima'] = cust_clean
+                                                    tagged_p += 1
+                                                elif is_pec and tagged_slot_pec < slot_pecahan_butuh:
+                                                    slot_d['Jadwal Kirim'] = tgl_kirim_str
+                                                    slot_d['Target Penerima'] = cust_clean
+                                                    tagged_slot_pec += 1
+
+                                            if tagged_p < need_p or tagged_slot_pec < slot_pecahan_butuh:
+                                                ok_pl = False
+                                                err_tx_pl = f"❌ Stok bebas di Rak {k_id}-{b_num} (Lot {lot_id}) berubah sebelum disimpan. Silakan klik 'Cari Lot & Lokasi Racking' ulang."
+                                                break
+
+                                        if not ok_pl:
+                                            st.error(err_tx_pl)
+                                        else:
+                                            for k_u in kolom_terlibat:
+                                                save_kolom_to_supabase(k_u, work_map[k_u], expected_version=ver_map[k_u])
+
+                                            tot_pl_p = sum(x['Plot_P'] for x in alokasi_valid)
+                                            tot_pl_d = sum(x['Plot_D'] for x in alokasi_valid)
+                                            tot_pl_pcs = ((tot_pl_p * isi_pallet_master) + (tot_pl_d * pcs_satuan_master)) if isi_pallet_master > 0 else 0
+                                            ringkas_lok = ", ".join(
+                                                f"{x['Lokasi']} ({x['Lot']}: {x['Plot_P']}P"
+                                                + (f"+{x['Plot_D']}{satuan_plot}" if x['Plot_D'] > 0 else "")
+                                                + ")"
+                                                for x in alokasi_valid
+                                            )
+                                            req_pcs_note = f" | Total Req Pool: {qty_plot_pcs:,} pcs" if mode_input_plot.startswith("🔢") else ""
+                                            det_pl = f"Jadwal: {tgl_kirim_str} | Penerima: {cust_clean}{req_pcs_note} | Lokasi: {ringkas_lok}"
+
+                                            catat_log_mutasi(
+                                                "PLOTTING OUTBOUND (PPIC)", ",".join(kolom_terlibat), "PLOT",
+                                                pilih_item_plot, part_plot_clean, "-",
+                                                tot_pl_p, tot_pl_d, 0,
+                                                keterangan=det_pl,
+                                                tujuan_kategori=f"PLOT: {cust_clean} ({tgl_kirim_str})",
+                                                detail_sistem=det_pl,
+                                                total_pcs=tot_pl_pcs
+                                            )
+                                            clear_all_rak_caches()
+                                            st.session_state['plot_search_ready'] = False
+                                            st.session_state.update({
+                                                'undo_dict': copy.deepcopy(fresh_map),
+                                                'action_msg': f"Plotting Pool {tot_pl_p}P {tot_pl_d} {satuan_plot} '{pilih_item_plot}' ({cust_clean} | Jadwal {tgl_kirim_str}) tersimpan!",
+                                                'action_status': 'DONE'
+                                            })
+                                            st.rerun()
+                                    except Exception as e:
+                                        st.error(f"❌ Gagal menyimpan plotting: {e}")
+
+        # --- MONITOR & BATALKAN PLOTTING AKTIF ---
+        st.divider()
+        st.subheader("📋 Daftar Plotting Aktif di Gudang")
+        if st.button("🔄 Muat Daftar Plotting Aktif", key="btn_load_active_plots"):
+            all_act = load_all_rak_from_supabase()
+            active_rows = []
+            for item_ac in all_act:
+                jk = clean_str(item_ac.get('Jadwal Kirim'))
+                tp = clean_str(item_ac.get('Target Penerima'))
+                if jk or tp:
+                    ket_ac = clean_str(item_ac.get('Keterangan')).lower()
+                    is_pec_ac = ('pecahan' in ket_ac or 'eceran' in ket_ac)
+                    pec_val_ac = parse_keterangan(ket_ac)[0] if is_pec_ac else 0
+                    active_rows.append({
+                        'Jadwal Kirim': jk,
+                        'Target Penerima': tp,
+                        'Lokasi': f"{clean_str(item_ac.get('Kolom'))}-{safe_int(item_ac.get('Baris'))}",
+                        'Part Number': clean_str(item_ac.get('Part Number')),
+                        'Nama Produk': clean_str(item_ac.get('Nama Produk')),
+                        'Lot Number': clean_str(item_ac.get('Lot Number')),
+                        'Approval QC': clean_str(item_ac.get('Approval QC')) or "Menunggu QC",
+                        'Pallet_Utuh': 0 if is_pec_ac else 1,
+                        'Qty_Pecahan': pec_val_ac
+                    })
+            st.session_state['active_plots_list'] = active_rows
+
+        if st.session_state.get('active_plots_list') is not None:
+            act_list = st.session_state['active_plots_list']
+            if not act_list:
+                st.info("Saat ini tidak ada palet yang sedang dalam status Plotting Outbound.")
+            else:
+                df_act = pd.DataFrame(act_list)
+                df_act_grp = df_act.groupby(
+                    ['Jadwal Kirim', 'Target Penerima', 'Lokasi', 'Part Number', 'Nama Produk', 'Lot Number', 'Approval QC'],
+                    as_index=False
+                ).agg(
+                    Pallet_Utuh=('Pallet_Utuh', 'sum'),
+                    Qty_Pecahan=('Qty_Pecahan', 'sum')
                 )
-                pilih_batal_list = st.multiselect(
-                    "Pilih baris plotting yang ingin dibatalkan (dikembalikan ke stok bebas):",
-                    options=df_act_grp['Label_Batal'].tolist(),
-                    key="sel_batal_plotting"
-                )
-                if st.button("🔓 Batalkan Plotting Terpilih", type="secondary", key="btn_batal_plotting"):
-                    if not pilih_batal_list:
-                        st.warning("Pilih minimal 1 baris plotting yang akan dibatalkan.")
-                    else:
-                        try:
-                            rows_to_cancel = df_act_grp[df_act_grp['Label_Batal'].isin(pilih_batal_list)]
-                            kol_batal = sorted({r['Lokasi'].split("-")[0] for _, r in rows_to_cancel.iterrows()})
-                            fresh_b, ver_b, work_b = {}, {}, {}
-                            for k in kol_batal:
-                                arr = load_kolom_from_supabase(k)
-                                fresh_b[k] = copy.deepcopy(arr)
-                                ver_b[k] = st.session_state['kolom_versions'].get(k)
-                                work_b[k] = copy.deepcopy(arr)
+                st.dataframe(df_act_grp, hide_index=True, use_container_width=True)
 
-                            for _, rc in rows_to_cancel.iterrows():
-                                k_b, b_b = rc['Lokasi'].split("-")[0], safe_int(rc['Lokasi'].split("-")[1])
-                                for slot in work_b[k_b]:
-                                    if (is_same_baris(slot, b_b)
-                                            and clean_str(slot.get('Part Number')).upper() == clean_str(rc['Part Number']).upper()
-                                            and clean_str(slot.get('Lot Number')) == clean_str(rc['Lot Number'])
-                                            and clean_str(slot.get('Jadwal Kirim')) == clean_str(rc['Jadwal Kirim'])
-                                            and clean_str(slot.get('Target Penerima')) == clean_str(rc['Target Penerima'])):
-                                        slot['Jadwal Kirim'] = ""
-                                        slot['Target Penerima'] = ""
-                                        slot['Approval QC'] = ""
+                with st.expander("🗑️ Batalkan Plotting Aktif (Lepas Kunci Jadwal Kirim)"):
+                    df_act_grp['Label_Batal'] = df_act_grp.apply(
+                        lambda r: f"[{r['Jadwal Kirim']}] {r['Target Penerima']} | Rak {r['Lokasi']} | {r['Nama Produk']} (Lot {r['Lot Number']}) — {int(r['Pallet_Utuh'])}P {int(r['Qty_Pecahan'])} Pecahan",
+                        axis=1
+                    )
+                    pilih_batal_list = st.multiselect(
+                        "Pilih baris plotting yang ingin dibatalkan (dikembalikan ke stok bebas):",
+                        options=df_act_grp['Label_Batal'].tolist(),
+                        key="sel_batal_plotting"
+                    )
+                    if st.button("🔓 Batalkan Plotting Terpilih", type="secondary", key="btn_batal_plotting"):
+                        if not pilih_batal_list:
+                            st.warning("Pilih minimal 1 baris plotting yang akan dibatalkan.")
+                        else:
+                            try:
+                                rows_to_cancel = df_act_grp[df_act_grp['Label_Batal'].isin(pilih_batal_list)]
+                                kol_batal = sorted({r['Lokasi'].split("-")[0] for _, r in rows_to_cancel.iterrows()})
+                                fresh_b, ver_b, work_b = {}, {}, {}
+                                for k in kol_batal:
+                                    arr = load_kolom_from_supabase(k)
+                                    fresh_b[k] = copy.deepcopy(arr)
+                                    ver_b[k] = st.session_state['kolom_versions'].get(k)
+                                    work_b[k] = copy.deepcopy(arr)
 
-                            for k_u in kol_batal:
-                                save_kolom_to_supabase(k_u, work_b[k_u], expected_version=ver_b[k_u])
+                                for _, rc in rows_to_cancel.iterrows():
+                                    k_b, b_b = rc['Lokasi'].split("-")[0], safe_int(rc['Lokasi'].split("-")[1])
+                                    for slot in work_b[k_b]:
+                                        if (is_same_baris(slot, b_b)
+                                                and clean_str(slot.get('Part Number')).upper() == clean_str(rc['Part Number']).upper()
+                                                and clean_str(slot.get('Lot Number')) == clean_str(rc['Lot Number'])
+                                                and clean_str(slot.get('Jadwal Kirim')) == clean_str(rc['Jadwal Kirim'])
+                                                and clean_str(slot.get('Target Penerima')) == clean_str(rc['Target Penerima'])):
+                                            slot['Jadwal Kirim'] = ""
+                                            slot['Target Penerima'] = ""
+                                            slot['Approval QC'] = ""
 
-                            catat_log_mutasi(
-                                "BATAL PLOTTING (PPIC)", ",".join(kol_batal), "PLOT",
-                                "Pembatalan Plotting Outbound", "-", "-", 0, 0, 0,
-                                keterangan=f"Membatalkan {len(rows_to_cancel)} grup plotting",
-                                tujuan_kategori="BATAL PLOTTING",
-                                detail_sistem="; ".join(pilih_batal_list)
-                            )
-                            clear_all_rak_caches()
-                            st.session_state.update({
-                                'undo_dict': copy.deepcopy(fresh_b),
-                                'action_msg': f"Berhasil membatalkan {len(rows_to_cancel)} grup plotting (kembali ke stok bebas).",
-                                'action_status': 'DONE'
-                            })
-                            st.rerun()
-                        except Exception as e:
-                            st.error(f"❌ Gagal membatalkan plotting: {e}")
+                                for k_u in kol_batal:
+                                    save_kolom_to_supabase(k_u, work_b[k_u], expected_version=ver_b[k_u])
+
+                                catat_log_mutasi(
+                                    "BATAL PLOTTING (PPIC)", ",".join(kol_batal), "PLOT",
+                                    "Pembatalan Plotting Outbound", "-", "-", 0, 0, 0,
+                                    keterangan=f"Membatalkan {len(rows_to_cancel)} grup plotting",
+                                    tujuan_kategori="BATAL PLOTTING",
+                                    detail_sistem="; ".join(pilih_batal_list)
+                                )
+                                clear_all_rak_caches()
+                                st.session_state.update({
+                                    'undo_dict': copy.deepcopy(fresh_b),
+                                    'action_msg': f"Berhasil membatalkan {len(rows_to_cancel)} grup plotting (kembali ke stok bebas).",
+                                    'action_status': 'DONE'
+                                })
+                                st.rerun()
+                            except Exception as e:
+                                st.error(f"❌ Gagal membatalkan plotting: {e}")
