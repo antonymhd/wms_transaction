@@ -1,7 +1,7 @@
 import math
 import pandas as pd
 
-from .config import BARIS_RAK_UTAMA, MAX_TAIL_PALLETS_MULTI_ITEM
+from .config import BARIS_RAK_UTAMA
 from .db_store import (
     _sync_kolom_to_supabase,
     get_all_racking_data,
@@ -11,7 +11,6 @@ from .db_store import (
 from .rules import (
     _kapasitas_baris,
     get_kolom_valid_baris,
-    hitung_blok_ujung,
     hitung_zone_penalty,
     is_rak_valid_untuk_produk,
 )
@@ -72,7 +71,6 @@ def hitung_kandidat_rak_inbound(
 
         used_cap = 0.0
         distinct_items = set()
-        distinct_lots = set()
         sejenis_lots = []
         has_sac = False
         jml_sejenis = 0
@@ -86,8 +84,6 @@ def hitung_kandidat_rak_inbound(
                     jml_sejenis += 1
                     if p_lot:
                         sejenis_lots.append(p_lot)
-            if p_lot:
-                distinct_lots.add(p_lot)
 
             p_part = clean_str(p.get("Part Number")).upper()
             if p_part.endswith("C"):
@@ -104,70 +100,37 @@ def hitung_kandidat_rak_inbound(
         if sisa_slot_pallet <= 0:
             continue
 
-        distinct_items_upper = {x.upper() for x in distinct_items}
-        has_same_item = target_item_upper in distinct_items_upper
-
-        if len(distinct_items) >= 2 and not has_same_item:
-            continue
-
-        sama_lot = any(l.upper() == target_lot_clean for l in sejenis_lots) if target_lot_clean else False
-        newest_rank = max([parse_lifo_rank(l) for l in sejenis_lots], default=0)
-
-        if has_same_item and len(distinct_items) == 1 and sama_lot:
-            prio = 1
-            status = "🟢 Gabung Lot Sama"
-            isi_eksisting = f"{jml_sejenis} Pallet (Lot {target_lot_clean or sejenis_lots[0]})"
-            sub_sort = (0, -newest_rank, -used_cap)
-
-        elif has_same_item and len(distinct_items) == 1:
+        # PRIORITAS 2: Lorong Kosong
+        if len(distinct_items) == 0:
             prio = 2
-            lot_ujung = clean_str((pallets_sorted[0] if sisi_clean == "DEPAN" else pallets_sorted[-1]).get("Lot Number"))
-            status = "🟢 Gabung Item Sama (Beda Lot)"
-            isi_eksisting = f"{jml_sejenis} Pallet (Lot {lot_ujung or 'lain'})"
-            sub_sort = (0, -newest_rank, -used_cap)
-
-        elif len(distinct_items) == 0:
-            prio = 3
             status = "⚪ Lorong Kosong"
             isi_eksisting = f"Kosong (Kapasitas {max_target} Pallet)"
-            sub_sort = (0, 0, 0.0)
+            sub_sort = (0, 0, 0, 0.0)
 
-        elif has_same_item and len(distinct_items) == 2:
-            item_ujung = clean_str((pallets_sorted[0] if sisi_clean == "DEPAN" else pallets_sorted[-1]).get("Nama Produk"))
-            if item_ujung.upper() != target_item_upper:
-                continue
-            prio = 4
-            status = f"🔵 Lorong 2 Item (Sejenis di {sisi_clean.title()})"
-            item_lain = [x for x in distinct_items if x.upper() != target_item_upper][0]
-            nama_ringkas = f"{item_lain[:16]}..." if len(item_lain) > 16 else item_lain
-            isi_eksisting = f"{jml_sejenis}P sejenis + {len(pallets_sorted) - jml_sejenis}P {nama_ringkas}"
-            sub_sort = (0 if sama_lot else 1, -newest_rank, -used_cap)
-
-        elif has_same_item and len(distinct_items) >= 3:
-            item_ujung = clean_str((pallets_sorted[0] if sisi_clean == "DEPAN" else pallets_sorted[-1]).get("Nama Produk"))
-            if item_ujung.upper() != target_item_upper:
-                continue
-            blok_ujung = hitung_blok_ujung(pallets_sorted, target_item_clean, sisi_clean)
-            sisa_kuota_ujung = MAX_TAIL_PALLETS_MULTI_ITEM - blok_ujung
-            if sisa_kuota_ujung <= 0:
-                continue
-            sisa_slot_pallet = min(sisa_slot_pallet, sisa_kuota_ujung)
-            prio = 5
-            status = f"🟡 Lorong {len(distinct_items)} Item (Sisa Ekor Maks. {sisa_slot_pallet}P)"
-            isi_eksisting = f"{len(distinct_items)} item campur | Ujung {sisi_clean.lower()}: {blok_ujung}P sejenis"
-            sub_sort = (0 if sama_lot else 1, -newest_rank, blok_ujung)
-
-        elif len(distinct_items) == 1 and not has_same_item:
-            prio = 5
-            status = "🟠 Campur (Max 2 Item)"
-            item_lain = list(distinct_items)[0]
-            lot_str = ", ".join(sorted(list(distinct_lots))[:2])
-            nama_ringkas = f"{item_lain[:16]}..." if len(item_lain) > 16 else item_lain
-            isi_eksisting = f"{len(pallets_sorted)}P {nama_ringkas} (Lot: {lot_str})"
-            sub_sort = (1, 0, used_cap)
-
+        # PRIORITAS 1: Rak terisi (1 item maupun >1 item) dengan item ujung pintu masuk sejenis
         else:
-            continue
+            pallet_ujung = pallets_sorted[0] if sisi_clean == "DEPAN" else pallets_sorted[-1]
+            item_ujung = clean_str(pallet_ujung.get("Nama Produk"))
+            if item_ujung.upper() != target_item_upper:
+                continue
+
+            prio = 1
+            sama_lot = any(l.upper() == target_lot_clean for l in sejenis_lots) if target_lot_clean else False
+            newest_rank = max([parse_lifo_rank(l) for l in sejenis_lots], default=0)
+            lot_ujung = clean_str(pallet_ujung.get("Lot Number"))
+
+            if len(distinct_items) == 1:
+                if sama_lot:
+                    status = "🟢 Gabung Lot Sama"
+                    isi_eksisting = f"{jml_sejenis} Pallet (Lot {target_lot_clean or lot_ujung})"
+                else:
+                    status = "🟢 Gabung Item Sama (Beda Lot)"
+                    isi_eksisting = f"{jml_sejenis} Pallet (Lot {lot_ujung or 'lain'})"
+                sub_sort = (0, 0 if sama_lot else 1, -newest_rank, -used_cap)
+            else:
+                status = f"🟡 Lanjut Ekor {sisi_clean.title()} ({len(distinct_items)} Item)"
+                isi_eksisting = f"{len(distinct_items)} jenis item | {jml_sejenis}P sejenis di ujung {sisi_clean.lower()}"
+                sub_sort = (1, 0 if sama_lot else 1, -newest_rank, -used_cap)
 
         kandidat_rak.append(
             {
