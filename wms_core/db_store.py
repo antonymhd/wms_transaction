@@ -493,15 +493,17 @@ def get_log_inbound_shift_hari_ini(tanggal_target, shift_num: str) -> pd.DataFra
         lok = clean_str(r.get("lokasi_rak")) or "-"
         nama = clean_str(r.get("nama_produk")) or "-"
         pn = clean_str(r.get("part_number")).upper() or "-"
+        lot = clean_str(r.get("lot_number")).upper() or "-"
         qty_p = _safe_int_val(r.get("mutasi_pallet"), 0)
         qty_d = _safe_int_val(r.get("mutasi_pecahan"), 0)
 
-        key = (lok, nama, pn)
+        key = (lok, nama, pn, lot)
         if key not in rekap_map:
             rekap_map[key] = {
                 "Lokasi Rak": lok,
                 "Nama Item": nama,
                 "Part Number": pn,
+                "No. Lot": lot,
                 "Qty Palet": 0,
                 "Qty Pecahan": 0,
             }
@@ -509,7 +511,7 @@ def get_log_inbound_shift_hari_ini(tanggal_target, shift_num: str) -> pd.DataFra
         rekap_map[key]["Qty Pecahan"] += qty_d
 
     if not rekap_map:
-        return pd.DataFrame(columns=["Lokasi Rak", "Nama Item", "Part Number", "Qty Palet", "Qty Pecahan"])
+        return pd.DataFrame(columns=["Lokasi Rak", "Nama Item", "Part Number", "No. Lot", "Qty Palet", "Qty Pecahan"])
 
     return pd.DataFrame(list(rekap_map.values()))
 
