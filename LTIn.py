@@ -92,16 +92,18 @@ if st.session_state.slide == 0:
 # ==========================================================
 mode_badge = ""
 if st.session_state.mode_transaksi == "INBOUND":
-    mode_badge = "  |  <span style='color:#10B981;font-weight:bold;'>📥 INBOUND</span>"
+    mode_badge = "  |  <span style='color:#10B981;font-weight:bold;'>📥 INBOUND</span>"
 elif st.session_state.mode_transaksi == "WIP":
-    mode_badge = "  |  <span style='color:#F59E0B;font-weight:bold;'>🏭 AMBIL WIP</span>"
+    mode_badge = "  |  <span style='color:#F59E0B;font-weight:bold;'>🏭 AMBIL WIP</span>"
+elif st.session_state.mode_transaksi == "SUMMARY_INBOUND":
+    mode_badge = "  |  <span style='color:#3B82F6;font-weight:bold;'>📊 SUMMARY INBOUND</span>"
 
 core.render_header_dan_undo(
     app_title="Inbound & WIP - Rack Navigator",
     accent_color="#10B981",
     prefix_app=PREFIX_APP,
     mode_badge=mode_badge,
-    reset_keys=['mode_transaksi', 'inbound_draft', '_last_draft_sig']
+    reset_keys=['mode_transaksi', 'inbound_draft', '_last_draft_sig', 'summary_shift_pilih']
 )
 core.render_progress_bar(st.session_state.slide, st.session_state.mode_transaksi)
 
@@ -157,11 +159,23 @@ if st.session_state.slide == 1:
         pindah_slide(2)
         st.rerun()
 
+    st.write("")
+    if st.button("📊 SUMMARY HASIL INBOUND (Unduh Gambar Tabel)\nLihat & unduh rekap barang masuk hari ini per Shift (1, 2, 3)", use_container_width=True):
+        st.session_state.mode_transaksi = "SUMMARY_INBOUND"
+        pindah_slide(10)
+        st.rerun()
+
 # ==========================================================
 # SLIDE 2 - 4: PEMILIHAN PRODUK (KATEGORI -> GRAMASI -> ITEM)
 # ==========================================================
 elif st.session_state.slide in [2, 3, 4]:
     core.render_pemilihan_produk(df_master)
+
+# ==========================================================
+# CABANG SUMMARY HASIL INBOUND (UNDUH PNG PER SHIFT)
+# ==========================================================
+elif st.session_state.mode_transaksi == "SUMMARY_INBOUND":
+    core.render_summary_inbound_harian()
 
 # ==========================================================
 # CABANG A: PROSES INBOUND (SLIDE 5 -> 6 -> 7)
