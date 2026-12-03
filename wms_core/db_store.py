@@ -453,6 +453,67 @@ def catat_log_mutasi(jenis, kolom, baris, produk, part_num, no_lot, pallet_utuh,
         pass
 
 
+def get_log_inbound_shift_hari_ini(tanggal_target, shift_num: str) -> pd.DataFrame:
+    wib_tz = timezone(timedelta(hours=7))
+    s_clean = str(shift_num).strip()
+
+    if s_clean == "1":
+        start_wib = datetime(tanggal_target.year, tanggal_target.month, tanggal_target.day, 6, 0, 0, tzinfo=wib_tz)
+        end_wib = datetime(tanggal_target.year, tanggal_target.month, tanggal_target.day, 14, 0, 0, tzinfo=wib_tz)
+    elif s_clean == "2":
+        start_wib = datetime(tanggal_target.year, tanggal_target.month, tanggal_target.day, 14, 0, 0, tzinfo=wib_tz)
+        end_wib = datetime(tanggal_target.year, tanggal_target.month, tanggal_target.day, 22, 0, 0, tzinfo=wib_tz)
+    else:
+        start_wib = datetime(tanggal_target.year, tanggal_target.month, tanggal_target.day, 22, 0, 0, tzinfo=wib_tz)
+        end_wib = start_wib + timedelta(hours=8)
+
+    start_utc = start_wib.astimezone(timezone.utc).isoformat()
+    end_utc = end_wib.astimezone(timezone.utc).isoformat()
+
+    try:
+        res = (
+            supabase.table(DB_LOG_MUTASI)
+            .select("*")
+            .gte("waktu_transaksi", start_utc)
+            .lt("waktu_transaksi", end_utc)
+            .order("waktu_transaksi", desc=False)
+            .execute()
+        )
+        rows = res.data or []
+    except Exception:
+        rows = []
+
+    rekap_map = {}
+    for r in rows:
+        arus = clean_str(r.get("arus")).upper()
+        jenis = clean_str(r.get("jenis_transaksi")).upper()
+        if arus != "MASUK" or "INBOUND" not in jenis or "UNDO" in jenis or "BATAL" in jenis:
+            continue
+
+        lok = clean_str(r.get("lokasi_rak")) or "-"
+        nama = clean_str(r.get("nama_produk")) or "-"
+        pn = clean_str(r.get("part_number")).upper() or "-"
+        qty_p = _safe_int_val(r.get("mutasi_pallet"), 0)
+        qty_d = _safe_int_val(r.get("mutasi_pecahan"), 0)
+
+        key = (lok, nama, pn)
+        if key not in rekap_map:
+            rekap_map[key] = {
+                "Lokasi Rak": lok,
+                "Nama Item": nama,
+                "Part Number": pn,
+                "Qty Palet": 0,
+                "Qty Pecahan": 0,
+            }
+        rekap_map[key]["Qty Palet"] += qty_p
+        rekap_map[key]["Qty Pecahan"] += qty_d
+
+    if not rekap_map:
+        return pd.DataFrame(columns=["Lokasi Rak", "Nama Item", "Part Number", "Qty Palet", "Qty Pecahan"])
+
+    return pd.DataFrame(list(rekap_map.values()))
+
+
 def simpan_draft_inbound(prefix_app: str, operator_name: str, draft_payload: dict) -> bool:
     op_clean = clean_str(operator_name)
     if not op_clean:
