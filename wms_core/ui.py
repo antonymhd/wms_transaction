@@ -1235,8 +1235,8 @@ def buat_gambar_summary_inbound(df_rekap: pd.DataFrame, shift_num: str, tanggal_
     font_td_bold = _load_pil_font(17, bold=True)
 
     margin_x = 30
-    col_widths = [55, 135, 430, 175, 130, 155]
-    headers = ["No", "Lokasi Rak", "Nama Item", "Part Number", "Qty Palet", "Qty Sak/Dus"]
+    col_widths = [50, 125, 400, 165, 195, 125, 150]
+    headers = ["No", "Lokasi Rak", "Nama Item", "Part Number", "No. Lot", "Qty Palet", "Qty Sak/Dus"]
     table_w = sum(col_widths)
     img_w = table_w + (margin_x * 2)
 
@@ -1247,6 +1247,7 @@ def buat_gambar_summary_inbound(df_rekap: pd.DataFrame, shift_num: str, tanggal_
 
     for idx, r in df_rekap.iterrows():
         pn = str(r.get("Part Number") or "-").strip().upper()
+        lot_str = str(r.get("No. Lot") or "-").strip().upper()
         satuan = get_satuan_kemasan(pn)
         qp = int(r.get("Qty Palet") or 0)
         qd = int(r.get("Qty Pecahan") or 0)
@@ -1257,14 +1258,18 @@ def buat_gambar_summary_inbound(df_rekap: pd.DataFrame, shift_num: str, tanggal_
             tot_dus += qd
 
         pec_txt = f"{qd} {satuan}" if qd > 0 else "-"
-        item_lines = _wrap_text_lines(str(r.get("Nama Item") or "-"), max_chars=38)
-        row_h = max(46, len(item_lines) * 24 + 20)
+        item_lines = _wrap_text_lines(str(r.get("Nama Item") or "-"), max_chars=35)
+        lot_lines = _wrap_text_lines(lot_str, max_chars=17)
+        max_baris_teks = max(len(item_lines), len(lot_lines))
+        row_h = max(46, max_baris_teks * 24 + 20)
+
         rows_prepared.append(
             {
                 "no": str(idx + 1),
                 "rak": str(r.get("Lokasi Rak") or "-"),
                 "item_lines": item_lines,
                 "pn": pn,
+                "lot_lines": lot_lines,
                 "palet": f"{qp} Palet",
                 "pecahan": pec_txt,
                 "height": row_h,
@@ -1322,7 +1327,7 @@ def buat_gambar_summary_inbound(df_rekap: pd.DataFrame, shift_num: str, tanggal_
             bg_col = (255, 255, 255) if r_idx % 2 == 0 else (243, 244, 246)
             draw.rectangle([margin_x, y_curr, margin_x + table_w, y_curr + rh], fill=bg_col)
 
-            vals = [rp["no"], rp["rak"], None, rp["pn"], rp["palet"], rp["pecahan"]]
+            vals = [rp["no"], rp["rak"], None, rp["pn"], None, rp["palet"], rp["pecahan"]]
             x_curr = margin_x
             for c_idx, cw in enumerate(col_widths):
                 if c_idx == 2:
@@ -1331,9 +1336,17 @@ def buat_gambar_summary_inbound(df_rekap: pd.DataFrame, shift_num: str, tanggal_
                     for line in rp["item_lines"]:
                         draw.text((x_curr + 12, ty), line, fill=(17, 24, 39), font=font_td)
                         ty += 24
+                elif c_idx == 4:
+                    total_lot_h = len(rp["lot_lines"]) * 24
+                    ty = y_curr + max(10, (rh - total_lot_h) // 2)
+                    for line in rp["lot_lines"]:
+                        bbox_l = draw.textbbox((0, 0), line, font=font_td_bold)
+                        tw_l = bbox_l[2] - bbox_l[0]
+                        draw.text((x_curr + (cw - tw_l) // 2, ty), line, fill=(17, 24, 39), font=font_td_bold)
+                        ty += 24
                 else:
                     txt_v = vals[c_idx]
-                    f_use = font_td_bold if c_idx in (1, 4) else font_td
+                    f_use = font_td_bold if c_idx in (1, 5) else font_td
                     bbox = draw.textbbox((0, 0), txt_v, font=f_use)
                     tw = bbox[2] - bbox[0]
                     tx = x_curr + (cw - tw) // 2
@@ -1348,13 +1361,13 @@ def buat_gambar_summary_inbound(df_rekap: pd.DataFrame, shift_num: str, tanggal_
             y_curr += rh
 
     draw.rectangle([margin_x, y_curr, margin_x + table_w, y_curr + footer_h], fill=(236, 253, 245), outline=(16, 185, 129), width=2)
-    w_label_tot = sum(col_widths[:4])
+    w_label_tot = sum(col_widths[:5])
     draw.text((margin_x + 16, y_curr + 16), f"TOTAL INBOUND SHIFT {shift_num}", fill=(6, 95, 70), font=font_th)
 
     tot_p_str = f"{tot_palet} Palet"
     bbox_p = draw.textbbox((0, 0), tot_p_str, font=font_th)
     x_pal = margin_x + w_label_tot
-    draw.text((x_pal + (col_widths[4] - (bbox_p[2] - bbox_p[0])) // 2, y_curr + 16), tot_p_str, fill=(6, 95, 70), font=font_th)
+    draw.text((x_pal + (col_widths[5] - (bbox_p[2] - bbox_p[0])) // 2, y_curr + 16), tot_p_str, fill=(6, 95, 70), font=font_th)
 
     pec_parts = []
     if tot_dus > 0:
@@ -1363,8 +1376,8 @@ def buat_gambar_summary_inbound(df_rekap: pd.DataFrame, shift_num: str, tanggal_
         pec_parts.append(f"{tot_sak} Sak")
     tot_pec_str = " + ".join(pec_parts) if pec_parts else "-"
     bbox_d = draw.textbbox((0, 0), tot_pec_str, font=font_th)
-    x_pec = x_pal + col_widths[4]
-    draw.text((x_pec + (col_widths[5] - (bbox_d[2] - bbox_d[0])) // 2, y_curr + 16), tot_pec_str, fill=(6, 95, 70), font=font_th)
+    x_pec = x_pal + col_widths[5]
+    draw.text((x_pec + (col_widths[6] - (bbox_d[2] - bbox_d[0])) // 2, y_curr + 16), tot_pec_str, fill=(6, 95, 70), font=font_th)
 
     buf = BytesIO()
     img.save(buf, format="PNG")
@@ -1428,3 +1441,4 @@ def render_summary_inbound_harian():
         type="primary",
         use_container_width=True,
     )
+```[cite: 9]
