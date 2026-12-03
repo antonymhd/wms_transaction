@@ -1,4 +1,6 @@
+from datetime import date
 import math
+import re
 import pandas as pd
 
 from .config import BARIS_RAK_UTAMA
@@ -18,11 +20,48 @@ from .utils import (
     _safe_int_val,
     clean_str,
     get_satuan_kemasan,
+    get_waktu_jkt,
     parse_fifo_key,
     parse_keterangan,
     parse_lifo_rank,
     parse_qc_detail_label,
 )
+
+
+def _ekstrak_tanggal_lot(lot_str: str):
+    txt = clean_str(lot_str).upper()
+    if not txt:
+        return None
+
+    # Cek pola 8 digit (DDMMYYYY atau YYYYMMDD)
+    for m8 in re.finditer(r"(?<!\d)(\d{8})(?!\d)", txt):
+        s8 = m8.group(1)
+        try:
+            return date(int(s8[4:8]), int(s8[2:4]), int(s8[0:2]))
+        except ValueError:
+            pass
+        try:
+            return date(int(s8[0:4]), int(s8[4:6]), int(s8[6:8]))
+        except ValueError:
+            pass
+
+    # Cek pola 6 digit (DDMMYY, standar lot pabrik)
+    for m6 in re.finditer(r"(?<!\d)(\d{6})(?!\d)", txt):
+        s6 = m6.group(1)
+        dd, mm, yy = int(s6[0:2]), int(s6[2:4]), int(s6[4:6])
+        try:
+            return date(2000 + yy, mm, dd)
+        except ValueError:
+            pass
+
+    return None
+
+
+def _jarak_hari_dari_hari_ini(lot_str: str, hari_ini: date) -> int:
+    tgl_lot = _ekstrak_tanggal_lot(lot_str)
+    if tgl_lot is None:
+        return 999999
+    return abs((hari_ini - tgl_lot).days)
 
 
 def hitung_kandidat_rak_inbound(
@@ -50,6 +89,7 @@ def hitung_kandidat_rak_inbound(
     target_item_upper = target_item_clean.upper()
     target_lot_clean = clean_str(target_lot).upper()
     sisi_clean = "DEPAN" if clean_str(sisi_masuk).upper() == "DEPAN" else "BELAKANG"
+    hari_ini = get_waktu_jkt().date()
 
     kandidat_rak = []
 
@@ -105,7 +145,7 @@ def hitung_kandidat_rak_inbound(
             prio = 2
             status = "⚪ Lorong Kosong"
             isi_eksisting = f"Kosong (Kapasitas {max_target} Pallet)"
-            sub_sort = (0, 0, 0, 0.0)
+            sub_sort = (0, 0, 0, 0, 0.0)
 
         # PRIORITAS 1: Rak terisi (1 item maupun >1 item) dengan item ujung pintu masuk sejenis
         else:
@@ -115,9 +155,20 @@ def hitung_kandidat_rak_inbound(
                 continue
 
             prio = 1
-            sama_lot = any(l.upper() == target_lot_clean for l in sejenis_lots) if target_lot_clean else False
-            newest_rank = max([parse_lifo_rank(l) for l in sejenis_lots], default=0)
             lot_ujung = clean_str(pallet_ujung.get("Lot Number"))
+            sama_lot = (
+                (lot_ujung.upper() == target_lot_clean or any(l.upper() == target_lot_clean for l in sejenis_lots))
+                if target_lot_clean
+                else False
+            )
+
+            kandidat_lots = [lot_ujung] if lot_ujung else []
+            kandidat_lots.extend(sejenis_lots)
+            min_jarak_hari = min(
+                (_jarak_hari_dari_hari_ini(l, hari_ini) for l in kandidat_lots),
+                default=999999,
+            )
+            newest_rank = max([parse_lifo_rank(l) for l in kandidat_lots], default=0)
 
             if len(distinct_items) == 1:
                 if sama_lot:
@@ -126,11 +177,11 @@ def hitung_kandidat_rak_inbound(
                 else:
                     status = "🟢 Gabung Item Sama (Beda Lot)"
                     isi_eksisting = f"{jml_sejenis} Pallet (Lot {lot_ujung or 'lain'})"
-                sub_sort = (0, 0 if sama_lot else 1, -newest_rank, -used_cap)
+                sub_sort = (0, 0 if sama_lot else 1, min_jarak_hari, -newest_rank, -used_cap)
             else:
                 status = f"🟡 Lanjut Ekor {sisi_clean.title()} ({len(distinct_items)} Item)"
                 isi_eksisting = f"{len(distinct_items)} jenis item | {jml_sejenis}P sejenis di ujung {sisi_clean.lower()}"
-                sub_sort = (1, 0 if sama_lot else 1, -newest_rank, -used_cap)
+                sub_sort = (1, 0 if sama_lot else 1, min_jarak_hari, -newest_rank, -used_cap)
 
         kandidat_rak.append(
             {
