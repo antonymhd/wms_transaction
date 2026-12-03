@@ -443,7 +443,7 @@ def render_alur_inbound_terpadu(
         st.markdown(f"### {judul_inbound}")
         st.info(format_nama_warna_bold(st.session_state.item))
         if str(st.session_state.pilih_part).strip().upper() in PART_KHUSUS_TOP_TIER:
-            st.caption("🏗️ *Item Zona Khusus: Utama di Rak F5–F16, jika penuh dialihkan ke G17–G28.*")
+            st.caption("🏗️ *Item Zona Khusus: Utama di Rak F5–F16, cadangan di E1–E4 & G17–G28.*")
 
         satuan_otomatis = get_satuan_kemasan(st.session_state.pilih_part)
         opsi_sisi = [
@@ -566,7 +566,7 @@ def render_alur_inbound_terpadu(
 
             if df_kandidat.empty:
                 st.error(
-                    "❌ Seluruh rak zona khusus JDO (F5–F16 & G17–G28) penuh!"
+                    "❌ Seluruh rak zona khusus JDO (E1–E4, F5–F16 & G17–G28) penuh!"
                     if part_aktif in PART_KHUSUS_TOP_TIER
                     else "❌ Seluruh rak penuh atau tidak memenuhi syarat posisi item!"
                 )
@@ -580,7 +580,7 @@ def render_alur_inbound_terpadu(
 
                 total_kapasitas_gudang = int(df_kandidat["SisaSlot"].sum()) if not df_kandidat.empty else 0
                 if total_kapasitas_gudang < total_slot_butuh:
-                    zona_teks = "zona khusus JDO (F5–F16 & G17–G28)" if part_aktif in PART_KHUSUS_TOP_TIER else "gudang"
+                    zona_teks = "zona khusus JDO (E1–E4, F5–F16 & G17–G28)" if part_aktif in PART_KHUSUS_TOP_TIER else "gudang"
                     st.error(
                         f"❌ Total sisa kapasitas {zona_teks} ({total_kapasitas_gudang} palet) tidak mencukupi untuk menampung {total_slot_butuh} palet!"
                     )
@@ -897,7 +897,10 @@ def render_alur_inbound_terpadu(
                         st.session_state.pop("_last_draft_sig", None)
                         get_all_racking_data.clear()
 
-                        msg_sukses = f"{total_p_aktual} Pallet{pecahan_tele} masuk ke {lokasi_gabungan} ({sisi_str})."
+                        msg_sukses = (
+                            f"[{st.session_state.item} | Lot: {lot_aktif}] "
+                            f"{total_p_aktual} Pallet{pecahan_tele} masuk ke {lokasi_gabungan} ({sisi_str})."
+                        )
                         simpan_undo_firestore(prefix_app, st.session_state.operator, backup_kolom, msg_sukses, mode_label=mode_undo_label)
 
                         st.toast(msg_sukses, icon="✅")
@@ -1079,6 +1082,7 @@ def render_alur_pengambilan_terpadu(
 
                     get_all_racking_data.clear()
                     msg_sukses = (
+                        f"[{st.session_state.item} | Lot: {lot_pilih}] "
                         f"Keluar {selisih_pcs_total:,} Pcs ({keluar_pallet_eq}P {keluar_dus_eq}{satuan}) "
                         f"dari Rak {k_pilih}-{b_pilih}. Sisa: {sisa_pallet_final}P {sisa_dus_final}{satuan}."
                     )
