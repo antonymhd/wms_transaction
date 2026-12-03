@@ -32,6 +32,27 @@ from .utils import (
 )
 
 
+def get_shift_aktif_sekarang(now_dt=None) -> str:
+    now_jkt = now_dt or get_waktu_jkt()
+    jam = now_jkt.hour
+    if 6 <= jam < 14:
+        return "1"
+    if 14 <= jam < 22:
+        return "2"
+    return "3"
+
+
+def hitung_lot_terkunci_wib(now_dt=None):
+    now_jkt = now_dt or get_waktu_jkt()
+    shift_kerja = get_shift_aktif_sekarang(now_jkt)
+    if shift_kerja == "1":
+        return shift_kerja, "3", now_jkt.date() - timedelta(days=1)
+    if shift_kerja == "2":
+        return shift_kerja, "1", now_jkt.date()
+    tgl_mulai = (now_jkt.date() - timedelta(days=1)) if now_jkt.hour < 6 else now_jkt.date()
+    return shift_kerja, "2", tgl_mulai
+
+
 def inject_custom_css(accent_color: str = "#10B981", accent_border: str = "#059669", accent_bg_rgba: str = "rgba(16, 185, 129, 0.1)"):
     st.markdown(
         f"""
@@ -150,6 +171,7 @@ def render_progress_bar(current_slide: int, mode_transaksi: str):
 
 
 def render_header_dan_undo(app_title, accent_color, prefix_app, mode_badge="", reset_keys=None, show_undo=True):
+    shift_aktif = get_shift_aktif_sekarang()
     col_hdr, col_sync, col_op = st.columns([2.6, 1.2, 1.2])
     with col_hdr:
         st.markdown(
@@ -159,7 +181,7 @@ def render_header_dan_undo(app_title, accent_color, prefix_app, mode_badge="", r
                     🧭 {app_title}
                 </div>
                 <div style="font-size: 12px; opacity: 0.85; margin-top: 2px;">
-                    👤 <strong>{st.session_state.operator}</strong>  |  📡 {NAMA_DATABASE}{mode_badge}
+                    👤 <strong>{st.session_state.operator}</strong> (Shift {shift_aktif})  |  📡 {NAMA_DATABASE}{mode_badge}
                 </div>
             </div>
             """,
@@ -227,13 +249,13 @@ def render_header_dan_undo(app_title, accent_color, prefix_app, mode_badge="", r
                                 0,
                                 0,
                                 0,
-                                f"Dibatalkan oleh: {st.session_state.operator}",
+                                f"Dibatalkan oleh: {st.session_state.operator} (Shift {shift_aktif})",
                             )
                             pesan_undo = (
                                 f"⏪ <b>UNDO {mode_undo} - RACK NAVIGATOR</b>\n"
                                 f"━━━━━━━━━━━━━━━━━━\n"
                                 f"📍 <b>Kolom Dipulihkan:</b> {', '.join(kol_terdampak)}\n"
-                                f"👤 <b>Operator:</b> {escape_html(st.session_state.operator)}\n"
+                                f"👤 <b>Operator:</b> {escape_html(st.session_state.operator)} (Shift {shift_aktif})\n"
                                 f"🕒 <b>Waktu:</b> {get_waktu_jkt().strftime('%H:%M:%S WIB')}"
                             )
                             kirim_notif_telegram(pesan_undo)
@@ -451,30 +473,56 @@ def render_alur_inbound_terpadu(
             "DEPAN (Push-Back - Dorong Stok Lama ke Dalam)",
         ]
         idx_default_sisi = 1 if st.session_state.get("in_sisi_masuk", default_sisi_masuk) == "DEPAN" else 0
+        now_jkt = get_waktu_jkt()
+        shift_kerja_wib, shift_lot_terkunci, tgl_lot_terkunci = hitung_lot_terkunci_wib(now_jkt)
 
         with st.container(border=True):
             st.markdown("**🏷️ Susun Nomor Lot Produksi:**")
-            mode_lot_manual = st.checkbox("✏️ Input Manual (Jika format lot non-standar)", value=False, key=f"chk_lot_man_{prefix_app}")
+            lot_awal = str(st.session_state.get("in_lot") or "").strip().upper()
+            default_retur_wip = lot_awal.startswith("PENGEMBALIAN WIP")
 
-            if mode_lot_manual:
-                in_lot = st.text_input("Nomor Lot Manual", value=st.session_state.get("in_lot") or "", placeholder="Cth: 1A1231126").strip().upper()
+            mode_retur_wip = st.checkbox(
+                "♻️ Pengembalian WIP (Ganti format non-Lot)",
+                value=default_retur_wip,
+                key=f"chk_retur_wip_{prefix_app}",
+            )
+
+            if mode_retur_wip:
+                tgl_wip_default = now_jkt.date()
+                if default_retur_wip and len(lot_awal) >= 6:
+                    try:
+                        tgl_wip_default = datetime.strptime(lot_awal[-6:], "%d%m%y").date()
+                    except Exception:
+                        pass
+
+                sel_tgl_wip = st.date_input(
+                    "Tanggal Pengembalian WIP",
+                    value=tgl_wip_default,
+                    format="DD/MM/YYYY",
+                    key=f"tgl_retur_wip_{prefix_app}",
+                )
+                in_lot = f"PENGEMBALIAN WIP {sel_tgl_wip.strftime('%d%m%y')}"
+                st.markdown(
+                    f"<div style='background:rgba(245,158,11,0.12); border:1px solid #F59E0B; "
+                    f"padding:8px 12px; border-radius:8px; text-align:center; margin-top:4px;'>"
+                    f"Identitas Lot: <span style='font-size:18px; font-weight:bold; letter-spacing:1px;'>{in_lot}</span>"
+                    f"<div style='font-size:12px; opacity:0.85; margin-top:2px;'>Tanggal Pengembalian: {sel_tgl_wip.strftime('%d/%m/%Y')}</div>"
+                    f"</div>",
+                    unsafe_allow_html=True,
+                )
             else:
-                lot_awal = str(st.session_state.get("in_lot") or "").strip().upper()
-                opsi_mesin, opsi_grup, opsi_shift = ["1", "2", "3", "4", "5"], ["A", "B", "C", "D"], ["1", "2", "3"]
-                idx_m, idx_g, idx_s = 0, 0, 0
-                tgl_default = get_waktu_jkt().date()
+                opsi_mesin = ["1", "2", "3", "4", "5", "6"]
+                opsi_grup = ["A", "B", "C", "D"]
+                opsi_shift = ["1", "2", "3"]
+                idx_m, idx_g = 0, 0
 
                 if len(lot_awal) == 9:
                     if lot_awal[0] in opsi_mesin:
                         idx_m = opsi_mesin.index(lot_awal[0])
                     if lot_awal[1] in opsi_grup:
                         idx_g = opsi_grup.index(lot_awal[1])
-                    if lot_awal[2] in opsi_shift:
-                        idx_s = opsi_shift.index(lot_awal[2])
-                    try:
-                        tgl_default = datetime.strptime(lot_awal[3:], "%d%m%y").date()
-                    except Exception:
-                        pass
+
+                idx_s = opsi_shift.index(shift_lot_terkunci)
 
                 c_l1, c_l2, c_l3, c_l4 = st.columns([1, 1, 1, 1.8])
                 with c_l1:
@@ -482,9 +530,26 @@ def render_alur_inbound_terpadu(
                 with c_l2:
                     sel_grup = st.selectbox("Grup", opsi_grup, index=idx_g, key=f"lot_g_{prefix_app}")
                 with c_l3:
-                    sel_shift = st.selectbox("Shift", opsi_shift, index=idx_s, key=f"lot_s_{prefix_app}")
+                    sel_shift = st.selectbox(
+                        "Shift",
+                        opsi_shift,
+                        index=idx_s,
+                        disabled=True,
+                        key=f"lot_s_{prefix_app}_{shift_lot_terkunci}",
+                    )
                 with c_l4:
-                    sel_tgl = st.date_input("Tanggal", value=tgl_default, format="DD/MM/YYYY", key=f"lot_d_{prefix_app}")
+                    sel_tgl = st.date_input(
+                        "Tanggal",
+                        value=tgl_lot_terkunci,
+                        format="DD/MM/YYYY",
+                        disabled=True,
+                        key=f"lot_d_{prefix_app}_{tgl_lot_terkunci.strftime('%d%m%y')}",
+                    )
+
+                st.caption(
+                    f"🔒 *Jam kerja **Shift {shift_kerja_wib}** ({now_jkt.strftime('%H:%M WIB')}): "
+                    f"Lot otomatis terkunci ke produksi **Shift {sel_shift}**, tanggal **{sel_tgl.strftime('%d/%m/%Y')}**.*"
+                )
 
                 in_lot = f"{sel_mesin}{sel_grup}{sel_shift}{sel_tgl.strftime('%d%m%y')}"
                 st.markdown(
@@ -854,7 +919,8 @@ def render_alur_inbound_terpadu(
                             approval_qc=label_qc_awal,
                         )
 
-                        teks_keterangan = f"Op: {st.session_state.operator} | Sisi: {sisi_str}"
+                        shift_op = get_shift_aktif_sekarang()
+                        teks_keterangan = f"Op: {st.session_state.operator} (Shift {shift_op}) | Sisi: {sisi_str}"
                         if total_p_aktual != target_p_awal or total_c_aktual != target_c_awal:
                             teks_keterangan += f" | Rencana:{target_p_awal}P -> Aktual:{total_p_aktual}P"
                         if catatan_operator.strip():
@@ -887,7 +953,7 @@ def render_alur_inbound_terpadu(
                             f"🏷️ <b>Lot:</b> <code>{escape_html(lot_aktif)}</code>\n"
                             f"📊 <b>Total Aktual:</b> {total_p_aktual} Pallet{pecahan_tele}\n"
                             f"📍 <b>Penempatan:</b> {escape_html(lokasi_gabungan)} ({sisi_str})\n"
-                            f"👤 <b>Operator:</b> {escape_html(st.session_state.operator)}\n"
+                            f"👤 <b>Operator:</b> {escape_html(st.session_state.operator)} (Shift {shift_op})\n"
                         )
                         if catatan_operator.strip():
                             pesan_tele += f"📝 <b>Catatan:</b> <i>{escape_html(catatan_operator.strip())}</i>\n"
@@ -1043,8 +1109,9 @@ def render_alur_pengambilan_terpadu(
                         catatan_rak_lama,
                     )
 
+                    shift_op = get_shift_aktif_sekarang()
                     teks_keterangan = (
-                        f"Op: {st.session_state.operator} | Ambil: {ambil_p}P {ambil_d}{satuan[0]} | "
+                        f"Op: {st.session_state.operator} (Shift {shift_op}) | Ambil: {ambil_p}P {ambil_d}{satuan[0]} | "
                         f"Awal: {init_p}P {init_d}{satuan[0]} -> Sisa: {sisa_pallet_final}P {sisa_dus_final}{satuan[0]}"
                     )
                     if ada_koreksi_fisik:
@@ -1072,7 +1139,7 @@ def render_alur_pengambilan_terpadu(
                         f"📍 <b>Rak:</b> {k_pilih}-{b_pilih} | <b>Lot:</b> <code>{escape_html(lot_pilih)}</code>\n"
                         f"📊 <b>Keluar:</b> <b>{selisih_pcs_total:,} Pcs</b> ({keluar_pallet_eq} Pallet, {keluar_dus_eq} {satuan})\n"
                         f"📉 <b>Stok Rak:</b> {init_p}P {init_d}{satuan} ➔ <b>{sisa_pallet_final}P {sisa_dus_final}{satuan}</b>\n"
-                        f"👤 <b>Operator:</b> {escape_html(st.session_state.operator)}\n"
+                        f"👤 <b>Operator:</b> {escape_html(st.session_state.operator)} (Shift {shift_op})\n"
                     )
                     if ada_koreksi_fisik:
                         pesan_tele += f"⚠️ <i>Koreksi sisa fisik (hitungan awal: {sisa_p_hitung}P {sisa_d_hitung}{satuan})</i>\n"
