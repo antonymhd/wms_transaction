@@ -1441,4 +1441,3 @@ def render_summary_inbound_harian():
         type="primary",
         use_container_width=True,
     )
-```[cite: 9]
