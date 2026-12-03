@@ -1,5 +1,6 @@
 import hmac
 from datetime import datetime, timedelta
+from io import BytesIO
 import pandas as pd
 import streamlit as st
 
@@ -10,6 +11,7 @@ from .db_store import (
     catat_log_mutasi,
     get_all_racking_data,
     get_df_master_terfilter,
+    get_log_inbound_shift_hari_ini,
     get_qc_approval_map,
     get_status_qc_lot,
     hapus_draft_inbound,
@@ -144,6 +146,9 @@ def inject_custom_css(accent_color: str = "#10B981", accent_border: str = "#0596
 
 
 def render_progress_bar(current_slide: int, mode_transaksi: str):
+    if mode_transaksi == "SUMMARY_INBOUND":
+        return
+
     config_steps = {
         "STAGING": (["Pilih Rak", "Produk & Lot", "Outbound"], {1: 1, 2: 2, 3: 3}),
         "QC": (["Jadwal & Customer", "Approval Lot"], {1: 1, 2: 2}),
@@ -317,7 +322,8 @@ def _selesaikan_login(prefix_app: str, nama_op: str, slide_tujuan: int, default_
 
 def render_login_operator(
     app_title, subtitle, accent_color, prefix_app, operator_list,
-    slide_tujuan: int = 1, default_mode=None, load_draft_type=None
+    slide_tujuan: int = 1, default_mode=None, load_draft_type=None,
+    require_shift: bool = False,
 ):
     st.markdown(
         f"""
@@ -1169,3 +1175,256 @@ def render_alur_pengambilan_terpadu(
                     st.error(f"❌ Transaksi Dibatalkan: {err}")
                 except Exception as err:
                     st.error(f"❌ Kesalahan Sistem: {err}")
+
+
+def _load_pil_font(size: int, bold: bool = False):
+    from PIL import ImageFont
+
+    kandidat = (
+        [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+            "arialbd.ttf",
+        ]
+        if bold
+        else [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "arial.ttf",
+        ]
+    )
+    for path in kandidat:
+        try:
+            return ImageFont.truetype(path, size=size)
+        except Exception:
+            continue
+    return ImageFont.load_default()
+
+
+def _wrap_text_lines(text: str, max_chars: int) -> list:
+    words = str(text or "-").split()
+    if not words:
+        return ["-"]
+    lines, curr = [], ""
+    for w in words:
+        if len(curr) + len(w) + (1 if curr else 0) <= max_chars:
+            curr = f"{curr} {w}".strip()
+        else:
+            if curr:
+                lines.append(curr)
+            curr = w
+    if curr:
+        lines.append(curr)
+    return lines or ["-"]
+
+
+def buat_gambar_summary_inbound(df_rekap: pd.DataFrame, shift_num: str, tanggal_dt) -> bytes:
+    from PIL import Image, ImageDraw
+
+    bulan_id = [
+        "", "Januari", "Februari", "Maret", "April", "Mei", "Juni",
+        "Juli", "Agustus", "September", "Oktober", "November", "Desember",
+    ]
+    tgl_label = f"{tanggal_dt.day:02d} {bulan_id[tanggal_dt.month]} {tanggal_dt.year}"
+    waktu_cetak = get_waktu_jkt().strftime("%H:%M WIB")
+
+    font_title = _load_pil_font(28, bold=True)
+    font_sub = _load_pil_font(17, bold=False)
+    font_th = _load_pil_font(17, bold=True)
+    font_td = _load_pil_font(17, bold=False)
+    font_td_bold = _load_pil_font(17, bold=True)
+
+    margin_x = 30
+    col_widths = [55, 135, 430, 175, 130, 155]
+    headers = ["No", "Lokasi Rak", "Nama Item", "Part Number", "Qty Palet", "Qty Sak/Dus"]
+    table_w = sum(col_widths)
+    img_w = table_w + (margin_x * 2)
+
+    rows_prepared = []
+    tot_palet = 0
+    tot_dus = 0
+    tot_sak = 0
+
+    for idx, r in df_rekap.iterrows():
+        pn = str(r.get("Part Number") or "-").strip().upper()
+        satuan = get_satuan_kemasan(pn)
+        qp = int(r.get("Qty Palet") or 0)
+        qd = int(r.get("Qty Pecahan") or 0)
+        tot_palet += qp
+        if satuan == "Sak":
+            tot_sak += qd
+        else:
+            tot_dus += qd
+
+        pec_txt = f"{qd} {satuan}" if qd > 0 else "-"
+        item_lines = _wrap_text_lines(str(r.get("Nama Item") or "-"), max_chars=38)
+        row_h = max(46, len(item_lines) * 24 + 20)
+        rows_prepared.append(
+            {
+                "no": str(idx + 1),
+                "rak": str(r.get("Lokasi Rak") or "-"),
+                "item_lines": item_lines,
+                "pn": pn,
+                "palet": f"{qp} Palet",
+                "pecahan": pec_txt,
+                "height": row_h,
+            }
+        )
+
+    header_banner_h = 105
+    th_h = 48
+    footer_h = 54
+    bottom_pad = 28
+    body_h = sum(x["height"] for x in rows_prepared) if rows_prepared else 80
+    img_h = header_banner_h + th_h + body_h + footer_h + bottom_pad
+
+    img = Image.new("RGB", (img_w, img_h), color=(255, 255, 255))
+    draw = ImageDraw.Draw(img)
+
+    draw.rectangle([0, 0, img_w, header_banner_h], fill=(6, 95, 70))
+    draw.text(
+        (margin_x, 20),
+        f"Hasil Inbound Shift {shift_num} — Tanggal {tgl_label}",
+        fill=(255, 255, 255),
+        font=font_title,
+    )
+    draw.text(
+        (margin_x, 62),
+        f"Rack Navigator WMS  |  Dicetak: {waktu_cetak}",
+        fill=(209, 250, 229),
+        font=font_sub,
+    )
+
+    y_curr = header_banner_h
+    draw.rectangle([margin_x, y_curr, margin_x + table_w, y_curr + th_h], fill=(16, 185, 129))
+    x_curr = margin_x
+    for i, h_txt in enumerate(headers):
+        cw = col_widths[i]
+        bbox = draw.textbbox((0, 0), h_txt, font=font_th)
+        tw = bbox[2] - bbox[0]
+        tx = x_curr + 12 if i == 2 else x_curr + (cw - tw) // 2
+        draw.text((tx, y_curr + 13), h_txt, fill=(255, 255, 255), font=font_th)
+        draw.line([(x_curr, y_curr), (x_curr, y_curr + th_h)], fill=(5, 150, 105), width=1)
+        x_curr += cw
+    draw.line([(margin_x + table_w, y_curr), (margin_x + table_w, y_curr + th_h)], fill=(5, 150, 105), width=1)
+    y_curr += th_h
+
+    if not rows_prepared:
+        draw.rectangle([margin_x, y_curr, margin_x + table_w, y_curr + body_h], fill=(249, 250, 251), outline=(209, 213, 219))
+        msg_empty = f"Belum ada transaksi Inbound tercatat pada Shift {shift_num} tanggal {tgl_label}."
+        bbox = draw.textbbox((0, 0), msg_empty, font=font_td)
+        tw = bbox[2] - bbox[0]
+        draw.text((margin_x + (table_w - tw) // 2, y_curr + 28), msg_empty, fill=(107, 114, 128), font=font_td)
+        y_curr += body_h
+    else:
+        for r_idx, rp in enumerate(rows_prepared):
+            rh = rp["height"]
+            bg_col = (255, 255, 255) if r_idx % 2 == 0 else (243, 244, 246)
+            draw.rectangle([margin_x, y_curr, margin_x + table_w, y_curr + rh], fill=bg_col)
+
+            vals = [rp["no"], rp["rak"], None, rp["pn"], rp["palet"], rp["pecahan"]]
+            x_curr = margin_x
+            for c_idx, cw in enumerate(col_widths):
+                if c_idx == 2:
+                    total_text_h = len(rp["item_lines"]) * 24
+                    ty = y_curr + max(10, (rh - total_text_h) // 2)
+                    for line in rp["item_lines"]:
+                        draw.text((x_curr + 12, ty), line, fill=(17, 24, 39), font=font_td)
+                        ty += 24
+                else:
+                    txt_v = vals[c_idx]
+                    f_use = font_td_bold if c_idx in (1, 4) else font_td
+                    bbox = draw.textbbox((0, 0), txt_v, font=f_use)
+                    tw = bbox[2] - bbox[0]
+                    tx = x_curr + (cw - tw) // 2
+                    ty = y_curr + (rh - 20) // 2
+                    draw.text((tx, ty), txt_v, fill=(17, 24, 39), font=f_use)
+
+                draw.line([(x_curr, y_curr), (x_curr, y_curr + rh)], fill=(209, 213, 219), width=1)
+                x_curr += cw
+
+            draw.line([(margin_x + table_w, y_curr), (margin_x + table_w, y_curr + rh)], fill=(209, 213, 219), width=1)
+            draw.line([(margin_x, y_curr + rh), (margin_x + table_w, y_curr + rh)], fill=(209, 213, 219), width=1)
+            y_curr += rh
+
+    draw.rectangle([margin_x, y_curr, margin_x + table_w, y_curr + footer_h], fill=(236, 253, 245), outline=(16, 185, 129), width=2)
+    w_label_tot = sum(col_widths[:4])
+    draw.text((margin_x + 16, y_curr + 16), f"TOTAL INBOUND SHIFT {shift_num}", fill=(6, 95, 70), font=font_th)
+
+    tot_p_str = f"{tot_palet} Palet"
+    bbox_p = draw.textbbox((0, 0), tot_p_str, font=font_th)
+    x_pal = margin_x + w_label_tot
+    draw.text((x_pal + (col_widths[4] - (bbox_p[2] - bbox_p[0])) // 2, y_curr + 16), tot_p_str, fill=(6, 95, 70), font=font_th)
+
+    pec_parts = []
+    if tot_dus > 0:
+        pec_parts.append(f"{tot_dus} Dus")
+    if tot_sak > 0:
+        pec_parts.append(f"{tot_sak} Sak")
+    tot_pec_str = " + ".join(pec_parts) if pec_parts else "-"
+    bbox_d = draw.textbbox((0, 0), tot_pec_str, font=font_th)
+    x_pec = x_pal + col_widths[4]
+    draw.text((x_pec + (col_widths[5] - (bbox_d[2] - bbox_d[0])) // 2, y_curr + 16), tot_pec_str, fill=(6, 95, 70), font=font_th)
+
+    buf = BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def render_summary_inbound_harian():
+    if st.button("🔙 KEMBALI KE MENU UTAMA"):
+        st.session_state.mode_transaksi = None
+        st.session_state.slide = 1
+        st.rerun()
+
+    now_jkt = get_waktu_jkt()
+    tgl_operasional_default = (now_jkt.date() - timedelta(days=1)) if now_jkt.hour < 6 else now_jkt.date()
+    shift_default = get_shift_aktif_sekarang(now_jkt)
+
+    if "summary_shift_pilih" not in st.session_state or st.session_state.summary_shift_pilih not in ["1", "2", "3"]:
+        st.session_state.summary_shift_pilih = shift_default
+
+    st.markdown("### 📊 Summary Hasil Inbound")
+    tgl_pilih = st.date_input(
+        "📅 Tanggal Operasional:",
+        value=tgl_operasional_default,
+        format="DD/MM/YYYY",
+        key="summary_tgl_pilih",
+    )
+    st.caption("Pilih Shift untuk menampilkan & mengunduh gambar tabel laporan inbound:")
+
+    c_s1, c_s2, c_s3 = st.columns(3)
+    shift_btns = [
+        ("1", "Shift 1\n(06–14)", c_s1),
+        ("2", "Shift 2\n(14–22)", c_s2),
+        ("3", "Shift 3\n(22–06)", c_s3),
+    ]
+    for s_kode, s_lbl, col_obj in shift_btns:
+        with col_obj:
+            is_sel = st.session_state.summary_shift_pilih == s_kode
+            if st.button(
+                s_lbl,
+                key=f"btn_sum_shift_{s_kode}",
+                type="primary" if is_sel else "secondary",
+                use_container_width=True,
+            ):
+                st.session_state.summary_shift_pilih = s_kode
+                st.rerun()
+
+    shift_aktif_lihat = st.session_state.summary_shift_pilih
+    with st.spinner(f"Memuat data inbound Shift {shift_aktif_lihat}..."):
+        df_rekap = get_log_inbound_shift_hari_ini(tgl_pilih, shift_aktif_lihat)
+        img_bytes = buat_gambar_summary_inbound(df_rekap, shift_aktif_lihat, tgl_pilih)
+
+    st.write("")
+    st.image(img_bytes, use_container_width=True)
+
+    nama_file_png = f"Hasil_Inbound_Shift_{shift_aktif_lihat}_{tgl_pilih.strftime('%d-%m-%Y')}.png"
+    st.download_button(
+        label=f"🖼️ UNDUH GAMBAR TABEL SHIFT {shift_aktif_lihat} (PNG)",
+        data=img_bytes,
+        file_name=nama_file_png,
+        mime="image/png",
+        type="primary",
+        use_container_width=True,
+    )
