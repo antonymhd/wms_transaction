@@ -1,12 +1,28 @@
+# wms_core/transactions.py
 import pandas as pd
 
-from .db_store import _fetch_kolom_rows, _resolve_kolom_id, _sync_kolom_to_supabase
+from .db_store import (
+    _fetch_kolom_rows,
+    _resolve_kolom_id,
+    _sync_kolom_to_supabase,
+    get_all_racking_data,
+    get_qc_approval_map,
+    get_status_qc_lot,
+    update_realisasi_jadwal_pengiriman,
+)
 from .rules import (
     is_rak_ada_secara_fisik,
     is_rak_valid_untuk_produk,
     update_bayangan_baris,
 )
-from .utils import clean_str, parse_keterangan, parse_qc_detail_label
+from .utils import (
+    _safe_int_val,
+    clean_str,
+    get_master_konversi,
+    get_satuan_kemasan,
+    parse_keterangan,
+    parse_qc_detail_label,
+)
 
 
 def proses_inbound_multi_transaction(
@@ -67,8 +83,6 @@ def proses_inbound_multi_transaction(
                     f"Rak {k_pilih}-{b_int} memiliki item lain di posisi {sisi_masuk.lower()}, tidak boleh dikunci dari sisi {sisi_masuk.lower()}!"
                 )
 
-        # Soft-limit: tidak memblokir overcapacity agar aktual lapangan tetap tercatat
-        # dan ditandai [BAYANGAN - OVERCAPACITY] sebagai sinyal audit untuk LTOut / LTOut2.
         pallets_baru = [
             {
                 "Kolom": k_pilih,
@@ -208,7 +222,6 @@ def proses_pengambilan_stok(
     if not inserted:
         updated_rak_ini.extend(records_baru)
 
-    # Self-healing: urutkan ulang Pallet Ke dan cabut tag [BAYANGAN - OVERCAPACITY] jika slot kembali <= max_slot
     updated_rak_ini = update_bayangan_baris(updated_rak_ini, kol, b_int)
 
     _sync_kolom_to_supabase(kol, rak_lain + updated_rak_ini)
@@ -363,7 +376,8 @@ def proses_turun_ke_staging(
 
 def proses_turun_plotting_ke_staging_multi(
     transaction, doc_refs_asal_dict, doc_ref_staging,
-    item_turun_list, jadwal_kirim, target_penerima, operator_name, catatan_umum: str = ""
+    item_turun_list, jadwal_kirim, target_penerima, operator_name,
+    catatan_umum: str = "", jadwal_id=None, df_master=None
 ):
     jk_target = clean_str(jadwal_kirim)
     tp_target = clean_str(target_penerima)
@@ -390,6 +404,7 @@ def proses_turun_plotting_ke_staging_multi(
 
     pallets_ke_staging = []
     ringkasan_eksekusi = []
+    total_pcs_turun = 0
 
     for it in item_turun_list:
         k_id = clean_str(it["Kolom"]).upper()
@@ -482,7 +497,6 @@ def proses_turun_plotting_ke_staging_multi(
             updated_rak_ini.append(slot_d)
 
         updated_rak_ini = update_bayangan_baris(updated_rak_ini, k_id, b_num)
-
         work_asal[k_id] = rak_lain + updated_rak_ini
 
         parsed_qc = parse_qc_detail_label(app_qc_ref)
@@ -534,6 +548,10 @@ def proses_turun_plotting_ke_staging_multi(
                 }
             )
 
+        if df_master is not None:
+            isi_p, pcs_s = get_master_konversi(df_master, pn)
+            total_pcs_turun += (turun_p * isi_p) + (turun_d * pcs_s)
+
         ringkasan_eksekusi.append(
             {
                 "Kolom": k_id,
@@ -557,4 +575,182 @@ def proses_turun_plotting_ke_staging_multi(
         _sync_kolom_to_supabase(k_id, work_asal[k_id])
 
     _sync_kolom_to_supabase("S", staging_lain + gabungan_s1)
+
+    if jadwal_id is not None and total_pcs_turun > 0:
+        try:
+            update_realisasi_jadwal_pengiriman(jadwal_id, total_pcs_turun, operator_name)
+        except Exception:
+            pass
+
     return backup_dict, ringkasan_eksekusi
+
+
+# ==========================================================
+# PLOTTING & UNPLOT JADWAL PENGIRIMAN (PPIC PADA RX_2D)
+# ==========================================================
+def proses_plotting_jadwal_rak(
+    alokasi_plot_list: list,
+    jadwal_kirim: str,
+    target_penerima: str,
+    qc_map: dict | None = None,
+) -> dict:
+    """
+    Menyematkan Jadwal Kirim & Target Penerima pada slot rak bebas (termasuk auto-split pecahan)
+    dan mengembalikan backup_dict per kolom untuk mendukung fitur Undo.
+    """
+    jk_target = clean_str(jadwal_kirim)
+    tp_target = clean_str(target_penerima)
+    if not jk_target or not tp_target:
+        raise ValueError("Jadwal Kirim dan Target Penerima wajib diisi.")
+
+    qc_map = qc_map if qc_map is not None else (get_qc_approval_map() or {})
+    kolom_terlibat = sorted({clean_str(it.get("Kolom")).upper() for it in alokasi_plot_list if clean_str(it.get("Kolom"))})
+    backup_dict = {}
+    work_data = {}
+
+    for kol in kolom_terlibat:
+        rows = _fetch_kolom_rows(kol)
+        backup_dict[kol] = [d.copy() for d in rows]
+        work_data[kol] = [d.copy() for d in rows]
+
+    for it in alokasi_plot_list:
+        k_id = clean_str(it.get("Kolom")).upper()
+        b_num = _safe_int_val(it.get("Baris"), 0)
+        pn = clean_str(it.get("Part Number")).upper()
+        lot = clean_str(it.get("Lot Number"))
+        plot_p = _safe_int_val(it.get("Plot_P"), 0)
+        plot_d = _safe_int_val(it.get("Plot_D"), 0)
+        dari_belakang = "BELAKANG" in clean_str(it.get("AksesPintu", "")).upper()
+        satuan = get_satuan_kemasan(pn)
+
+        if plot_p <= 0 and plot_d <= 0:
+            continue
+
+        all_col = work_data[k_id]
+        rak_ini = sorted(
+            [d for d in all_col if _safe_int_val(d.get("Baris"), 0) == b_num],
+            key=lambda x: _safe_int_val(x.get("Pallet Ke"), 0),
+        )
+        rak_lain = [d for d in all_col if _safe_int_val(d.get("Baris"), 0) != b_num]
+
+        idx_kandidat = [
+            idx
+            for idx, d in enumerate(rak_ini)
+            if clean_str(d.get("Part Number")).upper() == pn
+            and clean_str(d.get("Lot Number")) == lot
+            and clean_str(d.get("Jadwal Kirim")) == ""
+            and clean_str(d.get("Target Penerima")) == ""
+        ]
+        if dari_belakang:
+            idx_kandidat = list(reversed(idx_kandidat))
+
+        terplot_p = 0
+        terplot_d = 0
+        pecahan_splits = []
+
+        for idx_s in idx_kandidat:
+            slot_d = rak_ini[idx_s]
+            info_qc = get_status_qc_lot(qc_map, pn, lot, clean_str(slot_d.get("Approval QC")))
+            if info_qc.get("status") == "SKIPPED":
+                continue
+
+            ket_s = clean_str(slot_d.get("Keterangan")).lower()
+            is_pec = "pecahan" in ket_s or "eceran" in ket_s
+
+            if not is_pec and terplot_p < plot_p:
+                slot_d["Jadwal Kirim"] = jk_target
+                slot_d["Target Penerima"] = tp_target
+                terplot_p += 1
+            elif is_pec and terplot_d < plot_d:
+                qty_slot = parse_keterangan(ket_s)[0]
+                butuh_d = plot_d - terplot_d
+                if qty_slot <= butuh_d:
+                    slot_d["Jadwal Kirim"] = jk_target
+                    slot_d["Target Penerima"] = tp_target
+                    terplot_d += qty_slot
+                else:
+                    sisa_bebas = qty_slot - butuh_d
+                    slot_d["Keterangan"] = f"Pecahan: {butuh_d} {satuan}"
+                    slot_d["Jadwal Kirim"] = jk_target
+                    slot_d["Target Penerima"] = tp_target
+
+                    slot_baru_bebas = slot_d.copy()
+                    slot_baru_bebas.pop("id", None)
+                    slot_baru_bebas["Keterangan"] = f"Pecahan: {sisa_bebas} {satuan}"
+                    slot_baru_bebas["Jadwal Kirim"] = ""
+                    slot_baru_bebas["Target Penerima"] = ""
+                    pecahan_splits.append((idx_s, slot_baru_bebas))
+                    terplot_d += butuh_d
+
+        if terplot_p < plot_p or terplot_d < plot_d:
+            raise ValueError(
+                f"Stok bebas di Rak {k_id}-{b_num} (Lot {lot}) tidak mencukupi "
+                f"({terplot_p}P {terplot_d}{satuan} tersedia vs {plot_p}P {plot_d}{satuan} diminta)."
+            )
+
+        for idx_ins, new_slot in sorted(pecahan_splits, key=lambda x: x[0], reverse=True):
+            rak_ini.insert(idx_ins + 1, new_slot)
+
+        rak_ini = update_bayangan_baris(rak_ini, k_id, b_num)
+        work_data[k_id] = rak_lain + rak_ini
+
+    for kol in kolom_terlibat:
+        _sync_kolom_to_supabase(kol, work_data[kol])
+
+    if kolom_terlibat:
+        get_all_racking_data.clear()
+
+    return backup_dict
+
+
+def proses_batal_plotting_jadwal(
+    jadwal_kirim: str,
+    target_penerima: str,
+    part_num: str = "",
+    lot_num: str = "",
+) -> tuple[dict, int]:
+    """
+    Melepas plotting Jadwal Kirim & Target Penerima pada rak utama (non-Staging)
+    kembali menjadi stok bebas.
+    """
+    jk_target = clean_str(jadwal_kirim)
+    tp_target = clean_str(target_penerima)
+    pn_filter = clean_str(part_num).upper()
+    lot_filter = clean_str(lot_num)
+
+    semua_data = get_all_racking_data() or []
+    kolom_terdampak = sorted({
+        clean_str(d.get("Kolom")).upper()
+        for d in semua_data
+        if clean_str(d.get("Kolom")).upper() != "S"
+        and clean_str(d.get("Jadwal Kirim")) == jk_target
+        and clean_str(d.get("Target Penerima")) == tp_target
+        and (not pn_filter or clean_str(d.get("Part Number")).upper() == pn_filter)
+        and (not lot_filter or clean_str(d.get("Lot Number")) == lot_filter)
+    })
+
+    backup_dict = {}
+    total_dilepas = 0
+
+    for kol in kolom_terdampak:
+        rows = _fetch_kolom_rows(kol)
+        backup_dict[kol] = [d.copy() for d in rows]
+        updated_rows = []
+        for r in rows:
+            item = r.copy()
+            if (
+                clean_str(item.get("Jadwal Kirim")) == jk_target
+                and clean_str(item.get("Target Penerima")) == tp_target
+                and (not pn_filter or clean_str(item.get("Part Number")).upper() == pn_filter)
+                and (not lot_filter or clean_str(item.get("Lot Number")) == lot_filter)
+            ):
+                item["Jadwal Kirim"] = ""
+                item["Target Penerima"] = ""
+                total_dilepas += 1
+            updated_rows.append(item)
+        _sync_kolom_to_supabase(kol, updated_rows)
+
+    if kolom_terdampak:
+        get_all_racking_data.clear()
+
+    return backup_dict, total_dilepas
