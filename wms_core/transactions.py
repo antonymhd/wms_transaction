@@ -1,7 +1,11 @@
 import pandas as pd
 
 from .db_store import _fetch_kolom_rows, _resolve_kolom_id, _sync_kolom_to_supabase
-from .rules import _kapasitas_baris, is_rak_ada_secara_fisik, is_rak_valid_untuk_produk
+from .rules import (
+    is_rak_ada_secara_fisik,
+    is_rak_valid_untuk_produk,
+    update_bayangan_baris,
+)
 from .utils import clean_str, parse_keterangan, parse_qc_detail_label
 
 
@@ -18,7 +22,6 @@ def proses_inbound_multi_transaction(
         backup_kolom[kol] = [d.copy() for d in existing]
         data_per_kolom[kol] = [d.copy() for d in existing]
 
-    in_is_sac = str(part_num).strip().upper().endswith("C")
     target_clean = str(item_name).strip()
 
     for item_alok in alokasi_list:
@@ -38,7 +41,7 @@ def proses_inbound_multi_transaction(
 
         if not is_rak_valid_untuk_produk(k_pilih, b_int, part_num):
             raise ValueError(
-                f"Rak {k_pilih}-{b_int} bukan zona khusus untuk {item_name} (wajib Kolom F baris 5-16 atau Kolom G baris 17-28)."
+                f"Rak {k_pilih}-{b_int} bukan zona khusus untuk {item_name} (wajib Kolom E 1-4, F 5-16, atau G 17-28)."
             )
 
         all_col = data_per_kolom[k_pilih]
@@ -48,7 +51,11 @@ def proses_inbound_multi_transaction(
         )
         rak_lain = [d for d in all_col if int(float(d.get("Baris", 0) or 0)) != b_int]
 
-        existing_items = {str(p.get("Nama Produk", "")).strip() for p in rak_ini if str(p.get("Nama Produk", "")).strip()}
+        existing_items = {
+            str(p.get("Nama Produk", "")).strip()
+            for p in rak_ini
+            if str(p.get("Nama Produk", "")).strip()
+        }
         if len(existing_items) >= 2:
             if target_clean not in existing_items:
                 raise ValueError(
@@ -60,19 +67,8 @@ def proses_inbound_multi_transaction(
                     f"Rak {k_pilih}-{b_int} memiliki item lain di posisi {sisi_masuk.lower()}, tidak boleh dikunci dari sisi {sisi_masuk.lower()}!"
                 )
 
-        max_sac, max_dus = _kapasitas_baris(b_int)
-        used_cap = sum(
-            (1.0 / max_sac) if str(p.get("Part Number", "")).strip().upper().endswith("C") else (1.0 / max_dus)
-            for p in rak_ini
-        )
-
-        slot_masuk = qty_p + (1 if qty_c > 0 else 0)
-        inc_cap = (slot_masuk / max_sac) if in_is_sac else (slot_masuk / max_dus)
-        if used_cap + inc_cap > 1.0001:
-            raise ValueError(
-                f"Rak {k_pilih}-{b_int} melebihi kapasitas maksimal baris ({max_sac if in_is_sac else max_dus} palet)."
-            )
-
+        # Soft-limit: tidak memblokir overcapacity agar aktual lapangan tetap tercatat
+        # dan ditandai [BAYANGAN - OVERCAPACITY] sebagai sinyal audit untuk LTOut / LTOut2.
         pallets_baru = [
             {
                 "Kolom": k_pilih,
@@ -108,8 +104,7 @@ def proses_inbound_multi_transaction(
             )
 
         gabungan_rak = (pallets_baru + rak_ini) if sisi_masuk == "DEPAN" else (rak_ini + pallets_baru)
-        for idx_p, d in enumerate(gabungan_rak, 1):
-            d["Pallet Ke"] = float(idx_p)
+        gabungan_rak = update_bayangan_baris(gabungan_rak, k_pilih, b_int)
 
         data_per_kolom[k_pilih] = rak_lain + gabungan_rak
 
@@ -213,8 +208,8 @@ def proses_pengambilan_stok(
     if not inserted:
         updated_rak_ini.extend(records_baru)
 
-    for i, d in enumerate(updated_rak_ini, 1):
-        d["Pallet Ke"] = float(i)
+    # Self-healing: urutkan ulang Pallet Ke dan cabut tag [BAYANGAN - OVERCAPACITY] jika slot kembali <= max_slot
+    updated_rak_ini = update_bayangan_baris(updated_rak_ini, kol, b_int)
 
     _sync_kolom_to_supabase(kol, rak_lain + updated_rak_ini)
     return data_lama_sebelum_update
@@ -317,8 +312,7 @@ def proses_turun_ke_staging(
     if not inserted:
         updated_rak_asal.extend(sisa_records_asal)
 
-    for i, d in enumerate(updated_rak_asal, 1):
-        d["Pallet Ke"] = float(i)
+    updated_rak_asal = update_bayangan_baris(updated_rak_asal, kol, b_int)
 
     staging_s1 = sorted(
         [d.copy() for d in all_col_staging if int(float(d.get("Baris", 0) or 0)) == 1],
@@ -359,9 +353,7 @@ def proses_turun_ke_staging(
             }
         )
 
-    gabungan_s1 = staging_s1 + pallets_ke_staging
-    for i, d in enumerate(gabungan_s1, 1):
-        d["Pallet Ke"] = float(i)
+    gabungan_s1 = update_bayangan_baris(staging_s1 + pallets_ke_staging, "S", 1)
 
     _sync_kolom_to_supabase(kol, rak_lain + updated_rak_asal)
     _sync_kolom_to_supabase("S", staging_lain + gabungan_s1)
@@ -489,8 +481,7 @@ def proses_turun_plotting_ke_staging_multi(
                 slot_d["Target Penerima"] = ""
             updated_rak_ini.append(slot_d)
 
-        for i_pos, d in enumerate(updated_rak_ini, 1):
-            d["Pallet Ke"] = float(i_pos)
+        updated_rak_ini = update_bayangan_baris(updated_rak_ini, k_id, b_num)
 
         work_asal[k_id] = rak_lain + updated_rak_ini
 
@@ -560,9 +551,7 @@ def proses_turun_plotting_ke_staging_multi(
             }
         )
 
-    gabungan_s1 = staging_s1 + pallets_ke_staging
-    for i_pos, d in enumerate(gabungan_s1, 1):
-        d["Pallet Ke"] = float(i_pos)
+    gabungan_s1 = update_bayangan_baris(staging_s1 + pallets_ke_staging, "S", 1)
 
     for k_id in kolom_asal_list:
         _sync_kolom_to_supabase(k_id, work_asal[k_id])
