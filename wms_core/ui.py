@@ -5,7 +5,7 @@ import pandas as pd
 import streamlit as st
 
 from .algorithms import hitung_kandidat_rak_inbound
-from .config import NAMA_DATABASE, PART_KHUSUS_TOP_TIER, db
+from .config import BARIS_RAK_UTAMA, NAMA_DATABASE, PART_KHUSUS_TOP_TIER, db
 from .db_store import (
     _sync_kolom_to_supabase,
     catat_log_mutasi,
@@ -22,7 +22,13 @@ from .db_store import (
     simpan_undo_firestore,
     tutup_undo_firestore,
 )
-from .rules import _kapasitas_baris
+from .rules import (
+    _kapasitas_baris,
+    get_daftar_lorong_overcapacity,
+    get_kolom_valid_baris,
+    has_tag_bayangan,
+    is_rak_valid_untuk_produk,
+)
 from .transactions import proses_inbound_multi_transaction, proses_pengambilan_stok
 from .utils import (
     _parse_dt_wib,
@@ -213,6 +219,22 @@ def render_header_dan_undo(app_title, accent_color, prefix_app, mode_badge="", r
             st.session_state.slide = 0
             st.rerun()
         st.markdown("</div>", unsafe_allow_html=True)
+
+    # Sinyal audit palet bayangan khusus untuk aplikasi Outbound (LTOut / LTOut2)
+    pref_up = str(prefix_app or "").strip().upper()
+    mode_now = str(st.session_state.get("mode_transaksi") or "").strip().upper()
+    if pref_up.startswith(("OUT", "LTOUT")) or mode_now in {"OUTBOUND", "OUTBOUND_PLOT", "OUTBOUND_QC", "STAGING"}:
+        lorong_ov = get_daftar_lorong_overcapacity(get_all_racking_data())
+        if lorong_ov:
+            ringkas_ov = ", ".join(
+                f"{x['Lokasi']} (+{x['Jumlah_Palet_Bayangan']}P)" for x in lorong_ov[:8]
+            )
+            if len(lorong_ov) > 8:
+                ringkas_ov += f", +{len(lorong_ov) - 8} rak lain"
+            st.warning(
+                f"👻 **Audit Palet Bayangan ({len(lorong_ov)} Lorong Overcapacity):** **{ringkas_ov}** — "
+                f"Terindikasi ada fisik keluar yang belum diinput Outbound. Status otomatis pulih setelah di-outbound."
+            )
 
     if not show_undo:
         return
@@ -637,9 +659,9 @@ def render_alur_inbound_terpadu(
 
             if df_kandidat.empty:
                 st.error(
-                    "❌ Seluruh rak zona khusus JDO (E1–E4, F5–F16 & G17–G28) penuh!"
+                    "❌ Seluruh rak zona khusus JDO (E1–E4, F5–F16 & G17–G28) tercatat penuh di sistem!"
                     if part_aktif in PART_KHUSUS_TOP_TIER
-                    else "❌ Seluruh rak penuh atau tidak memenuhi syarat posisi item!"
+                    else "❌ Seluruh rak tercatat penuh di sistem atau tidak memenuhi syarat posisi item!"
                 )
             else:
                 if in_is_sac:
@@ -652,8 +674,9 @@ def render_alur_inbound_terpadu(
                 total_kapasitas_gudang = int(df_kandidat["SisaSlot"].sum()) if not df_kandidat.empty else 0
                 if total_kapasitas_gudang < total_slot_butuh:
                     zona_teks = "zona khusus JDO (E1–E4, F5–F16 & G17–G28)" if part_aktif in PART_KHUSUS_TOP_TIER else "gudang"
-                    st.error(
-                        f"❌ Total sisa kapasitas {zona_teks} ({total_kapasitas_gudang} palet) tidak mencukupi untuk menampung {total_slot_butuh} palet!"
+                    st.warning(
+                        f"⚠️ Total sisa kapasitas {zona_teks} ({total_kapasitas_gudang} palet) kurang dari kebutuhan ({total_slot_butuh} palet). "
+                        f"Jika aktual lapangan muat, pilih lorong manual di bawah (akan ditandai Palet Bayangan)."
                     )
                 else:
                     rencana_alokasi = []
@@ -752,6 +775,32 @@ def render_alur_inbound_terpadu(
                         st.session_state.slide = 7
                         st.rerun()
 
+                # Opsi pilih lorong manual (termasuk lorong yang di DB penuh -> Palet Bayangan)
+                with st.expander("👻 Pilih Lorong Manual / Paksa Masuk (Palet Bayangan)"):
+                    st.caption("Gunakan jika palet sudah masuk ke lorong tertentu yang di sistem terlihat penuh (1A–28G).")
+                    c_m1, c_m2 = st.columns(2)
+                    with c_m1:
+                        man_baris = st.selectbox("Baris (1–28)", options=BARIS_RAK_UTAMA, key=f"man_b_{prefix_app}")
+                    with c_m2:
+                        kol_valid = [
+                            k for k in get_kolom_valid_baris(int(man_baris))
+                            if is_rak_valid_untuk_produk(k, int(man_baris), part_aktif)
+                        ]
+                        man_kolom = st.selectbox("Kolom", options=kol_valid, key=f"man_k_{prefix_app}_{man_baris}")
+
+                    if st.button(f"➡️ MASUK KE RAK {man_kolom}-{man_baris}", use_container_width=True, key=f"btn_man_{prefix_app}"):
+                        st.session_state.alokasi_terpilih = [
+                            {
+                                "Kolom": man_kolom,
+                                "Baris": int(man_baris),
+                                "qty_p": qty_p_in,
+                                "qty_c": qty_c_in,
+                                "Status": "👻 Manual / Palet Bayangan",
+                            }
+                        ]
+                        st.session_state.slide = 7
+                        st.rerun()
+
     elif st.session_state.slide == 7:
         if st.button("🔙 BATAL (UBAH ALOKASI)"):
             st.session_state.slide = 6
@@ -773,19 +822,26 @@ def render_alur_inbound_terpadu(
             teks_pec_target = f", {target_c_awal} {satuan_c}" if target_c_awal > 0 else ""
             st.caption(f"Rencana Awal: {target_p_awal} Pallet Utuh{teks_pec_target} *(Ubah angka di bawah jika aktual lapangan berbeda)*")
 
+        semua_data_cek = get_all_racking_data() or []
         st.markdown("**Penempatan Aktual per Lorong Rak:**")
         alokasi_aktual = []
         indeks_hapus = None
 
         for idx_a, al in enumerate(alokasi):
             b_int = int(al["Baris"])
+            k_str = str(al["Kolom"]).strip().upper()
             max_sac, max_dus = _kapasitas_baris(b_int)
             max_fisik_baris = max_sac if in_is_sac else max_dus
+            eksisting_baris = sum(
+                1 for d in semua_data_cek
+                if str(d.get("Kolom", "")).strip().upper() == k_str
+                and int(float(d.get("Baris", 0) or 0)) == b_int
+            )
 
             with st.container(border=True):
                 c_hdr1, c_hdr2 = st.columns([3.5, 1.2])
                 with c_hdr1:
-                    st.markdown(f"📍 **Rak {al['Kolom']}-{b_int}**  |  <span style='font-size:12px;'>{al['Status']}</span>", unsafe_allow_html=True)
+                    st.markdown(f"📍 **Rak {k_str}-{b_int}**  |  <span style='font-size:12px;'>{al['Status']}</span>", unsafe_allow_html=True)
                 with c_hdr2:
                     if len(alokasi) > 1:
                         st.markdown('<div class="btn-compact">', unsafe_allow_html=True)
@@ -796,15 +852,24 @@ def render_alur_inbound_terpadu(
                 c_in1, c_in2 = st.columns(2)
                 with c_in1:
                     val_p = st.number_input(
-                        "Pallet Utuh Aktual", min_value=0, max_value=max_fisik_baris, step=1,
-                        value=int(al["qty_p"]), key=f"akt_p_{prefix_app}_{al['Kolom']}_{b_int}_{idx_a}",
+                        "Pallet Utuh Aktual", min_value=0, max_value=99, step=1,
+                        value=int(al["qty_p"]), key=f"akt_p_{prefix_app}_{k_str}_{b_int}_{idx_a}",
                     )
                 with c_in2:
                     val_c = st.number_input(
                         f"Pecahan Aktual ({satuan_c})", min_value=0, step=1,
-                        value=int(al["qty_c"]), key=f"akt_c_{prefix_app}_{al['Kolom']}_{b_int}_{idx_a}",
+                        value=int(al["qty_c"]), key=f"akt_c_{prefix_app}_{k_str}_{b_int}_{idx_a}",
                     )
-                alokasi_aktual.append({"Kolom": al["Kolom"], "Baris": b_int, "qty_p": val_p, "qty_c": val_c, "Status": al["Status"]})
+
+                total_akhir_baris = eksisting_baris + val_p + (1 if val_c > 0 else 0)
+                if total_akhir_baris > max_fisik_baris:
+                    jml_ov = total_akhir_baris - max_fisik_baris
+                    st.caption(
+                        f"👻 *Total isi rak menjadi **{total_akhir_baris}/{max_fisik_baris} palet** — "
+                        f"**{jml_ov} palet** akan ditandai `[BAYANGAN - OVERCAPACITY]` untuk audit Outbound.*"
+                    )
+
+                alokasi_aktual.append({"Kolom": k_str, "Baris": b_int, "qty_p": val_p, "qty_c": val_c, "Status": al["Status"]})
 
         if indeks_hapus is not None:
             alokasi.pop(indeks_hapus)
@@ -848,40 +913,57 @@ def render_alur_inbound_terpadu(
                 + (f", **{max(0, sisa_c_belum)} {satuan_c}**" if sisa_c_belum > 0 else "")
                 + " (karena rak sebelumnya sudah penuh di fisik)."
             )
-            semua_data = get_all_racking_data()
             df_kandidat_sisa = hitung_kandidat_rak_inbound(
-                semua_data, st.session_state.item, st.session_state.pilih_part, sisi_masuk=sisi_masuk, target_lot=lot_aktif
+                semua_data_cek, st.session_state.item, st.session_state.pilih_part, sisi_masuk=sisi_masuk, target_lot=lot_aktif
             )
             rak_sudah_dipakai = {f"{x['Kolom']}-{x['Baris']}" for x in alokasi_aktual}
 
+            opsi_label = []
+            opsi_meta = []
             if not df_kandidat_sisa.empty:
                 df_opsi_tambah = df_kandidat_sisa[~df_kandidat_sisa["Loc"].isin(rak_sudah_dipakai)].reset_index(drop=True)
-                if not df_opsi_tambah.empty:
-                    opsi_label = [f"{r['Loc']} | {r['Status']} (Sisa {r['SisaSlot']} slot)" for _, r in df_opsi_tambah.head(15).iterrows()]
-                    c_add1, c_add2 = st.columns([2.6, 1.4])
-                    with c_add1:
-                        pilih_rak_tambahan = st.selectbox(
-                            "Pilih Rak Berikutnya untuk Sisa Palet:",
-                            options=opsi_label,
-                            label_visibility="collapsed",
-                            key=f"sel_add_rak_{prefix_app}_{len(alokasi_aktual)}",
+                for _, r in df_opsi_tambah.head(15).iterrows():
+                    opsi_label.append(f"{r['Loc']} | {r['Status']} (Sisa {r['SisaSlot']} slot)")
+                    opsi_meta.append((r["Kolom"], int(r["Baris"]), r["Status"]))
+
+            # Tambahkan opsi lorong 1A-28G lain (termasuk yang penuh di DB -> Palet Bayangan)
+            for b_opt in BARIS_RAK_UTAMA:
+                for k_opt in get_kolom_valid_baris(b_opt):
+                    loc_opt = f"{k_opt}-{b_opt}"
+                    if loc_opt in rak_sudah_dipakai:
+                        continue
+                    if not is_rak_valid_untuk_produk(k_opt, b_opt, st.session_state.pilih_part):
+                        continue
+                    if any(m[0] == k_opt and m[1] == b_opt for m in opsi_meta):
+                        continue
+                    opsi_label.append(f"{loc_opt} | 👻 Palet Bayangan (Lorong Terisi Penuh di DB)")
+                    opsi_meta.append((k_opt, b_opt, "👻 Palet Bayangan"))
+
+            if opsi_label:
+                c_add1, c_add2 = st.columns([2.6, 1.4])
+                with c_add1:
+                    pilih_rak_tambahan = st.selectbox(
+                        "Pilih Rak Berikutnya untuk Sisa Palet:",
+                        options=opsi_label,
+                        label_visibility="collapsed",
+                        key=f"sel_add_rak_{prefix_app}_{len(alokasi_aktual)}",
+                    )
+                with c_add2:
+                    st.markdown('<div class="btn-compact">', unsafe_allow_html=True)
+                    if st.button("➕ Tambah Rak", use_container_width=True, key=f"btn_add_rak_{prefix_app}"):
+                        k_t, b_t, st_t = opsi_meta[opsi_label.index(pilih_rak_tambahan)]
+                        alokasi_aktual.append(
+                            {
+                                "Kolom": k_t,
+                                "Baris": b_t,
+                                "qty_p": max(0, sisa_p_belum),
+                                "qty_c": max(0, sisa_c_belum),
+                                "Status": st_t,
+                            }
                         )
-                    with c_add2:
-                        st.markdown('<div class="btn-compact">', unsafe_allow_html=True)
-                        if st.button("➕ Tambah Rak", use_container_width=True, key=f"btn_add_rak_{prefix_app}"):
-                            row_t = df_opsi_tambah.iloc[opsi_label.index(pilih_rak_tambahan)]
-                            alokasi_aktual.append(
-                                {
-                                    "Kolom": row_t["Kolom"],
-                                    "Baris": int(row_t["Baris"]),
-                                    "qty_p": max(0, sisa_p_belum),
-                                    "qty_c": max(0, sisa_c_belum),
-                                    "Status": row_t["Status"],
-                                }
-                            )
-                            st.session_state.alokasi_terpilih = alokasi_aktual
-                            st.rerun()
-                        st.markdown("</div>", unsafe_allow_html=True)
+                        st.session_state.alokasi_terpilih = alokasi_aktual
+                        st.rerun()
+                    st.markdown("</div>", unsafe_allow_html=True)
         elif sisa_p_belum < 0 or sisa_c_belum < 0:
             st.info(
                 f"ℹ️ **Aktual lebih besar dari rencana awal:** Total terinput **{total_p_aktual} Pallet**"
@@ -1018,6 +1100,8 @@ def render_alur_pengambilan_terpadu(
         st.markdown(format_nama_warna_bold(st.session_state.item))
         st.markdown(f"**Lokasi:** Rak {k_pilih}-{b_pilih}  |  **Lot:** `{lot_pilih}`")
         st.info(f"📦 **Stok Tercatat di Rak:** **{init_p} Pallet**, **{init_d} {satuan}** ({total_pcs_init:,} Pcs)")
+        if has_tag_bayangan(catatan_rak_lama):
+            st.warning("👻 **Lorong berstatus Palet Bayangan (Overcapacity):** Tag otomatis dicabut setelah stok keluar diinput.")
 
     st.markdown("**1. Berapa yang Diambil Forklift?**")
     default_ambil_p = 1 if init_p > 0 else 0
