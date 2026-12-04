@@ -1,3 +1,4 @@
+# wms_core/algorithms.py
 from datetime import date
 import math
 import re
@@ -213,7 +214,12 @@ def hitung_kandidat_rak_inbound(
     )
 
 
-def cari_lokasi_stok_hibrida(semua_data, target_item, exclude_staging: bool = False) -> pd.DataFrame:
+def cari_lokasi_stok_hibrida(
+    semua_data,
+    target_item,
+    exclude_staging: bool = False,
+    exclude_plotted: bool = False,
+) -> pd.DataFrame:
     if not semua_data:
         return pd.DataFrame()
 
@@ -229,11 +235,15 @@ def cari_lokasi_stok_hibrida(semua_data, target_item, exclude_staging: bool = Fa
     df_all["Part_Clean"] = df_all["Part Number"].apply(clean_str).str.upper()
     df_all["Catatan"] = df_all["Catatan"].apply(clean_str) if "Catatan" in df_all.columns else ""
     df_all["Approval QC"] = df_all["Approval QC"].apply(clean_str) if "Approval QC" in df_all.columns else ""
+    df_all["Jadwal_Clean"] = df_all["Jadwal Kirim"].apply(clean_str) if "Jadwal Kirim" in df_all.columns else ""
+    df_all["Target_Clean"] = df_all["Target Penerima"].apply(clean_str) if "Target Penerima" in df_all.columns else ""
 
     target_upper = clean_str(target_item).upper()
-    df_target = df_all[
-        (df_all["Nama_Clean"].str.upper() == target_upper) & (df_all["Part_Clean"] != "")
-    ].copy()
+    mask_target = (df_all["Nama_Clean"].str.upper() == target_upper) & (df_all["Part_Clean"] != "")
+    if exclude_plotted:
+        mask_target = mask_target & (df_all["Jadwal_Clean"] == "") & (df_all["Target_Clean"] == "")
+
+    df_target = df_all[mask_target].copy()
     if df_target.empty:
         return pd.DataFrame()
 
@@ -254,7 +264,9 @@ def cari_lokasi_stok_hibrida(semua_data, target_item, exclude_staging: bool = Fa
 
         is_pec_mask = df_group["Keterangan"].astype(str).str.contains("Pecahan|Eceran", case=False, na=False)
         jml_utuh = int((~is_pec_mask).sum())
-        jml_dus = sum(parse_keterangan(k)[0] for k in df_group.loc[is_pec_mask, "Keterangan"])
+        parsed_pec = [parse_keterangan(k) for k in df_group.loc[is_pec_mask, "Keterangan"]]
+        jml_dus = sum(x[0] for x in parsed_pec)
+        jml_pcs = sum(x[1] for x in parsed_pec)
 
         min_pos_target = df_group["Pallet_Ke_Num"].min()
         max_pos_target = df_group["Pallet_Ke_Num"].max()
@@ -296,6 +308,7 @@ def cari_lokasi_stok_hibrida(semua_data, target_item, exclude_staging: bool = Fa
                 "FIFO_Key": parse_fifo_key(lot),
                 "Pallet": jml_utuh,
                 "Dus": jml_dus,
+                "Pcs": jml_pcs,
                 "Satuan": satuan_str,
                 "Catatan": catatan,
                 "HasBayangan": aisle_has_bayangan,
@@ -392,7 +405,9 @@ def scan_plotting_untuk_outbound(semua_data, jadwal_kirim, target_penerima, qc_m
 
         is_pec_mask = grp["Keterangan"].str.contains("Pecahan|Eceran", case=False, na=False)
         jml_utuh = int((~is_pec_mask).sum())
-        jml_dus = sum(parse_keterangan(k)[0] for k in grp.loc[is_pec_mask, "Keterangan"])
+        parsed_pec = [parse_keterangan(k) for k in grp.loc[is_pec_mask, "Keterangan"]]
+        jml_dus = sum(x[0] for x in parsed_pec)
+        jml_pcs = sum(x[1] for x in parsed_pec)
 
         min_pos = grp["Pallet_Ke_Num"].min()
         max_pos = grp["Pallet_Ke_Num"].max()
@@ -428,6 +443,7 @@ def scan_plotting_untuk_outbound(semua_data, jadwal_kirim, target_penerima, qc_m
                 "FIFO_Key": parse_fifo_key(lot),
                 "Pallet": jml_utuh,
                 "Dus": jml_dus,
+                "Pcs": jml_pcs,
                 "Satuan": satuan_str,
                 "AksesPintu": sisi_akses,
                 "AksesRank": akses_rank,
@@ -587,6 +603,7 @@ def auto_substitusi_fifo_skip(
                     "pallet_ke": plt_ke,
                     "lot": lot_s,
                     "fifo_key": parse_fifo_key(lot_s),
+                    "qc_prio": 0 if st_qc == "APPROVED" else 1,
                     "akses_rank": akses_rank,
                     "qc_status": st_qc,
                     "qty_pec": parse_keterangan(ket_s)[0] if is_pec else 0,
@@ -596,8 +613,12 @@ def auto_substitusi_fifo_skip(
                 else:
                     kandidat_utuh.append(entry)
 
-    kandidat_utuh.sort(key=lambda x: (x["fifo_key"], x["akses_rank"], x["kolom"], x["baris"], x["pallet_ke"], x["lot"]))
-    kandidat_pecahan.sort(key=lambda x: (x["fifo_key"], x["akses_rank"], x["kolom"], x["baris"], x["pallet_ke"], x["lot"]))
+    kandidat_utuh.sort(
+        key=lambda x: (x["fifo_key"], x["qc_prio"], x["akses_rank"], x["kolom"], x["baris"], x["pallet_ke"], x["lot"])
+    )
+    kandidat_pecahan.sort(
+        key=lambda x: (x["fifo_key"], x["qc_prio"], x["akses_rank"], x["kolom"], x["baris"], x["pallet_ke"], x["lot"])
+    )
 
     terpenuhi_utuh = 0
     terpenuhi_pecahan = 0
