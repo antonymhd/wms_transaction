@@ -1,4 +1,9 @@
+import copy
+import re
+
 from .config import PART_KHUSUS_TOP_TIER
+
+TAG_BAYANGAN = "[BAYANGAN - OVERCAPACITY]"
 
 
 def get_kolom_valid_baris(baris_int: int) -> list:
@@ -78,3 +83,94 @@ def hitung_blok_ujung(pallets_sorted: list, target_item_clean: str, sisi_masuk: 
 
 def _kapasitas_baris(baris_int: int):
     return (31, 32) if baris_int <= 16 else (44, 46)
+
+
+def get_max_slot(kolom_id: str, baris_num: int, records_baris: list, extra_part: str = "") -> int:
+    """Menghitung kapasitas maksimal fisik 1 lorong (1A - 28G)."""
+    kol = str(kolom_id).strip().upper()
+    if kol == "S":
+        return 999
+
+    b_int = int(float(baris_num or 0))
+    max_sac, max_dus = _kapasitas_baris(b_int)
+
+    valid_parts = [
+        str(d.get("Part Number", "")).strip().upper()
+        for d in (records_baris or [])
+        if str(d.get("Part Number", "")).strip() != ""
+    ]
+    if str(extra_part).strip():
+        valid_parts.append(str(extra_part).strip().upper())
+
+    is_all_box = bool(valid_parts) and all(pn.endswith(("D", "G")) for pn in valid_parts)
+    return max_dus if is_all_box else max_sac
+
+
+def has_tag_bayangan(catatan_str: str) -> bool:
+    """Mengecek apakah string catatan memiliki penanda palet bayangan."""
+    return "BAYANGAN - OVERCAPACITY" in str(catatan_str or "").upper()
+
+
+def update_bayangan_baris(records_baris: list, kolom_id: str, baris_num: int) -> list:
+    """
+    Menyusun ulang Pallet Ke (1..N) dan menyematkan/mencabut tag [BAYANGAN - OVERCAPACITY]
+    secara otomatis saat mutasi masuk maupun keluar.
+    """
+    kol = str(kolom_id).strip().upper()
+    b_int = int(float(baris_num or 0))
+    max_slot = get_max_slot(kol, b_int, records_baris)
+    result = []
+
+    for idx, orig_item in enumerate(records_baris, start=1):
+        item = copy.deepcopy(orig_item)
+        item["Pallet Ke"] = float(idx)
+
+        cat_lama = str(item.get("Catatan", "") or "").strip()
+        cat_bersih = cat_lama.replace(TAG_BAYANGAN, "")
+        cat_bersih = re.sub(r"\s*\|\s*", " | ", cat_bersih).strip(" |")
+
+        if kol != "S" and idx > max_slot:
+            item["Catatan"] = f"{TAG_BAYANGAN} | {cat_bersih}".strip(" |")
+        else:
+            item["Catatan"] = cat_bersih
+
+        result.append(item)
+
+    return result
+
+
+def get_daftar_lorong_overcapacity(all_rak_records: list) -> list:
+    """
+    Memindai seluruh rak (1A - 28G) yang memiliki slot [BAYANGAN - OVERCAPACITY]
+    sebagai sinyal audit outbound yang belum terinput di LTOut / LTOut2.
+    """
+    flagged = {}
+    for d in (all_rak_records or []):
+        kol = str(d.get("Kolom", "")).strip().upper()
+        if kol == "S" or not has_tag_bayangan(d.get("Catatan", "")):
+            continue
+
+        bar = int(float(d.get("Baris", 0) or 0))
+        if not is_rak_ada_secara_fisik(kol, bar):
+            continue
+
+        lok = f"{kol}-{bar}"
+        pn = str(d.get("Part Number", "")).strip().upper()
+        nama = str(d.get("Nama Produk", "")).strip()
+        lot = str(d.get("Lot Number", "")).strip()
+
+        if lok not in flagged:
+            flagged[lok] = {
+                "Lokasi": lok,
+                "Kolom": kol,
+                "Baris": bar,
+                "Jumlah_Palet_Bayangan": 0,
+                "Part_Number": pn,
+                "Nama_Produk": nama,
+                "Lot_List": [],
+            }
+        flagged[lok]["Jumlah_Palet_Bayangan"] += 1
+        if lot and lot not in flagged[lok]["Lot_List"]:
+            flagged[lok]["Lot_List"].append(lot)
+
+    return sorted(flagged.values(), key=lambda x: (x["Baris"], x["Kolom"]))
