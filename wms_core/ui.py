@@ -1,3 +1,4 @@
+# wms_core/ui.py
 import hmac
 from datetime import datetime, timedelta
 from io import BytesIO
@@ -11,6 +12,7 @@ from .db_store import (
     catat_log_mutasi,
     get_all_racking_data,
     get_df_master_terfilter,
+    get_jadwal_pengiriman,
     get_log_inbound_shift_hari_ini,
     get_qc_approval_map,
     get_status_qc_lot,
@@ -200,10 +202,12 @@ def render_header_dan_undo(app_title, accent_color, prefix_app, mode_badge="", r
         )
     with col_sync:
         st.markdown('<div class="btn-header-action">', unsafe_allow_html=True)
-        if st.button("🔄 Sinkronkan\nStok", use_container_width=True, help="Muat ulang data rak & status QC terbaru"):
+        if st.button("🔄 Sinkronkan\nStok", use_container_width=True, help="Muat ulang data rak, status QC & jadwal terbaru"):
             get_all_racking_data.clear()
             get_qc_approval_map.clear()
-            st.toast("Data rak & QC berhasil disinkronkan!", icon="🔄")
+            if hasattr(get_jadwal_pengiriman, "clear"):
+                get_jadwal_pengiriman.clear()
+            st.toast("Data rak, QC & jadwal berhasil disinkronkan!", icon="🔄")
             st.rerun()
         st.markdown("</div>", unsafe_allow_html=True)
     with col_op:
