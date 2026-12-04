@@ -13,6 +13,7 @@ from .db_store import (
 from .rules import (
     _kapasitas_baris,
     get_kolom_valid_baris,
+    has_tag_bayangan,
     hitung_zone_penalty,
     is_rak_valid_untuk_produk,
 )
@@ -245,7 +246,8 @@ def cari_lokasi_stok_hibrida(semua_data, target_item, exclude_staging: bool = Fa
         kol = str(df_group.iloc[0]["Kolom_Clean"])
         bar = int(df_group.iloc[0]["Baris_Int"])
         lot = str(df_group.iloc[0]["Lot_Clean"])
-        catatan = str(df_group.iloc[0]["Catatan"])
+        catatan_list = [c for c in df_group["Catatan"].tolist() if c]
+        catatan = catatan_list[-1] if catatan_list else ""
         app_qc_col = str(df_group.iloc[0]["Approval QC"])
         part_num = str(df_group.iloc[0]["Part_Clean"])
         satuan_str = get_satuan_kemasan(part_num)
@@ -257,6 +259,7 @@ def cari_lokasi_stok_hibrida(semua_data, target_item, exclude_staging: bool = Fa
         min_pos_target = df_group["Pallet_Ke_Num"].min()
         max_pos_target = df_group["Pallet_Ke_Num"].max()
         df_aisle = df_all[(df_all["Kolom_Clean"] == kol) & (df_all["Baris_Int"] == bar)]
+        aisle_has_bayangan = any(has_tag_bayangan(c) for c in df_aisle["Catatan"].tolist())
 
         is_other = ~((df_aisle["Nama_Clean"].str.upper() == target_upper) & (df_aisle["Lot_Clean"] == lot))
         df_penghalang_depan = df_aisle[is_other & (df_aisle["Pallet_Ke_Num"] < min_pos_target)]
@@ -295,6 +298,7 @@ def cari_lokasi_stok_hibrida(semua_data, target_item, exclude_staging: bool = Fa
                 "Dus": jml_dus,
                 "Satuan": satuan_str,
                 "Catatan": catatan,
+                "HasBayangan": aisle_has_bayangan,
                 "Approval QC": app_qc_col,
                 "Part": part_num,
                 "AksesRank": akses_rank,
@@ -307,8 +311,8 @@ def cari_lokasi_stok_hibrida(semua_data, target_item, exclude_staging: bool = Fa
     return (
         pd.DataFrame(rekap_lokasi)
         .sort_values(
-            by=["MinPenghalang", "FIFO_Key", "Pallet", "Dus", "AksesRank", "Lot Number", "Kolom", "Baris"],
-            ascending=[True, True, True, True, True, True, True, True],
+            by=["MinPenghalang", "HasBayangan", "FIFO_Key", "Pallet", "Dus", "AksesRank", "Lot Number", "Kolom", "Baris"],
+            ascending=[True, False, True, True, True, True, True, True, True],
         )
         .reset_index(drop=True)
     )
@@ -378,7 +382,8 @@ def scan_plotting_untuk_outbound(semua_data, jadwal_kirim, target_penerima, qc_m
         pn = str(grp.iloc[0]["Part_Clean"])
         nama = str(grp.iloc[0]["Nama_Clean"])
         lot = str(grp.iloc[0]["Lot_Clean"])
-        cat_rak = str(grp.iloc[0]["Catatan"])
+        cat_list = [c for c in grp["Catatan"].tolist() if c]
+        cat_rak = cat_list[-1] if cat_list else ""
         raw_qc = str(grp.iloc[0]["Approval QC"])
         satuan_str = get_satuan_kemasan(pn)
 
@@ -393,6 +398,7 @@ def scan_plotting_untuk_outbound(semua_data, jadwal_kirim, target_penerima, qc_m
         max_pos = grp["Pallet_Ke_Num"].max()
 
         df_aisle = df_rak[(df_rak["Kolom_Clean"] == kol) & (df_rak["Baris_Int"] == bar)].sort_values("Pallet_Ke_Num")
+        aisle_has_bayangan = any(has_tag_bayangan(c) for c in df_aisle["Catatan"].tolist())
         is_penghalang_fisik = ~((df_aisle["Jadwal Kirim"] == jk_target) & (df_aisle["Target Penerima"] == tp_target))
         is_rombongan_depan = (~is_penghalang_fisik) & (df_aisle["Pallet_Ke_Num"] < min_pos)
 
@@ -427,6 +433,7 @@ def scan_plotting_untuk_outbound(semua_data, jadwal_kirim, target_penerima, qc_m
                 "AksesRank": akses_rank,
                 "MinPenghalang": min_blk,
                 "Catatan": cat_rak,
+                "HasBayangan": aisle_has_bayangan,
                 "RawQC": raw_qc,
                 "QC_Status": st_qc,
                 "QC_Peruntukan": info_qc.get("peruntukan", ""),
@@ -437,8 +444,8 @@ def scan_plotting_untuk_outbound(semua_data, jadwal_kirim, target_penerima, qc_m
     df_res = (
         pd.DataFrame(rekap_rows)
         .sort_values(
-            by=["FIFO_Key", "Part Number", "AksesRank", "Kolom", "Baris", "Lot Number"],
-            ascending=[True, True, True, True, True, True],
+            by=["HasBayangan", "FIFO_Key", "Part Number", "AksesRank", "Kolom", "Baris", "Lot Number"],
+            ascending=[False, True, True, True, True, True, True],
         )
         .reset_index(drop=True)
     )
