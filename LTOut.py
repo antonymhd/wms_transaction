@@ -1,5 +1,9 @@
 import streamlit as st
 import pandas as pd
+import re
+import copy
+from datetime import datetime, timezone
+from supabase import create_client
 import wms_core as core
 
 st.set_page_config(page_title="Outbound Racking HDI", layout="centered", initial_sidebar_state="collapsed")
@@ -19,11 +23,13 @@ st.markdown("""
 PREFIX_APP = "OUT"
 OPERATOR_OUTBOUND = ["Maheswara", "Amir", "Bakir", "Danny", "Joko", "Abdul"]
 KOLOM_RAK = ["A", "B", "C", "D", "E", "F", "G"]
+TBL_STOK_RAK = getattr(core, "TBL_STOK_RAK", getattr(core, "NAMA_TABEL", "uji_coba_rak"))
+
 df_master = core.load_master_data()
 
 keys_state = [
     'slide', 'input_baris_temp', 'pilih_kolom', 'pilih_baris', 'item', 'pilih_part',
-    'pilih_lot', 'pilih_catatan_rak', 'max_pallet', 'max_dus',
+    'pilih_lot', 'pilih_catatan_rak', 'max_pallet', 'max_dus', 'max_eceran',
     'operator', 'undo_record'
 ]
 for key in keys_state:
@@ -34,6 +40,338 @@ for key in keys_state:
             st.session_state[key] = 1
         else:
             st.session_state[key] = None
+
+
+# ==========================================================
+# HELPER SUPABASE UNTUK OUTBOUND STANDALONE (TANPA QC)
+# ==========================================================
+def get_sb_client():
+    if hasattr(core, "supabase") and core.supabase is not None:
+        return core.supabase
+    if "supabase" in st.secrets:
+        url = st.secrets["supabase"]["url"]
+        key = st.secrets["supabase"]["key"]
+    elif "connections" in st.secrets and "supabase" in st.secrets["connections"]:
+        url = st.secrets["connections"]["supabase"]["SUPABASE_URL"]
+        key = st.secrets["connections"]["supabase"]["SUPABASE_KEY"]
+    else:
+        url = st.secrets["SUPABASE_URL"]
+        key = st.secrets["SUPABASE_KEY"]
+    return create_client(str(url).strip().rstrip("/"), str(key).strip())
+
+
+def safe_int(val, default=0):
+    if val is None or isinstance(val, bool):
+        return int(default)
+    num = pd.to_numeric(val, errors="coerce")
+    return int(default) if pd.isna(num) else int(round(float(num)))
+
+
+def safe_float(val, default=0.0):
+    if val is None or isinstance(val, bool):
+        return float(default)
+    num = pd.to_numeric(val, errors="coerce")
+    return float(default) if pd.isna(num) else float(num)
+
+
+def is_rack_exist(kolom: str, baris: int) -> bool:
+    if kolom == "F" and baris < 5:
+        return False
+    if kolom == "G" and baris < 17:
+        return False
+    return True
+
+
+def parse_ket_detail(ket_str):
+    s = core.clean_str(ket_str).lower()
+    m_pec = re.search(r'pecahan\s*:?\s*(\d+)', s)
+    if not m_pec:
+        m_pec = re.search(r'(\d+)\s*(?:dus|box|sak|sac)', s)
+    m_ec = re.search(r'eceran\s*:?\s*(\d+)', s)
+    if not m_ec:
+        m_ec = re.search(r'(\d+)\s*pcs', s)
+    return (int(m_pec.group(1)) if m_pec else 0, int(m_ec.group(1)) if m_ec else 0)
+
+
+def format_ket_detail(pecahan: int, eceran: int) -> str:
+    parts = []
+    if pecahan > 0:
+        parts.append(f"Pecahan: {safe_int(pecahan)} qty")
+    if eceran > 0:
+        parts.append(f"Eceran: {safe_int(eceran)} pcs")
+    return " | ".join(parts)
+
+
+def get_max_slot_baris(kolom_id: str, baris_num: int, records_baris: list) -> int:
+    if kolom_id == "S":
+        return 999
+    valid_parts = [
+        core.clean_str(d.get("Part Number")).upper()
+        for d in records_baris
+        if core.clean_str(d.get("Part Number")) != ""
+    ]
+    is_all_box = bool(valid_parts) and all(pn.endswith(("D", "G")) for pn in valid_parts)
+    if is_all_box:
+        return 32 if baris_num <= 16 else 46
+    return 31 if baris_num <= 16 else 44
+
+
+def reindex_baris_dan_bayangan(records_baris: list, kolom_id: str, baris_num: int) -> list:
+    max_slot = get_max_slot_baris(kolom_id, baris_num, records_baris)
+    result = []
+    for idx, orig in enumerate(records_baris, start=1):
+        item = copy.deepcopy(orig)
+        item["Kolom"] = kolom_id
+        item["Baris"] = float(baris_num)
+        item["Pallet Ke"] = float(idx)
+        item["Keterangan"] = core.clean_str(item.get("Keterangan"))
+        item["Approval QC"] = core.clean_str(item.get("Approval QC"))
+        item["Jadwal Kirim"] = core.clean_str(item.get("Jadwal Kirim"))
+        item["Target Penerima"] = core.clean_str(item.get("Target Penerima"))
+        cat_lama = core.clean_str(item.get("Catatan"))
+        if idx > max_slot and "BAYANGAN" not in cat_lama.upper():
+            item["Catatan"] = f"[BAYANGAN - OVERCAPACITY] {cat_lama}".strip()
+        elif idx <= max_slot and "BAYANGAN" in cat_lama.upper():
+            item["Catatan"] = cat_lama.replace("[BAYANGAN - OVERCAPACITY]", "").strip()
+        else:
+            item["Catatan"] = cat_lama
+        result.append(item)
+    return result
+
+
+def db_row_to_app(row: dict) -> dict:
+    return {
+        "Kolom": core.clean_str(row.get("kolom")).upper(),
+        "Baris": safe_float(row.get("baris"), 0.0),
+        "Pallet Ke": safe_float(row.get("pallet_ke"), 0.0),
+        "Part Number": core.clean_str(row.get("part_number")).upper(),
+        "Lot Number": core.clean_str(row.get("lot_number")),
+        "Nama Produk": core.clean_str(row.get("nama_produk")),
+        "Keterangan": core.clean_str(row.get("keterangan")),
+        "Catatan": core.clean_str(row.get("catatan")),
+        "Approval QC": core.clean_str(row.get("approval_qc")),
+        "Jadwal Kirim": core.clean_str(row.get("jadwal_kirim")),
+        "Target Penerima": core.clean_str(row.get("target_penerima")),
+        "Status": core.clean_str(row.get("status")) or "Terisi",
+        "Updated At": core.clean_str(row.get("updated_at")),
+    }
+
+
+def app_to_db_row(item: dict, kolom_fallback: str) -> dict:
+    return {
+        "kolom": core.clean_str(item.get("Kolom") or kolom_fallback).upper(),
+        "baris": safe_int(item.get("Baris"), 0),
+        "pallet_ke": safe_int(item.get("Pallet Ke"), 0),
+        "part_number": core.clean_str(item.get("Part Number")).upper(),
+        "nama_produk": core.clean_str(item.get("Nama Produk")),
+        "lot_number": core.clean_str(item.get("Lot Number")),
+        "keterangan": core.clean_str(item.get("Keterangan")),
+        "catatan": core.clean_str(item.get("Catatan")),
+        "approval_qc": core.clean_str(item.get("Approval QC")),
+        "jadwal_kirim": core.clean_str(item.get("Jadwal Kirim")),
+        "target_penerima": core.clean_str(item.get("Target Penerima")),
+        "status": core.clean_str(item.get("Status")) or "Terisi",
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def load_kolom_sb(sb, kolom_id: str) -> tuple[list, str]:
+    kol = core.clean_str(kolom_id).upper()
+    semua = []
+    step = 1000
+    start = 0
+    while True:
+        res = (
+            sb.table(TBL_STOK_RAK)
+            .select("*")
+            .eq("kolom", kol)
+            .order("baris", desc=False)
+            .order("pallet_ke", desc=False)
+            .range(start, start + step - 1)
+            .execute()
+        )
+        batch = res.data or []
+        semua.extend(db_row_to_app(r) for r in batch)
+        if len(batch) < step:
+            break
+        start += step
+    stamps = [core.clean_str(d.get("Updated At")) for d in semua if core.clean_str(d.get("Updated At"))]
+    ver = max(stamps) if stamps else ""
+    return semua, ver
+
+
+def save_kolom_sb(sb, kolom_id: str, records_list: list, expected_ver: str = None):
+    kol = core.clean_str(kolom_id).upper()
+    if expected_ver is not None:
+        chk = (
+            sb.table(TBL_STOK_RAK)
+            .select("updated_at")
+            .eq("kolom", kol)
+            .order("updated_at", desc=True)
+            .limit(1)
+            .execute()
+        )
+        cur_rows = chk.data or []
+        cur_ver = core.clean_str(cur_rows[0].get("updated_at")) if cur_rows else ""
+        if cur_ver and expected_ver and cur_ver != expected_ver:
+            raise ValueError(
+                f"Data pada Kolom {kol} baru saja diperbarui oleh operator lain. Silakan muat ulang dan coba lagi."
+            )
+
+    rows_map = {}
+    for item in records_list:
+        if core.clean_str(item.get("Part Number")) == "":
+            continue
+        db_r = app_to_db_row(item, kol)
+        if db_r["baris"] > 0 and db_r["pallet_ke"] > 0:
+            rows_map[(db_r["baris"], db_r["pallet_ke"])] = db_r
+
+    payload = list(rows_map.values())
+    if not payload:
+        sb.table(TBL_STOK_RAK).delete().eq("kolom", kol).execute()
+        return
+
+    for i in range(0, len(payload), 500):
+        sb.table(TBL_STOK_RAK).upsert(payload[i:i + 500], on_conflict="kolom,baris,pallet_ke").execute()
+
+    ex_res = sb.table(TBL_STOK_RAK).select("id,baris,pallet_ke").eq("kolom", kol).execute()
+    ids_del = [
+        r["id"] for r in (ex_res.data or [])
+        if (safe_int(r["baris"]), safe_int(r["pallet_ke"])) not in rows_map
+    ]
+    for i in range(0, len(ids_del), 200):
+        sb.table(TBL_STOK_RAK).delete().in_("id", ids_del[i:i + 200]).execute()
+
+
+def proses_turun_ke_staging_supabase(
+    k_asal: str,
+    b_asal: int,
+    lot_target: str,
+    part_target: str,
+    nama_item: str,
+    sisa_p: int,
+    sisa_d: int,
+    sisa_ec: int,
+    turun_p: int,
+    turun_d: int,
+    turun_ec: int,
+    catatan_rak_lama: str,
+    catatan_staging: str,
+) -> dict:
+    sb = get_sb_client()
+    fresh_asal, ver_asal = load_kolom_sb(sb, k_asal)
+    fresh_staging, ver_staging = load_kolom_sb(sb, "S")
+
+    work_asal = copy.deepcopy(fresh_asal)
+    baris_records = [
+        d for d in work_asal
+        if safe_int(d.get("Baris")) == safe_int(b_asal)
+        and core.clean_str(d.get("Part Number")) != ""
+    ]
+    lain_asal = [d for d in work_asal if safe_int(d.get("Baris")) != safe_int(b_asal)]
+
+    part_clean = core.clean_str(part_target).upper()
+    lot_clean = core.clean_str(lot_target)
+    cat_clean = core.clean_str(catatan_rak_lama)
+
+    matching_slots = [
+        d for d in baris_records
+        if core.clean_str(d.get("Part Number")).upper() == part_clean
+        and core.clean_str(d.get("Lot Number")) == lot_clean
+        and core.clean_str(d.get("Catatan")) == cat_clean
+    ]
+    if not matching_slots:
+        matching_slots = [
+            d for d in baris_records
+            if core.clean_str(d.get("Part Number")).upper() == part_clean
+            and core.clean_str(d.get("Lot Number")) == lot_clean
+        ]
+
+    if not matching_slots:
+        raise ValueError(f"Stok {nama_item} (Lot {lot_clean}) tidak lagi ditemukan di Rak {k_asal}-{b_asal}.")
+
+    matching_sorted = sorted(matching_slots, key=lambda x: safe_float(x.get("Pallet Ke"), 0.0), reverse=True)
+    slot_pecahan_sisa = 1 if (sisa_d > 0 or sisa_ec > 0) else 0
+    total_slot_sisa = int(sisa_p) + slot_pecahan_sisa
+
+    if total_slot_sisa > len(matching_sorted):
+        raise ValueError(
+            f"Jumlah slot sisa ({total_slot_sisa} palet) melebihi kapasitas slot tersedia ({len(matching_sorted)} palet)."
+        )
+
+    out_qty = len(matching_sorted) - total_slot_sisa
+    pallets_to_remove = {safe_float(x.get("Pallet Ke"), 0.0) for x in matching_sorted[:out_qty]}
+    remaining_matching = [x for x in matching_sorted if safe_float(x.get("Pallet Ke"), 0.0) not in pallets_to_remove]
+    max_sisa_pallet_ke = max((safe_float(x.get("Pallet Ke"), 0.0) for x in remaining_matching), default=None)
+
+    target_ids = {id(x) for x in matching_slots}
+    updated_baris = []
+    for slot in sorted(baris_records, key=lambda x: safe_float(x.get("Pallet Ke"), 0.0)):
+        if id(slot) in target_ids:
+            p_ke = safe_float(slot.get("Pallet Ke"), 0.0)
+            if p_ke in pallets_to_remove:
+                continue
+            if max_sisa_pallet_ke is not None and p_ke == max_sisa_pallet_ke:
+                slot["Keterangan"] = format_ket_detail(sisa_d, sisa_ec)
+            else:
+                ket_old = core.clean_str(slot.get("Keterangan")).lower()
+                if "pecahan" in ket_old or "eceran" in ket_old:
+                    slot["Keterangan"] = ""
+        updated_baris.append(slot)
+
+    final_baris_asal = reindex_baris_dan_bayangan(updated_baris, k_asal, b_asal)
+
+    # Susun palet baru yang masuk ke Staging S-1 (Kolom = 'S', Baris = 1)
+    work_staging = copy.deepcopy(fresh_staging)
+    staging_s1 = [
+        d for d in work_staging
+        if safe_int(d.get("Baris")) == 1 and core.clean_str(d.get("Part Number")) != ""
+    ]
+    staging_lain = [d for d in work_staging if safe_int(d.get("Baris")) != 1]
+
+    new_staging_items = []
+    for _ in range(int(turun_p)):
+        new_staging_items.append({
+            "Kolom": "S",
+            "Baris": 1.0,
+            "Pallet Ke": 0.0,
+            "Part Number": part_clean,
+            "Lot Number": lot_clean,
+            "Nama Produk": core.clean_str(nama_item),
+            "Keterangan": "",
+            "Catatan": catatan_staging,
+            "Approval QC": "",
+            "Jadwal Kirim": "",
+            "Target Penerima": "",
+            "Status": "Staging",
+        })
+
+    if turun_d > 0 or turun_ec > 0:
+        new_staging_items.append({
+            "Kolom": "S",
+            "Baris": 1.0,
+            "Pallet Ke": 0.0,
+            "Part Number": part_clean,
+            "Lot Number": lot_clean,
+            "Nama Produk": core.clean_str(nama_item),
+            "Keterangan": format_ket_detail(turun_d, turun_ec),
+            "Catatan": catatan_staging,
+            "Approval QC": "",
+            "Jadwal Kirim": "",
+            "Target Penerima": "",
+            "Status": "Staging",
+        })
+
+    staging_s1_sorted = sorted(staging_s1, key=lambda x: safe_float(x.get("Pallet Ke"), 0.0))
+    final_staging_s1 = reindex_baris_dan_bayangan(staging_s1_sorted + new_staging_items, "S", 1)
+
+    save_kolom_sb(sb, k_asal, lain_asal + final_baris_asal, expected_ver=ver_asal)
+    save_kolom_sb(sb, "S", staging_lain + final_staging_s1, expected_ver=ver_staging)
+
+    return {
+        k_asal: copy.deepcopy(fresh_asal),
+        "S": copy.deepcopy(fresh_staging),
+    }
 
 
 def pindah_slide(tujuan):
@@ -93,8 +431,8 @@ core.render_header_dan_undo(
     app_title="Outbound Racking HDI",
     accent_color="#2563EB",
     prefix_app=PREFIX_APP,
-    mode_badge="  |  <span style='color:#2563EB;font-weight:bold;'>📤 OUTBOUND</span>",
-    reset_keys=['pilih_kolom', 'pilih_baris', 'item', 'pilih_part', 'pilih_lot', 'pilih_catatan_rak', 'max_pallet', 'max_dus']
+    mode_badge="  |  <span style='color:#2563EB;font-weight:bold;'>📤 OUTBOUND</span>",
+    reset_keys=['pilih_kolom', 'pilih_baris', 'item', 'pilih_part', 'pilih_lot', 'pilih_catatan_rak', 'max_pallet', 'max_dus', 'max_eceran']
 )
 core.render_progress_bar(st.session_state.slide, "STAGING")
 
@@ -123,7 +461,10 @@ if st.session_state.slide == 1:
     kolom_berisi = set()
     if not df_all.empty and 'Kolom' in df_all.columns and 'Baris' in df_all.columns:
         df_all['Baris_Int'] = pd.to_numeric(df_all['Baris'], errors='coerce').fillna(0).astype(int)
-        df_bar = df_all[df_all['Baris_Int'] == int(baris_input)]
+        df_bar = df_all[
+            (df_all['Baris_Int'] == int(baris_input)) &
+            (df_all['Part Number'].apply(core.clean_str) != "")
+        ]
         if not df_bar.empty:
             kolom_berisi = set(df_bar['Kolom'].apply(core.clean_str).str.upper().unique())
 
@@ -133,15 +474,24 @@ if st.session_state.slide == 1:
         for j in range(2):
             if i + j < len(KOLOM_RAK):
                 kol = KOLOM_RAK[i + j]
+                rak_ada = is_rack_exist(kol, int(baris_input))
                 ada_isi = kol in kolom_berisi
-                ikon = "📦" if ada_isi else "⚪"
-                ket_isi = f"Rak {kol}-{int(baris_input)}" if ada_isi else "Kosong"
                 with cols[j]:
-                    if st.button(f"{ikon} KOLOM {kol} ({ket_isi})", key=f"kol_btn_{kol}", use_container_width=True):
-                        st.session_state.pilih_baris = int(baris_input)
-                        st.session_state.pilih_kolom = kol
-                        pindah_slide(2)
-                        st.rerun()
+                    if not rak_ada:
+                        st.button(
+                            f"🚫 KOLOM {kol} (Tidak Tersedia)",
+                            key=f"kol_btn_{kol}",
+                            disabled=True,
+                            use_container_width=True
+                        )
+                    else:
+                        ikon = "📦" if ada_isi else "⚪"
+                        ket_isi = f"Rak {kol}-{int(baris_input)}" if ada_isi else "Kosong"
+                        if st.button(f"{ikon} KOLOM {kol} ({ket_isi})", key=f"kol_btn_{kol}", use_container_width=True):
+                            st.session_state.pilih_baris = int(baris_input)
+                            st.session_state.pilih_kolom = kol
+                            pindah_slide(2)
+                            st.rerun()
 
 # ==========================================================
 # SLIDE 2: PILIH NAMA PRODUK & NOMOR LOT DI RAK TERPILIH
@@ -169,11 +519,16 @@ elif st.session_state.slide == 2:
 
         df_rak = df_all[
             (df_all['Kolom'].apply(core.clean_str).str.upper() == kol_aktif) &
-            (df_all['Baris_Int'] == bar_aktif)
+            (df_all['Baris_Int'] == bar_aktif) &
+            (df_all['Part Number'].apply(core.clean_str) != "")
         ].copy()
 
         if not df_rak.empty:
-            df_rak['Group_Key'] = df_rak['Nama Produk'].apply(core.clean_str) + "||" + df_rak['Lot Number'].apply(core.clean_str)
+            df_rak['Group_Key'] = (
+                df_rak['Part Number'].apply(core.clean_str).str.upper() + "||" +
+                df_rak['Lot Number'].apply(core.clean_str) + "||" +
+                df_rak['Catatan_Clean']
+            )
             for _, grp in df_rak.groupby('Group_Key'):
                 nama_prod = core.clean_str(grp.iloc[0]['Nama Produk'])
                 lot_num = core.clean_str(grp.iloc[0]['Lot Number'])
@@ -183,7 +538,8 @@ elif st.session_state.slide == 2:
 
                 is_pec_mask = grp['Keterangan'].apply(core.clean_str).str.contains('Pecahan|Eceran', case=False, na=False)
                 jml_utuh = int((~is_pec_mask).sum())
-                jml_pec = sum(core.parse_keterangan(k)[0] for k in grp.loc[is_pec_mask, 'Keterangan'])
+                jml_pec = sum(parse_ket_detail(k)[0] for k in grp.loc[is_pec_mask, 'Keterangan'])
+                jml_ec = sum(parse_ket_detail(k)[1] for k in grp.loc[is_pec_mask, 'Keterangan'])
                 min_pos = grp['Pallet_Ke_Num'].min()
 
                 daftar_lot_rak.append({
@@ -193,6 +549,7 @@ elif st.session_state.slide == 2:
                     'Catatan': catatan_rak,
                     'Pallet': jml_utuh,
                     'Dus': jml_pec,
+                    'Eceran': jml_ec,
                     'Satuan': satuan_str,
                     'MinPos': min_pos
                 })
@@ -203,10 +560,11 @@ elif st.session_state.slide == 2:
         daftar_lot_rak = sorted(daftar_lot_rak, key=lambda x: x['MinPos'])
         for idx, item_rak in enumerate(daftar_lot_rak):
             teks_pec = f", {item_rak['Dus']} {item_rak['Satuan']}" if item_rak['Dus'] > 0 else ""
+            teks_ec = f", {item_rak['Eceran']} pcs" if item_rak['Eceran'] > 0 else ""
             catatan_txt = f"\n🔖 Catatan Rak: {item_rak['Catatan']}" if item_rak['Catatan'] else ""
             btn_label = (
                 f"☑️ {item_rak['Nama Produk']}\n"
-                f"🏷️ Lot: {item_rak['Lot Number']}  |  Stok: {item_rak['Pallet']} Pallet{teks_pec}{catatan_txt}"
+                f"🏷️ Lot: {item_rak['Lot Number']}  |  Stok: {item_rak['Pallet']} Pallet{teks_pec}{teks_ec}{catatan_txt}"
             )
             if st.button(btn_label, key=f"sel_prod_lot_{idx}", use_container_width=True):
                 st.session_state.item = item_rak['Nama Produk']
@@ -215,6 +573,7 @@ elif st.session_state.slide == 2:
                 st.session_state.pilih_catatan_rak = item_rak['Catatan']
                 st.session_state.max_pallet = item_rak['Pallet']
                 st.session_state.max_dus = item_rak['Dus']
+                st.session_state.max_eceran = item_rak['Eceran']
                 pindah_slide(3)
                 st.rerun()
 
@@ -229,31 +588,52 @@ elif st.session_state.slide == 3:
     k_pilih = st.session_state.pilih_kolom
     b_pilih = int(st.session_state.pilih_baris)
     lot_pilih = st.session_state.pilih_lot
+    part_pilih = core.clean_str(st.session_state.pilih_part).upper()
     init_p = int(st.session_state.max_pallet or 0)
     init_d = int(st.session_state.max_dus or 0)
+    init_e = int(st.session_state.max_eceran or 0)
     catatan_rak_lama = st.session_state.pilih_catatan_rak or ""
 
-    row_m = df_master[df_master['Nama Barang'] == st.session_state.item]
-    total_pcs_pallet = int(row_m.iloc[0]['Total_Pcs_Pallet']) if not row_m.empty and int(row_m.iloc[0]['Total_Pcs_Pallet']) > 0 else 1
-    pcs_per_box = int(row_m.iloc[0]['Pcs_Per_Box']) if not row_m.empty and int(row_m.iloc[0]['Pcs_Per_Box']) > 0 else 1
-    pcs_per_sac = int(row_m.iloc[0]['Pcs_Per_Sac']) if not row_m.empty and int(row_m.iloc[0]['Pcs_Per_Sac']) > 0 else 1
+    row_m = pd.DataFrame()
+    if not df_master.empty:
+        if 'Part Number' in df_master.columns and part_pilih:
+            row_m = df_master[df_master['Part Number'].apply(core.clean_str).str.upper() == part_pilih]
+        if row_m.empty and 'Nama Barang' in df_master.columns:
+            row_m = df_master[df_master['Nama Barang'].apply(core.clean_str) == core.clean_str(st.session_state.item)]
 
-    satuan = core.get_satuan_kemasan(st.session_state.pilih_part)
-    pcs_per_pecahan = pcs_per_sac if satuan == "Sak" else pcs_per_box
+    total_pcs_pallet = safe_int(row_m.iloc[0].get('Total_Pcs_Pallet'), 0) if not row_m.empty else 0
+    if total_pcs_pallet <= 0 and not row_m.empty:
+        total_pcs_pallet = safe_int(row_m.iloc[0].get('Isi 1 Pallet (pcs)'), 1)
+    total_pcs_pallet = max(1, total_pcs_pallet)
+
+    pcs_per_box = safe_int(row_m.iloc[0].get('Pcs_Per_Box'), 0) if not row_m.empty else 0
+    if pcs_per_box <= 0 and not row_m.empty:
+        pcs_per_box = safe_int(row_m.iloc[0].get('Box / Pallet'), 1)
+    pcs_per_box = max(1, pcs_per_box)
+
+    pcs_per_sac = safe_int(row_m.iloc[0].get('Pcs_Per_Sac'), 0) if not row_m.empty else 0
+    if pcs_per_sac <= 0 and not row_m.empty:
+        pcs_per_sac = safe_int(row_m.iloc[0].get('Sac / Pallet'), 1)
+    pcs_per_sac = max(1, pcs_per_sac)
+
+    satuan = core.get_satuan_kemasan(part_pilih)
+    pcs_per_pecahan = pcs_per_sac if satuan.lower() == "sak" else pcs_per_box
     pecahan_per_pallet = max(1, total_pcs_pallet // pcs_per_pecahan) if pcs_per_pecahan > 0 else 1
-    total_pcs_init = (init_p * total_pcs_pallet) + (init_d * pcs_per_pecahan)
+    total_pcs_init = (init_p * total_pcs_pallet) + (init_d * pcs_per_pecahan) + init_e
 
     st.markdown("### 3. Jumlah Outbound Barang")
     with st.container(border=True):
         st.markdown(core.format_nama_warna_bold(st.session_state.item))
         st.markdown(f"**Lokasi Rak:** `{k_pilih}-{b_pilih}`  |  **Lot:** `{lot_pilih}`")
-        st.info(f"📦 **Stok Tercatat di Rak {k_pilih}-{b_pilih}:** **{init_p} Pallet**, **{init_d} {satuan}** ({total_pcs_init:,} Pcs)")
+        info_ec = f", **{init_e} pcs**" if init_e > 0 else ""
+        st.info(f"📦 **Stok Tercatat di Rak {k_pilih}-{b_pilih}:** **{init_p} Pallet**, **{init_d} {satuan}**{info_ec} ({total_pcs_init:,} Pcs)")
 
     st.markdown("**Berapa yang Dikeluarkan dari Rak?**")
 
     teks_semua_pec = f", {init_d} {satuan}" if init_d > 0 else ""
+    teks_semua_ec = f", {init_e} pcs" if init_e > 0 else ""
     turun_semua = st.checkbox(
-        f"☑️ Keluarkan Semua ({init_p} Pallet{teks_semua_pec})",
+        f"☑️ Keluarkan Semua ({init_p} Pallet{teks_semua_pec}{teks_semua_ec})",
         value=False,
         key=f"chk_turun_all_{k_pilih}_{b_pilih}_{lot_pilih}"
     )
@@ -261,6 +641,7 @@ elif st.session_state.slide == 3:
     if turun_semua:
         turun_p = init_p
         turun_d = init_d
+        turun_e = init_e
         c_t1, c_t2 = st.columns(2)
         with c_t1:
             st.number_input(
@@ -275,6 +656,7 @@ elif st.session_state.slide == 3:
     else:
         default_turun_p = 1 if init_p > 0 else 0
         default_turun_d = init_d if init_p == 0 else 0
+        turun_e = init_e if (init_p == 0 and init_d == 0) else 0
 
         c_t1, c_t2 = st.columns(2)
         with c_t1:
@@ -289,17 +671,19 @@ elif st.session_state.slide == 3:
                 value=default_turun_d, key=f"tr_d_{k_pilih}_{b_pilih}_{lot_pilih}"
             )
 
-    pcs_turun_input = (turun_p * total_pcs_pallet) + (turun_d * pcs_per_pecahan)
+    pcs_turun_input = (turun_p * total_pcs_pallet) + (turun_d * pcs_per_pecahan) + turun_e
     pcs_sisa_hitung = max(0, total_pcs_init - pcs_turun_input)
     sisa_p_hitung = pcs_sisa_hitung // total_pcs_pallet if total_pcs_pallet > 0 else max(0, init_p - turun_p)
     sisa_pcs_rem = pcs_sisa_hitung % total_pcs_pallet if total_pcs_pallet > 0 else 0
     sisa_d_hitung = sisa_pcs_rem // pcs_per_pecahan if pcs_per_pecahan > 0 else max(0, init_d - turun_d)
+    sisa_e_hitung = sisa_pcs_rem % pcs_per_pecahan if pcs_per_pecahan > 0 else max(0, init_e - turun_e)
 
+    sisa_ec_txt = f", {sisa_e_hitung} pcs" if sisa_e_hitung > 0 else ""
     st.markdown(f"""
         <div class="cek-fisik-box">
             <div style="font-size: 13px; opacity: 0.85;">👀 <strong>CEK FISIK LORONG RAK {k_pilih}-{b_pilih}:</strong></div>
             <div style="font-size: 20px; font-weight: bold; margin-top: 4px;">
-                Sisa di rak harus tinggal: <u>{sisa_p_hitung} Pallet, {sisa_d_hitung} {satuan}</u>
+                Sisa di rak harus tinggal: <u>{sisa_p_hitung} Pallet, {sisa_d_hitung} {satuan}{sisa_ec_txt}</u>
             </div>
             <div style="font-size: 12px; opacity: 0.8; margin-top: 2px;">
                 ({pcs_sisa_hitung:,} Pcs) — Pastikan sisa palet di dalam lorong sesuai!
@@ -321,14 +705,26 @@ elif st.session_state.slide == 3:
                 f"Sisa Pecahan Aktual ({satuan})", min_value=0, max_value=max_sisa_d_kor, step=1,
                 value=int(sisa_d_hitung), key=f"kor_st_d_{k_pilih}_{b_pilih}_{lot_pilih}_{turun_p}_{turun_d}"
             )
+        if init_e > 0 or sisa_e_hitung > 0:
+            sisa_eceran_final = st.number_input(
+                "Sisa Eceran Aktual (Pcs)", min_value=0, max_value=max(init_e, pcs_per_pecahan), step=1,
+                value=int(sisa_e_hitung), key=f"kor_st_e_{k_pilih}_{b_pilih}_{lot_pilih}_{turun_p}_{turun_d}"
+            )
+        else:
+            sisa_eceran_final = 0
 
-    total_pcs_final = (sisa_pallet_final * total_pcs_pallet) + (sisa_dus_final * pcs_per_pecahan)
+    total_pcs_final = (sisa_pallet_final * total_pcs_pallet) + (sisa_dus_final * pcs_per_pecahan) + sisa_eceran_final
     selisih_pcs_total = total_pcs_init - total_pcs_final
     turun_pallet_eq = selisih_pcs_total // total_pcs_pallet if total_pcs_pallet > 0 else 0
     sisa_pcs_temp = selisih_pcs_total % total_pcs_pallet if total_pcs_pallet > 0 else selisih_pcs_total
     turun_dus_eq = sisa_pcs_temp // pcs_per_pecahan if pcs_per_pecahan > 0 else 0
+    turun_ec_eq = sisa_pcs_temp % pcs_per_pecahan if pcs_per_pecahan > 0 else 0
 
-    ada_koreksi_fisik = (sisa_pallet_final != sisa_p_hitung) or (sisa_dus_final != sisa_d_hitung)
+    ada_koreksi_fisik = (
+        (sisa_pallet_final != sisa_p_hitung)
+        or (sisa_dus_final != sisa_d_hitung)
+        or (sisa_eceran_final != sisa_e_hitung)
+    )
     if ada_koreksi_fisik and selisih_pcs_total > 0:
         st.warning(
             f"⚠️ **Koreksi Sisa Aktif:** Tercatat keluar **{turun_pallet_eq} Pallet, {turun_dus_eq} {satuan}** "
@@ -339,28 +735,35 @@ elif st.session_state.slide == 3:
     elif selisih_pcs_total <= 0:
         st.warning("⚠️ Masukkan minimal 1 Pallet atau Pecahan yang dikeluarkan.")
 
-    catatan_operator = st.text_input("📝 CATATAN (Opsional)", placeholder="Cth: Muat DO / Kirim Customer")
+    catatan_operator = st.text_input(
+        "📝 CATATAN (Opsional)",
+        placeholder="Cth: Muat DO / Kirim Customer",
+        key=f"cat_op_{k_pilih}_{b_pilih}_{lot_pilih}"
+    )
     st.write("")
 
     if selisih_pcs_total > 0 and pcs_turun_input <= total_pcs_init:
         if st.button("📤 KONFIRMASI OUTBOUND", type="primary", use_container_width=True):
-            with st.spinner("Menyimpan transaksi outbound..."):
-                doc_ref_asal = core.db.collection(core.NAMA_DATABASE).document(f"Kolom_{k_pilih}")
-                doc_ref_staging = core.db.collection(core.NAMA_DATABASE).document("Kolom_S")
-                transaction = core.db.transaction()
-
+            with st.spinner("Menyimpan transaksi outbound ke Supabase..."):
                 catatan_staging = f"Dari Rak {k_pilih}-{b_pilih} | Op: {st.session_state.operator}"
                 if catatan_operator.strip():
                     catatan_staging += f" | {catatan_operator.strip()}"
 
                 try:
-                    backup_dict = core.proses_turun_ke_staging(
-                        transaction, doc_ref_asal, doc_ref_staging,
-                        k_pilih, b_pilih, lot_pilih,
-                        st.session_state.pilih_part, st.session_state.item,
-                        init_p, init_d, sisa_pallet_final, sisa_dus_final,
-                        turun_pallet_eq, turun_dus_eq, satuan,
-                        catatan_rak_lama, catatan_staging
+                    backup_dict = proses_turun_ke_staging_supabase(
+                        k_asal=k_pilih,
+                        b_asal=b_pilih,
+                        lot_target=lot_pilih,
+                        part_target=part_pilih,
+                        nama_item=st.session_state.item,
+                        sisa_p=sisa_pallet_final,
+                        sisa_d=sisa_dus_final,
+                        sisa_ec=sisa_eceran_final,
+                        turun_p=turun_pallet_eq,
+                        turun_d=turun_dus_eq,
+                        turun_ec=turun_ec_eq,
+                        catatan_rak_lama=catatan_rak_lama,
+                        catatan_staging=catatan_staging,
                     )
 
                     teks_keterangan = (
@@ -375,7 +778,7 @@ elif st.session_state.slide == 3:
 
                     core.catat_log_mutasi(
                         "TURUN KE STAGING (S-1)", f"{k_pilih}-{b_pilih} -> S-1", b_pilih,
-                        st.session_state.item, st.session_state.pilih_part, lot_pilih,
+                        st.session_state.item, part_pilih, lot_pilih,
                         turun_pallet_eq, turun_dus_eq, selisih_pcs_total, teks_keterangan
                     )
 
@@ -400,7 +803,7 @@ elif st.session_state.slide == 3:
                     core.simpan_undo_firestore(PREFIX_APP, st.session_state.operator, backup_dict, msg_sukses, mode_label="OUTBOUND")
 
                     st.toast(msg_sukses, icon="✅")
-                    for k in ['pilih_kolom', 'pilih_baris', 'item', 'pilih_part', 'pilih_lot', 'pilih_catatan_rak', 'max_pallet', 'max_dus']:
+                    for k in ['pilih_kolom', 'pilih_baris', 'item', 'pilih_part', 'pilih_lot', 'pilih_catatan_rak', 'max_pallet', 'max_dus', 'max_eceran']:
                         st.session_state[k] = None
                     pindah_slide(1)
                     st.rerun()
