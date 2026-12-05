@@ -1,4 +1,6 @@
+# RQC.py
 import importlib
+import inspect
 import io
 import re
 import pandas as pd
@@ -52,6 +54,69 @@ def parse_default_selected_pool(peruntukan_saved: str, all_pool_list: list) -> l
     return matched if matched else list(all_pool_list)
 
 
+def muat_df_jadwal_pengiriman() -> pd.DataFrame:
+    if not hasattr(core, "get_jadwal_pengiriman"):
+        return pd.DataFrame()
+    try:
+        raw_j = core.get_jadwal_pengiriman()
+        if isinstance(raw_j, pd.DataFrame):
+            df_j = raw_j.copy()
+        elif raw_j:
+            df_j = pd.DataFrame(raw_j)
+        else:
+            return pd.DataFrame()
+        if df_j.empty:
+            return df_j
+        for col_s in ["Jadwal Kirim", "Target Penerima", "Part Number", "Nama Produk", "Status"]:
+            if col_s in df_j.columns:
+                df_j[col_s] = df_j[col_s].apply(core.clean_str)
+        if "Part Number" in df_j.columns:
+            df_j["Part Number"] = df_j["Part Number"].str.upper()
+        return df_j
+    except Exception:
+        return pd.DataFrame()
+
+
+def sinkronkan_status_qc_ke_jadwal_db(jk_aktif: str, cust_aktif: str, part_number: str, status_qc_baru: str, catatan_qc: str = ""):
+    """Memperbarui status QC pada baris jadwal_pengiriman agar dashboard PPIC ter-update."""
+    fn_stat = getattr(core, "update_status_jadwal_pengiriman", None)
+    if not callable(fn_stat):
+        return
+    try:
+        df_j = muat_df_jadwal_pengiriman()
+        if df_j.empty or "Jadwal Kirim" not in df_j.columns or "Target Penerima" not in df_j.columns:
+            return
+
+        mask = (
+            (df_j["Jadwal Kirim"] == core.clean_str(jk_aktif)) &
+            (df_j["Target Penerima"] == core.clean_str(cust_aktif))
+        )
+        if part_number and "Part Number" in df_j.columns:
+            mask = mask & (df_j["Part Number"] == core.clean_str(part_number).upper())
+
+        sub_j = df_j[mask]
+        if sub_j.empty:
+            return
+
+        sig = inspect.signature(fn_stat)
+        params = sig.parameters
+        for _, rj in sub_j.iterrows():
+            j_id = rj.get("id") or rj.get("ID") or rj.get("jadwal_id")
+            if j_id is None:
+                continue
+            if "catatan" in params:
+                fn_stat(j_id, status_qc_baru, catatan=catatan_qc)
+            elif "keterangan" in params:
+                fn_stat(j_id, status_qc_baru, keterangan=catatan_qc)
+            else:
+                fn_stat(j_id, status_qc_baru)
+
+        if hasattr(core.get_jadwal_pengiriman, "clear"):
+            core.get_jadwal_pengiriman.clear()
+    except Exception:
+        pass
+
+
 # ==========================================================
 # INISIALISASI SESSION STATE
 # ==========================================================
@@ -72,6 +137,8 @@ def reset_qc_cache():
     st.session_state.qc_cache_data = None
     core.get_all_racking_data.clear()
     core.get_qc_approval_map.clear()
+    if hasattr(core, "get_jadwal_pengiriman") and hasattr(core.get_jadwal_pengiriman, "clear"):
+        core.get_jadwal_pengiriman.clear()
 
 
 # ==========================================================
@@ -122,7 +189,7 @@ with st.container(border=True):
     h_c1, h_c2 = st.columns([3, 1])
     with h_c1:
         st.markdown(
-            f"**🔬 Release & Approval QC**  |  "
+            f"**🔬 Release & Approval QC**  |  "
             f"Petugas: <span style='color:#2563EB;font-weight:bold;'>{core.escape_html(st.session_state.operator or '')}</span>",
             unsafe_allow_html=True
         )
@@ -137,6 +204,7 @@ if st.session_state.qc_cache_data is None:
         st.session_state.qc_cache_data = core.get_all_racking_data() or []
 
 semua_data = st.session_state.qc_cache_data
+df_jadwal_ppic = muat_df_jadwal_pengiriman()
 df_all = pd.DataFrame(semua_data) if semua_data else pd.DataFrame()
 
 if not df_all.empty:
@@ -183,6 +251,11 @@ if st.session_state.slide == 1:
         )
 
         df_by_jadwal = df_plotted[df_plotted["Jadwal Kirim"] == pilih_jadwal].copy()
+        df_j_by_jk = (
+            df_jadwal_ppic[df_jadwal_ppic["Jadwal Kirim"] == pilih_jadwal].copy()
+            if (not df_jadwal_ppic.empty and "Jadwal Kirim" in df_jadwal_ppic.columns)
+            else pd.DataFrame()
+        )
 
         cust_cards = []
         for cust_name, grp_c in df_by_jadwal.groupby("Target Penerima"):
@@ -192,6 +265,16 @@ if st.session_state.slide == 1:
             pend_cnt = max(0, tot_slot - app_cnt - skip_cnt)
             jml_item = grp_c["Part Number"].nunique() if "Part Number" in grp_c.columns else grp_c["Nama Produk"].nunique()
             jml_lot = grp_c["Lot Number"].nunique() if "Lot Number" in grp_c.columns else 0
+
+            target_ppic_info = ""
+            if not df_j_by_jk.empty and "Target Penerima" in df_j_by_jk.columns:
+                sub_jc = df_j_by_jk[df_j_by_jk["Target Penerima"] == cust_name]
+                if not sub_jc.empty:
+                    tgt_p = int(pd.to_numeric(sub_jc.get("Qty_Pallet", sub_jc.get("qty_pallet", 0)), errors="coerce").fillna(0).sum())
+                    tgt_d = int(pd.to_numeric(sub_jc.get("Qty_Pecahan", sub_jc.get("qty_pecahan", 0)), errors="coerce").fillna(0).sum())
+                    pec_t = f" + {tgt_d} Pecahan" if tgt_d > 0 else ""
+                    target_ppic_info = f"🎯 Target PPIC: **{tgt_p} Palet{pec_t}**  |  "
+
             cust_cards.append({
                 "Customer": cust_name,
                 "Item": jml_item,
@@ -199,7 +282,8 @@ if st.session_state.slide == 1:
                 "Total_Slot": tot_slot,
                 "Approved": app_cnt,
                 "Skipped": skip_cnt,
-                "Pending": pend_cnt
+                "Pending": pend_cnt,
+                "Target_PPIC_Info": target_ppic_info,
             })
 
         st.markdown(f"**Daftar Pengiriman Tanggal `{pilih_jadwal}` ({len(cust_cards)} Customer / Pool):**")
@@ -220,7 +304,8 @@ if st.session_state.slide == 1:
                     unsafe_allow_html=True
                 )
                 st.caption(
-                    f"📦 **{cc['Item']} Jenis Item** ({cc['Lot']} Lot)  |  "
+                    f"{cc['Target_PPIC_Info']}"
+                    f"📦 **{cc['Item']} Jenis Item** ({cc['Lot']} Lot)  |  "
                     f"Total Plot: **{cc['Total_Slot']} Palet/Slot** "
                     f"(✅ {cc['Approved']} Approved • ⏳ {cc['Pending']} Pending • ⏭️ {cc['Skipped']} Skipped)"
                 )
@@ -330,6 +415,7 @@ elif st.session_state.slide == 2:
                     else:
                         with st.spinner("Menyimpan Approval QC untuk seluruh lot pending..."):
                             ringkas_tele = []
+                            pn_approved_set = set()
                             for _, rp in df_pending_only.iterrows():
                                 core.update_qc_slot_terplot(
                                     jk_aktif, cust_aktif,
@@ -338,6 +424,7 @@ elif st.session_state.slide == 2:
                                     catatan_qc=cat_massal,
                                     peruntukan_qc=peruntukan_massal_str
                                 )
+                                pn_approved_set.add(rp["Part Number"])
                                 pec_t = f" + {rp['Pecahan']} {rp['Satuan']}" if rp["Pecahan"] > 0 else ""
                                 ket_lg = f"Customer: {cust_aktif} ({jk_aktif}) | QC: {st.session_state.operator} | Rak: {rp['Lokasi']}"
                                 if peruntukan_massal_str:
@@ -353,6 +440,11 @@ elif st.session_state.slide == 2:
                                 ringkas_tele.append(
                                     f"• <code>{core.escape_html(rp['Lot Number'])}</code> — {core.escape_html(rp['Nama Produk'])} "
                                     f"({rp['Pallet']}P{pec_t} | Rak {core.escape_html(rp['Lokasi'])}){tag_u_tele}"
+                                )
+
+                            for pn_ap in pn_approved_set:
+                                sinkronkan_status_qc_ke_jadwal_db(
+                                    jk_aktif, cust_aktif, pn_ap, "QC_APPROVED", cat_massal.strip()
                                 )
 
                             pesan_tele = (
@@ -394,12 +486,12 @@ elif st.session_state.slide == 2:
 
                 st.markdown(
                     f"<div style='display:flex;justify-content:space-between;align-items:center;'>"
-                    f"<span style='font-size:18px;font-weight:bold;'>#{idx+1}  🏷️ Lot: <code>{lot_now}</code></span>"
+                    f"<span style='font-size:18px;font-weight:bold;'>#{idx+1}  🏷️ Lot: <code>{lot_now}</code></span>"
                     f"{badge_html}</div>",
                     unsafe_allow_html=True
                 )
                 st.markdown(f"📦 **{core.format_nama_warna_bold(nama_now)}** (`{pn_now}`)", unsafe_allow_html=True)
-                st.markdown(f"📊 **Qty Plot:** {r['Pallet']} Palet{pec_txt}  |  📍 **Lokasi Rak:** `{r['Lokasi']}`")
+                st.markdown(f"📊 **Qty Plot:** {r['Pallet']} Palet{pec_txt}  |  📍 **Lokasi Rak:** `{r['Lokasi']}`")
 
                 if r["Peruntukan_QC"]:
                     st.markdown(f"🎯 **Peruntukan Terpilih:** `{r['Peruntukan_QC']}`")
@@ -451,6 +543,9 @@ elif st.session_state.slide == 2:
                                     catatan_qc=cat_clean_app,
                                     peruntukan_qc=peruntukan_lot_str
                                 )
+                                sinkronkan_status_qc_ke_jadwal_db(
+                                    jk_aktif, cust_aktif, pn_now, "QC_APPROVED", cat_clean_app
+                                )
                                 ket_log = f"Customer: {cust_aktif} ({jk_aktif}) | QC: {st.session_state.operator} | Rak: {r['Lokasi']}"
                                 if peruntukan_lot_str:
                                     ket_log += f" | Untuk: {peruntukan_lot_str}"
@@ -496,6 +591,15 @@ elif st.session_state.slide == 2:
                                 )
                                 sub_res = core.auto_substitusi_fifo_skip(
                                     jk_aktif, cust_aktif, pn_now, lot_now, alasan_skip=alasan_skip_clean
+                                )
+
+                                status_jadwal_skip = (
+                                    "QC_SHORTAGE"
+                                    if (sub_res["kurang_utuh"] > 0 or sub_res["kurang_pecahan"] > 0)
+                                    else "QC_SUBSTITUTED"
+                                )
+                                sinkronkan_status_qc_ke_jadwal_db(
+                                    jk_aktif, cust_aktif, pn_now, status_jadwal_skip, alasan_skip_clean
                                 )
 
                                 ket_log = (
@@ -561,6 +665,9 @@ elif st.session_state.slide == 2:
                             core.update_qc_slot_terplot(
                                 jk_aktif, cust_aktif, pn_now, lot_now,
                                 "PENDING", st.session_state.operator, "", ""
+                            )
+                            sinkronkan_status_qc_ke_jadwal_db(
+                                jk_aktif, cust_aktif, pn_now, "PLOTTED", ""
                             )
                             reset_qc_cache()
                             st.toast(f"Status QC Lot {lot_now} direset.", icon="🔄")
