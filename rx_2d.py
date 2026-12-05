@@ -24,6 +24,7 @@ st.set_page_config(
 DEFAULT_SESSION_STATE = {
     'kolom_versions': {},
     'undo_dict': {},
+    'undo_jadwal_ops': [],
     'action_msg': "",
     'action_status': None,
     'log_loaded_records': [],
@@ -44,6 +45,7 @@ for k_st, v_st in DEFAULT_SESSION_STATE.items():
 NAMA_TABEL = 'uji_coba_rak'
 TBL_STOK_RAK = 'uji_coba_rak'
 TBL_LOG_MUTASI = 'log_mutasi_rak'
+TBL_JADWAL_PENGIRIMAN = 'jadwal_pengiriman'
 KOLOM_RACKING_AG = ['A', 'B', 'C', 'D', 'E', 'F', 'G']
 
 @st.cache_resource
@@ -247,6 +249,147 @@ def save_kolom_to_supabase(kolom_id: str, records_list: list, expected_version: 
 
     converted = [db_row_to_app_dict(r) for r in payload]
     st.session_state['kolom_versions'][kol] = _extract_max_updated_at(converted)
+
+# ----------------------------------------------------------
+# HELPER TABEL JADWAL PENGIRIMAN (SINKRONISASI PPIC / RQC / LTOUT2)
+# ----------------------------------------------------------
+@st.cache_data(ttl=120)
+def load_jadwal_pengiriman_from_supabase() -> pd.DataFrame:
+    try:
+        res = (
+            supabase.table(TBL_JADWAL_PENGIRIMAN)
+            .select("*")
+            .order("id", desc=True)
+            .limit(1000)
+            .execute()
+        )
+        rows = res.data or []
+        if not rows:
+            return pd.DataFrame()
+        df_j = pd.DataFrame(rows)
+        rename_map = {
+            'jadwal_kirim': 'Jadwal Kirim',
+            'target_penerima': 'Target Penerima',
+            'part_number': 'Part Number',
+            'nama_produk': 'Nama Produk',
+            'qty_pallet': 'Qty_Pallet',
+            'qty_pecahan': 'Qty_Pecahan',
+            'qty_pcs': 'Qty_Pcs',
+            'realisasi_pallet': 'Realisasi_Pallet',
+            'realisasi_pecahan': 'Realisasi_Pecahan',
+            'realisasi_pcs': 'Realisasi_Pcs',
+            'status': 'Status',
+            'catatan': 'Catatan',
+        }
+        df_j.rename(columns={c: rename_map[c] for c in df_j.columns if c in rename_map}, inplace=True)
+        for col_s in ['Jadwal Kirim', 'Target Penerima', 'Part Number', 'Nama Produk', 'Status', 'Catatan']:
+            if col_s in df_j.columns:
+                df_j[col_s] = df_j[col_s].apply(clean_str)
+        if 'Part Number' in df_j.columns:
+            df_j['Part Number'] = df_j['Part Number'].str.upper()
+        for col_n in ['Qty_Pallet', 'Qty_Pecahan', 'Qty_Pcs', 'Realisasi_Pallet', 'Realisasi_Pecahan', 'Realisasi_Pcs']:
+            if col_n in df_j.columns:
+                df_j[col_n] = pd.to_numeric(df_j[col_n], errors='coerce').fillna(0).astype(int)
+        return df_j
+    except Exception:
+        return pd.DataFrame()
+
+def upsert_jadwal_pengiriman_ppic(
+    jadwal_kirim: str,
+    target_penerima: str,
+    part_number: str,
+    nama_produk: str,
+    qty_pallet: int,
+    qty_pecahan: int,
+    qty_pcs: int,
+    catatan: str = ""
+) -> dict:
+    """Menyimpan atau menambahkan target order ke tabel jadwal_pengiriman. Mengembalikan snapshot undo."""
+    jk = clean_str(jadwal_kirim)
+    tp = clean_str(target_penerima)
+    pn = clean_str(part_number).upper()
+    nm = clean_str(nama_produk)
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    try:
+        res_ex = (
+            supabase.table(TBL_JADWAL_PENGIRIMAN)
+            .select("*")
+            .eq("jadwal_kirim", jk)
+            .eq("target_penerima", tp)
+            .eq("part_number", pn)
+            .execute()
+        )
+        aktif_rows = [
+            r for r in (res_ex.data or [])
+            if clean_str(r.get("status")).upper() not in ["CANCELLED", "BATAL"]
+        ]
+
+        if aktif_rows:
+            row_old = aktif_rows[0]
+            j_id = row_old["id"]
+            new_qp = safe_int(row_old.get("qty_pallet"), 0) + safe_int(qty_pallet, 0)
+            new_qd = safe_int(row_old.get("qty_pecahan"), 0) + safe_int(qty_pecahan, 0)
+            new_qpcs = safe_int(row_old.get("qty_pcs"), 0) + safe_int(qty_pcs, 0)
+            cat_old = clean_str(row_old.get("catatan"))
+            cat_new = f"{cat_old} | {clean_str(catatan)}".strip(" |") if clean_str(catatan) else cat_old
+
+            supabase.table(TBL_JADWAL_PENGIRIMAN).update({
+                "nama_produk": nm or clean_str(row_old.get("nama_produk")),
+                "qty_pallet": new_qp,
+                "qty_pecahan": new_qd,
+                "qty_pcs": new_qpcs,
+                "status": "PLOTTED",
+                "catatan": cat_new,
+                "updated_at": now_iso,
+            }).eq("id", j_id).execute()
+
+            return {"action": "UPDATE", "id": j_id, "prev_row": copy.deepcopy(row_old)}
+        else:
+            ins_payload = {
+                "jadwal_kirim": jk,
+                "target_penerima": tp,
+                "part_number": pn,
+                "nama_produk": nm,
+                "qty_pallet": safe_int(qty_pallet, 0),
+                "qty_pecahan": safe_int(qty_pecahan, 0),
+                "qty_pcs": safe_int(qty_pcs, 0),
+                "realisasi_pallet": 0,
+                "realisasi_pecahan": 0,
+                "realisasi_pcs": 0,
+                "status": "PLOTTED",
+                "catatan": clean_str(catatan),
+                "updated_at": now_iso,
+            }
+            res_ins = supabase.table(TBL_JADWAL_PENGIRIMAN).insert(ins_payload).execute()
+            inserted_id = res_ins.data[0]["id"] if (res_ins.data and "id" in res_ins.data[0]) else None
+            return {"action": "INSERT", "id": inserted_id, "prev_row": None}
+    except Exception as e:
+        st.toast(f"⚠️ Peringatan sinkronisasi jadwal_pengiriman: {e}", icon="⚠️")
+        return {}
+
+def batalkan_jadwal_pengiriman_jika_kosong(jadwal_kirim: str, target_penerima: str, part_number: str):
+    """Menandai CANCELLED pada jadwal_pengiriman jika seluruh slot rak untuk item tersebut sudah dilepas."""
+    jk = clean_str(jadwal_kirim)
+    tp = clean_str(target_penerima)
+    pn = clean_str(part_number).upper()
+    try:
+        rem_res = (
+            supabase.table(TBL_STOK_RAK)
+            .select("id")
+            .eq("jadwal_kirim", jk)
+            .eq("target_penerima", tp)
+            .eq("part_number", pn)
+            .limit(1)
+            .execute()
+        )
+        if not (rem_res.data or []):
+            supabase.table(TBL_JADWAL_PENGIRIMAN).update({
+                "status": "CANCELLED",
+                "updated_at": datetime.now(timezone.utc).isoformat()
+            }).eq("jadwal_kirim", jk).eq("target_penerima", tp).eq("part_number", pn).execute()
+    except Exception:
+        pass
 
 def clear_all_rak_caches():
     """Membersihkan cache session dan cache visualisasi Grid 2D setiap kali ada mutasi."""
@@ -1237,7 +1380,7 @@ mode_tampilan = st.sidebar.radio("Angka di dalam kotak rak mewakili:", [
 # 7. HEADER, NOTIFIKASI UNDO, & MEMUAT DATA UTAMA
 # ==========================================================
 st.title("📦 Visualisasi Grid Gudang & Plotting Outbound")
-st.caption(f"Terhubung ke Supabase: {NAMA_TABEL} (Area Shuttle A - G)")
+st.caption(f"Terhubung ke Supabase: {NAMA_TABEL} & {TBL_JADWAL_PENGIRIMAN} (Area Shuttle A - G)")
 
 if st.session_state['action_status'] in ['DONE', 'DONE_NO_UNDO']:
     st.toast(f"Berhasil: {st.session_state['action_msg']}", icon="✅")
@@ -1252,13 +1395,28 @@ if st.session_state['action_status'] == 'DONE' and st.session_state.get('undo_di
             if st.button("🔙 UNDO AKSI INI", type="primary", use_container_width=True):
                 with st.spinner("Memulihkan data ke kondisi semula..."):
                     snapshot_restore = copy.deepcopy(st.session_state['undo_dict'])
+                    jadwal_ops_restore = copy.deepcopy(st.session_state.get('undo_jadwal_ops', []))
                     pesan_batal = st.session_state['action_msg']
                     kolom_terdampak = []
                     for kol, dat in snapshot_restore.items():
                         save_kolom_to_supabase(kol, dat)
                         kolom_terdampak.append(kol)
+
+                    # Pulihkan jadwal_pengiriman jika transaksi sebelumnya menyentuh jadwal
+                    for j_op in jadwal_ops_restore:
+                        try:
+                            if j_op.get("action") == "INSERT" and j_op.get("id") is not None:
+                                supabase.table(TBL_JADWAL_PENGIRIMAN).delete().eq("id", j_op["id"]).execute()
+                            elif j_op.get("action") == "UPDATE" and j_op.get("id") is not None and j_op.get("prev_row"):
+                                prev_r = copy.deepcopy(j_op["prev_row"])
+                                prev_r.pop("id", None)
+                                supabase.table(TBL_JADWAL_PENGIRIMAN).update(prev_r).eq("id", j_op["id"]).execute()
+                        except Exception:
+                            pass
+
                     clear_all_rak_caches()
                     st.session_state['undo_dict'] = {}
+                    st.session_state['undo_jadwal_ops'] = []
                     st.session_state['action_status'] = 'UNDONE'
                     catat_log_mutasi(
                         "PEMBATALAN (UNDO)", ",".join(kolom_terdampak), "ALL",
@@ -1271,6 +1429,7 @@ if st.session_state['action_status'] == 'DONE' and st.session_state.get('undo_di
         with c_u3:
             if st.button("Tutup & Lanjut", use_container_width=True):
                 st.session_state['undo_dict'] = {}
+                st.session_state['undo_jadwal_ops'] = []
                 st.session_state['action_status'] = None
                 st.rerun()
 
@@ -2228,6 +2387,7 @@ with tab_log:
                                 st.session_state['log_loaded_records'] = []
                                 st.session_state.update({
                                     'undo_dict': {rk_kol: copy.deepcopy(fresh_rev)},
+                                    'undo_jadwal_ops': [],
                                     'action_msg': f"Reversal berhasil di Rak {rk_kol}-{rk_baris} ({rk_nama} Lot {rk_lot})",
                                     'action_status': 'DONE'
                                 })
@@ -2664,7 +2824,7 @@ with tab_plot:
                             elif not alokasi_valid:
                                 st.warning("⚠️ Tidak ada palet/pecahan yang di-plot (semua bernilai 0).")
                             else:
-                                with st.spinner("Menyematkan Jadwal Kirim & Target Penerima Pool ke slot rak..."):
+                                with st.spinner("Menyematkan Jadwal Kirim & Target Penerima Pool ke slot rak & jadwal_pengiriman..."):
                                     try:
                                         kolom_terlibat = sorted({x['Kolom'] for x in alokasi_valid})
                                         fresh_map = {}
@@ -2726,6 +2886,32 @@ with tab_plot:
                                             tot_pl_p = sum(x['Plot_P'] for x in alokasi_valid)
                                             tot_pl_d = sum(x['Plot_D'] for x in alokasi_valid)
                                             tot_pl_pcs = ((tot_pl_p * isi_pallet_master) + (tot_pl_d * pcs_satuan_master)) if isi_pallet_master > 0 else 0
+
+                                            # Target bersih order (tanpa buffer jika buffer diaktifkan)
+                                            target_order_p = max(0, tot_pl_p - (1 if pakai_buffer_1 and tot_pl_p > 1 else 0))
+                                            target_order_d = tot_pl_d
+                                            target_order_pcs = (
+                                                int(qty_plot_pcs)
+                                                if (mode_input_plot.startswith("🔢") and qty_plot_pcs > 0)
+                                                else (((target_order_p * isi_pallet_master) + (target_order_d * pcs_satuan_master)) if isi_pallet_master > 0 else 0)
+                                            )
+                                            cat_jadwal = (
+                                                f"Plot Rak: {tot_pl_p}P"
+                                                + (f"+{tot_pl_d}{satuan_plot}" if tot_pl_d > 0 else "")
+                                                + (" (Termasuk 1P Buffer)" if pakai_buffer_1 else "")
+                                            )
+
+                                            jadwal_undo_op = upsert_jadwal_pengiriman_ppic(
+                                                jadwal_kirim=tgl_kirim_str,
+                                                target_penerima=cust_clean,
+                                                part_number=part_plot_clean,
+                                                nama_produk=pilih_item_plot,
+                                                qty_pallet=target_order_p,
+                                                qty_pecahan=target_order_d,
+                                                qty_pcs=target_order_pcs,
+                                                catatan=cat_jadwal
+                                            )
+
                                             ringkas_lok = ", ".join(
                                                 f"{x['Lokasi']} ({x['Lot']}: {x['Plot_P']}P"
                                                 + (f"+{x['Plot_D']}{satuan_plot}" if x['Plot_D'] > 0 else "")
@@ -2748,6 +2934,7 @@ with tab_plot:
                                             st.session_state['plot_search_ready'] = False
                                             st.session_state.update({
                                                 'undo_dict': copy.deepcopy(fresh_map),
+                                                'undo_jadwal_ops': [jadwal_undo_op] if jadwal_undo_op else [],
                                                 'action_msg': f"Plotting Pool {tot_pl_p}P {tot_pl_d} {satuan_plot} '{pilih_item_plot}' ({cust_clean} | Jadwal {tgl_kirim_str}) tersimpan!",
                                                 'action_status': 'DONE'
                                             })
@@ -2755,9 +2942,35 @@ with tab_plot:
                                     except Exception as e:
                                         st.error(f"❌ Gagal menyimpan plotting: {e}")
 
+        # --- MONITOR PROGRES JADWAL PENGIRIMAN (PPIC -> QC -> STAGING S-1) ---
+        st.divider()
+        st.subheader("📊 Monitor Progres Jadwal Pengiriman (Tabel `jadwal_pengiriman`)")
+        df_jadwal_mon = load_jadwal_pengiriman_from_supabase()
+        if df_jadwal_mon.empty:
+            st.info("Belum ada catatan jadwal pengiriman di tabel `jadwal_pengiriman`.")
+        else:
+            tampil_semua_jadwal = st.checkbox(
+                "Tampilkan juga jadwal berstatus `CANCELLED` / `IN_STAGING`",
+                value=False,
+                key="chk_show_all_jadwal_mon"
+            )
+            df_j_view = df_jadwal_mon.copy()
+            if not tampil_semua_jadwal and "Status" in df_j_view.columns:
+                df_j_view = df_j_view[~df_j_view["Status"].str.upper().isin(["CANCELLED", "BATAL"])]
+
+            cols_j_avail = [
+                c for c in [
+                    "Jadwal Kirim", "Target Penerima", "Part Number", "Nama Produk",
+                    "Qty_Pallet", "Qty_Pecahan", "Qty_Pcs",
+                    "Realisasi_Pallet", "Realisasi_Pecahan", "Realisasi_Pcs",
+                    "Status", "Catatan"
+                ] if c in df_j_view.columns
+            ]
+            st.dataframe(df_j_view[cols_j_avail], hide_index=True, use_container_width=True)
+
         # --- MONITOR & BATALKAN PLOTTING AKTIF ---
         st.divider()
-        st.subheader("📋 Daftar Plotting Aktif di Gudang")
+        st.subheader("📋 Daftar Plotting Aktif di Rak Gudang")
         if st.button("🔄 Muat Daftar Plotting Aktif", key="btn_load_active_plots"):
             all_act = load_all_rak_from_supabase()
             active_rows = []
@@ -2820,20 +3033,29 @@ with tab_plot:
                                     ver_b[k] = st.session_state['kolom_versions'].get(k)
                                     work_b[k] = copy.deepcopy(arr)
 
+                                kombinasi_batal = set()
                                 for _, rc in rows_to_cancel.iterrows():
                                     k_b, b_b = rc['Lokasi'].split("-")[0], safe_int(rc['Lokasi'].split("-")[1])
+                                    pn_b = clean_str(rc['Part Number']).upper()
+                                    jk_b = clean_str(rc['Jadwal Kirim'])
+                                    tp_b = clean_str(rc['Target Penerima'])
+                                    kombinasi_batal.add((jk_b, tp_b, pn_b))
+
                                     for slot in work_b[k_b]:
                                         if (is_same_baris(slot, b_b)
-                                                and clean_str(slot.get('Part Number')).upper() == clean_str(rc['Part Number']).upper()
+                                                and clean_str(slot.get('Part Number')).upper() == pn_b
                                                 and clean_str(slot.get('Lot Number')) == clean_str(rc['Lot Number'])
-                                                and clean_str(slot.get('Jadwal Kirim')) == clean_str(rc['Jadwal Kirim'])
-                                                and clean_str(slot.get('Target Penerima')) == clean_str(rc['Target Penerima'])):
+                                                and clean_str(slot.get('Jadwal Kirim')) == jk_b
+                                                and clean_str(slot.get('Target Penerima')) == tp_b):
                                             slot['Jadwal Kirim'] = ""
                                             slot['Target Penerima'] = ""
                                             slot['Approval QC'] = ""
 
-                                for k_u in kol_batal:
+                                for k_u in kolom_batal:
                                     save_kolom_to_supabase(k_u, work_b[k_u], expected_version=ver_b[k_u])
+
+                                for jk_b, tp_b, pn_b in kombinasi_batal:
+                                    batalkan_jadwal_pengiriman_jika_kosong(jk_b, tp_b, pn_b)
 
                                 catat_log_mutasi(
                                     "BATAL PLOTTING (PPIC)", ",".join(kol_batal), "PLOT",
@@ -2845,6 +3067,7 @@ with tab_plot:
                                 clear_all_rak_caches()
                                 st.session_state.update({
                                     'undo_dict': copy.deepcopy(fresh_b),
+                                    'undo_jadwal_ops': [],
                                     'action_msg': f"Berhasil membatalkan {len(rows_to_cancel)} grup plotting (kembali ke stok bebas).",
                                     'action_status': 'DONE'
                                 })
