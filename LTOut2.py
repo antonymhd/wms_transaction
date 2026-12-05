@@ -1,5 +1,7 @@
-import streamlit as st
+# LTOut2.py
+import inspect
 import pandas as pd
+import streamlit as st
 import wms_core as core
 
 st.set_page_config(
@@ -53,6 +55,131 @@ def get_konversi_pcs_item(part_num, item_name):
     return isi_pal, pcs_pec
 
 
+def muat_df_jadwal_pengiriman() -> pd.DataFrame:
+    if not hasattr(core, "get_jadwal_pengiriman"):
+        return pd.DataFrame()
+    try:
+        raw_j = core.get_jadwal_pengiriman()
+        if isinstance(raw_j, pd.DataFrame):
+            df_j = raw_j.copy()
+        elif raw_j:
+            df_j = pd.DataFrame(raw_j)
+        else:
+            return pd.DataFrame()
+        if df_j.empty:
+            return df_j
+        for col_s in ["Jadwal Kirim", "Target Penerima", "Part Number", "Nama Produk", "Status"]:
+            if col_s in df_j.columns:
+                df_j[col_s] = df_j[col_s].apply(core.clean_str)
+        if "Part Number" in df_j.columns:
+            df_j["Part Number"] = df_j["Part Number"].str.upper()
+        return df_j
+    except Exception:
+        return pd.DataFrame()
+
+
+def sinkronkan_realisasi_ke_jadwal_db(jk_aktif: str, cust_aktif: str, ringkasan_eks: list, operator_nama: str):
+    """Menyinkronkan jumlah palet/pecahan yang turun ke S-1 ke tabel jadwal_pengiriman."""
+    if not ringkasan_eks:
+        return
+    try:
+        df_j = muat_df_jadwal_pengiriman()
+        if df_j.empty or "Jadwal Kirim" not in df_j.columns or "Target Penerima" not in df_j.columns:
+            return
+
+        sub_j = df_j[
+            (df_j["Jadwal Kirim"] == core.clean_str(jk_aktif)) &
+            (df_j["Target Penerima"] == core.clean_str(cust_aktif))
+        ].copy()
+        if sub_j.empty:
+            return
+
+        # Agregasi hasil turun per Part Number
+        agg_turun = {}
+        for item in ringkasan_eks:
+            pn = core.clean_str(item.get("Part Number")).upper()
+            if not pn:
+                continue
+            isi_pal, pcs_pec = get_konversi_pcs_item(pn, item.get("Nama Produk", ""))
+            tp = int(item.get("Turun_P", 0) or 0)
+            td = int(item.get("Turun_D", 0) or 0)
+            tpcs = (tp * isi_pal) + (td * pcs_pec)
+            if pn not in agg_turun:
+                agg_turun[pn] = {"p": 0, "d": 0, "pcs": 0}
+            agg_turun[pn]["p"] += tp
+            agg_turun[pn]["d"] += td
+            agg_turun[pn]["pcs"] += tpcs
+
+        fn_real = getattr(core, "update_realisasi_jadwal_pengiriman", None)
+        fn_stat = getattr(core, "update_status_jadwal_pengiriman", None)
+
+        for _, rj in sub_j.iterrows():
+            pn_row = core.clean_str(rj.get("Part Number")).upper()
+            if pn_row not in agg_turun:
+                continue
+
+            j_id = rj.get("id") or rj.get("ID") or rj.get("jadwal_id")
+            prev_p = int(pd.to_numeric(rj.get("Realisasi_Pallet", rj.get("realisasi_pallet", 0)), errors="coerce") or 0)
+            prev_d = int(pd.to_numeric(rj.get("Realisasi_Pecahan", rj.get("realisasi_pecahan", 0)), errors="coerce") or 0)
+            prev_pcs = int(pd.to_numeric(rj.get("Realisasi_Pcs", rj.get("realisasi_pcs", 0)), errors="coerce") or 0)
+
+            new_p = prev_p + agg_turun[pn_row]["p"]
+            new_d = prev_d + agg_turun[pn_row]["d"]
+            new_pcs = prev_pcs + agg_turun[pn_row]["pcs"]
+
+            tgt_p = int(pd.to_numeric(rj.get("Qty_Pallet", rj.get("qty_pallet", 0)), errors="coerce") or 0)
+            tgt_d = int(pd.to_numeric(rj.get("Qty_Pecahan", rj.get("qty_pecahan", 0)), errors="coerce") or 0)
+            status_baru = "IN_STAGING" if (new_p >= tgt_p and new_d >= tgt_d and (tgt_p > 0 or tgt_d > 0)) else "PARTIAL_STAGING"
+
+            if callable(fn_real):
+                sig = inspect.signature(fn_real)
+                params = sig.parameters
+                if "jadwal_id" in params and j_id is not None:
+                    fn_real(
+                        jadwal_id=j_id,
+                        realisasi_pallet=new_p,
+                        realisasi_pecahan=new_d,
+                        realisasi_pcs=new_pcs,
+                        status=status_baru,
+                        updated_by=operator_nama,
+                    )
+                elif "id" in params and j_id is not None:
+                    fn_real(
+                        id=j_id,
+                        realisasi_pallet=new_p,
+                        realisasi_pecahan=new_d,
+                        realisasi_pcs=new_pcs,
+                        status=status_baru,
+                    )
+                else:
+                    kwargs_call = {}
+                    cand_map = {
+                        "jadwal_kirim": jk_aktif,
+                        "target_penerima": cust_aktif,
+                        "part_number": pn_row,
+                        "qty_pallet": agg_turun[pn_row]["p"],
+                        "qty_pecahan": agg_turun[pn_row]["d"],
+                        "qty_pcs": agg_turun[pn_row]["pcs"],
+                        "realisasi_pallet": new_p,
+                        "realisasi_pecahan": new_d,
+                        "realisasi_pcs": new_pcs,
+                        "status": status_baru,
+                        "operator": operator_nama,
+                    }
+                    for pk in params:
+                        if pk in cand_map:
+                            kwargs_call[pk] = cand_map[pk]
+                    fn_real(**kwargs_call)
+
+            elif callable(fn_stat) and j_id is not None:
+                fn_stat(j_id, status_baru)
+
+        if hasattr(core.get_jadwal_pengiriman, "clear"):
+            core.get_jadwal_pengiriman.clear()
+    except Exception:
+        pass
+
+
 # ==========================================================
 # SLIDE 0: LOGIN OPERATOR BERTUGAS (USERNAME + PIN/PASSWORD)
 # ==========================================================
@@ -77,7 +204,7 @@ core.render_header_dan_undo(
     app_title="Outbound Plotting & QC - Rack Navigator",
     accent_color="#F59E0B",
     prefix_app=PREFIX_APP,
-    mode_badge="  |  <span style='color:#F59E0B;font-weight:bold;'>🚚 OUTBOUND STAGING</span>",
+    mode_badge="  |  <span style='color:#F59E0B;font-weight:bold;'>🚚 OUTBOUND STAGING</span>",
     reset_keys=[
         'out_jadwal_pilih',
         'out_customer_pilih',
@@ -118,9 +245,10 @@ if draft_out and st.session_state.slide == 1:
                 st.session_state.pop("_last_out_draft_sig", None)
                 st.rerun()
 
-# Muat data rak & QC map
+# Muat data rak, QC map & jadwal pengiriman PPIC
 semua_data = core.get_all_racking_data() or []
 qc_map = core.get_qc_approval_map() or {}
+df_jadwal_ppic = muat_df_jadwal_pengiriman()
 
 df_all = pd.DataFrame(semua_data) if semua_data else pd.DataFrame()
 if not df_all.empty:
@@ -142,32 +270,59 @@ else:
 if st.session_state.slide == 1:
     st.markdown("### 📅 1. Pilih Jadwal Kirim & Customer")
 
-    if df_plotted_rak.empty:
+    jadwal_set = set()
+    if not df_plotted_rak.empty:
+        jadwal_set.update(df_plotted_rak['Jadwal Kirim'].unique().tolist())
+    if not df_jadwal_ppic.empty and "Jadwal Kirim" in df_jadwal_ppic.columns:
+        df_j_aktif = df_jadwal_ppic[
+            ~df_jadwal_ppic.get("Status", pd.Series("", index=df_jadwal_ppic.index)).str.upper().isin(["CANCELLED", "BATAL", "SELESAI", "COMPLETED"])
+        ]
+        jadwal_set.update([j for j in df_j_aktif["Jadwal Kirim"].unique().tolist() if j])
+
+    if not jadwal_set:
         st.info("📭 Saat ini belum ada jadwal pengiriman yang di-plot PPIC di rak gudang (A–G).")
     else:
-        daftar_jadwal = sorted(
-            df_plotted_rak['Jadwal Kirim'].unique().tolist(),
-            key=core.parse_tgl_kirim_sort
-        )
+        daftar_jadwal = sorted(list(jadwal_set), key=core.parse_tgl_kirim_sort)
         idx_def = daftar_jadwal.index(st.session_state.out_jadwal_pilih) if st.session_state.out_jadwal_pilih in daftar_jadwal else 0
         pilih_jadwal = st.selectbox("📆 Tanggal Jadwal Kirim:", options=daftar_jadwal, index=idx_def)
 
-        df_by_jk = df_plotted_rak[df_plotted_rak['Jadwal Kirim'] == pilih_jadwal].copy()
+        df_by_jk = df_plotted_rak[df_plotted_rak['Jadwal Kirim'] == pilih_jadwal].copy() if not df_plotted_rak.empty else pd.DataFrame()
+        df_j_by_jk = df_jadwal_ppic[df_jadwal_ppic['Jadwal Kirim'] == pilih_jadwal].copy() if (not df_jadwal_ppic.empty and "Jadwal Kirim" in df_jadwal_ppic.columns) else pd.DataFrame()
+
+        cust_set = set()
+        if not df_by_jk.empty:
+            cust_set.update(df_by_jk['Target Penerima'].unique().tolist())
+        if not df_j_by_jk.empty and "Target Penerima" in df_j_by_jk.columns:
+            cust_set.update([c for c in df_j_by_jk['Target Penerima'].unique().tolist() if c])
+
+        daftar_cust = sorted(list(cust_set))
         st.markdown(f"**Daftar Pengiriman Tanggal `{pilih_jadwal}`:**")
 
-        for idx_c, (cust_name, _) in enumerate(df_by_jk.groupby('Target Penerima')):
+        for idx_c, cust_name in enumerate(daftar_cust):
             df_app_c, df_blk_c = core.scan_plotting_untuk_outbound(semua_data, pilih_jadwal, cust_name, qc_map)
             tot_app_p = int(df_app_c['Pallet'].sum()) if not df_app_c.empty else 0
             tot_app_d = int(df_app_c['Dus'].sum()) if not df_app_c.empty else 0
             tot_blk_lot = len(df_blk_c)
+
+            # Hitung target dari tabel jadwal_pengiriman jika tersedia
+            info_target_ppic = ""
+            if not df_j_by_jk.empty and "Target Penerima" in df_j_by_jk.columns:
+                sub_jc = df_j_by_jk[df_j_by_jk["Target Penerima"] == cust_name]
+                if not sub_jc.empty:
+                    tgt_p_sum = int(pd.to_numeric(sub_jc.get("Qty_Pallet", sub_jc.get("qty_pallet", 0)), errors="coerce").fillna(0).sum())
+                    tgt_d_sum = int(pd.to_numeric(sub_jc.get("Qty_Pecahan", sub_jc.get("qty_pecahan", 0)), errors="coerce").fillna(0).sum())
+                    pec_t_str = f" + {tgt_d_sum} Pecahan" if tgt_d_sum > 0 else ""
+                    info_target_ppic = f"🎯 Target PPIC: **{tgt_p_sum} Palet{pec_t_str}**  |  "
 
             with st.container(border=True):
                 if not df_app_c.empty and tot_blk_lot == 0:
                     badge_html = "<span style='background:#10B981;color:white;padding:3px 8px;border-radius:6px;font-size:12px;font-weight:bold;'>✅ SIAP TURUN (ALL APPROVED)</span>"
                 elif not df_app_c.empty and tot_blk_lot > 0:
                     badge_html = f"<span style='background:#F59E0B;color:black;padding:3px 8px;border-radius:6px;font-size:12px;font-weight:bold;'>⚠️ PARSIAL ({tot_blk_lot} Lot Belum QC)</span>"
-                else:
+                elif tot_blk_lot > 0:
                     badge_html = "<span style='background:#DC2626;color:white;padding:3px 8px;border-radius:6px;font-size:12px;font-weight:bold;'>🔒 MENUNGGU APPROVAL QC</span>"
+                else:
+                    badge_html = "<span style='background:#6B7280;color:white;padding:3px 8px;border-radius:6px;font-size:12px;font-weight:bold;'>⏳ BELUM TER-PLOT DI RAK</span>"
 
                 st.markdown(
                     f"<div style='display:flex;justify-content:space-between;align-items:center;'>"
@@ -177,7 +332,8 @@ if st.session_state.slide == 1:
                 )
                 pec_info = f" + {tot_app_d} Pecahan" if tot_app_d > 0 else ""
                 st.caption(
-                    f"📦 Siap Turun (Approved QC): **{tot_app_p} Palet{pec_info}** ({len(df_app_c)} Lokasi/Lot)  |  "
+                    f"{info_target_ppic}"
+                    f"📦 Siap Turun (Approved QC): **{tot_app_p} Palet{pec_info}** ({len(df_app_c)} Lokasi/Lot)  |  "
                     f"Terkunci QC: **{tot_blk_lot} Lot**"
                 )
 
@@ -205,6 +361,24 @@ elif st.session_state.slide == 2:
 
     st.markdown("### 🚚 2. Turunkan Barang ke Staging (S-1)")
     st.info(f"📅 **Jadwal Kirim:** `{jk_aktif}`  \n🏢 **Target Penerima:** **{cust_aktif}**")
+
+    # Tampilkan ringkasan target jadwal dari PPIC jika ada
+    if not df_jadwal_ppic.empty and "Jadwal Kirim" in df_jadwal_ppic.columns and "Target Penerima" in df_jadwal_ppic.columns:
+        df_j_detail = df_jadwal_ppic[
+            (df_jadwal_ppic["Jadwal Kirim"] == jk_aktif) &
+            (df_jadwal_ppic["Target Penerima"] == cust_aktif)
+        ]
+        if not df_j_detail.empty:
+            with st.expander("📋 Rincian Target Order Jadwal PPIC", expanded=False):
+                for _, rjd in df_j_detail.iterrows():
+                    nm_j = core.clean_str(rjd.get("Nama Produk", "-"))
+                    pn_j = core.clean_str(rjd.get("Part Number", "-")).upper()
+                    sat_j = core.get_satuan_kemasan(pn_j)
+                    qp_j = int(pd.to_numeric(rjd.get("Qty_Pallet", rjd.get("qty_pallet", 0)), errors="coerce") or 0)
+                    qd_j = int(pd.to_numeric(rjd.get("Qty_Pecahan", rjd.get("qty_pecahan", 0)), errors="coerce") or 0)
+                    st_j = core.clean_str(rjd.get("Status", "-"))
+                    pec_j = f" + {qd_j} {sat_j}" if qd_j > 0 else ""
+                    st.markdown(f"- **{nm_j}** (`{pn_j}`): Target **{qp_j} Palet{pec_j}** — Status: `{st_j}`")
 
     # Otomatis alihkan plot jika ada lot SKIPPED dari QC
     hasil_auto_sub = core.sinkronkan_auto_substitusi_jadwal(jk_aktif, cust_aktif, qc_map)
@@ -285,7 +459,7 @@ elif st.session_state.slide == 2:
                 c_top1, c_top2 = st.columns([3.2, 1.3])
                 with c_top1:
                     st.markdown(
-                        f"<div style='font-size:19px;font-weight:bold;'>#{idx+1}  📍 RAK {loc_str}  |  🏷️ <code>{lot_now}</code></div>",
+                        f"<div style='font-size:19px;font-weight:bold;'>#{idx+1}  📍 RAK {loc_str}  |  🏷️ <code>{lot_now}</code></div>",
                         unsafe_allow_html=True
                     )
                 with c_top2:
@@ -308,7 +482,7 @@ elif st.session_state.slide == 2:
 
                 akses_color = "#10B981" if "DEPAN" in akses_str or "BELAKANG (" in akses_str else "#F59E0B"
                 st.markdown(
-                    f"🚪 **Akses:** <span style='color:{akses_color};font-weight:bold;'>{akses_str}</span>  |  "
+                    f"🚪 **Akses:** <span style='color:{akses_color};font-weight:bold;'>{akses_str}</span>  |  "
                     f"📊 **Plot Tersedia:** **{max_p} Palet**" + (f" + **{max_d} {satuan}**" if max_d > 0 else ""),
                     unsafe_allow_html=True
                 )
@@ -507,6 +681,14 @@ elif st.session_state.slide == 2:
                             cust_aktif,
                             st.session_state.operator,
                             catatan_muat
+                        )
+
+                        # Sinkronkan realisasi penurunan ke tabel jadwal_pengiriman
+                        sinkronkan_realisasi_ke_jadwal_db(
+                            jk_aktif,
+                            cust_aktif,
+                            ringkasan_eks,
+                            st.session_state.operator
                         )
 
                         tele_lines = []
