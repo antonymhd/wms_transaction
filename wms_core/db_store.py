@@ -542,7 +542,7 @@ def muat_draft_inbound(prefix_app: str, operator_name: str):
     try:
         kandidat_ids = list(dict.fromkeys([f"INBOUND_{op_clean}", f"{prefix_app}_{op_clean}", f"INB_{op_clean}", f"IN_{op_clean}"]))
         for data in _read_json_doc(DB_DRAFT_INBOUND, kandidat_ids):
-            if data.get("item"):
+            if data.get("item") or data.get("in_cart"):
                 saved_dt = _parse_dt_wib(data.get("saved_at"))
                 if saved_dt is not None and (get_waktu_jkt() - saved_dt) > timedelta(hours=12):
                     continue
