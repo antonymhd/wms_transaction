@@ -59,6 +59,43 @@ def _ekstrak_tanggal_lot(lot_str: str):
     return None
 
 
+def _ekstrak_kronologi_lot(lot_str: str):
+    """
+    Mengembalikan tuple (tanggal_produksi, shift_int) dari kode Lot [Mesin][Grup][Shift][DDMMYY]
+    untuk perbandingan umur kronologis FIFO (nilai lebih kecil = lebih tua).
+    """
+    txt = clean_str(lot_str).upper()
+    if not txt:
+        return None
+
+    for m8 in re.finditer(r"(?<!\d)(\d{8})(?!\d)", txt):
+        s8 = m8.group(1)
+        start_idx = m8.start()
+        shift_char = txt[start_idx - 1] if start_idx > 0 else ""
+        shift_val = int(shift_char) if shift_char in {"1", "2", "3"} else 0
+        try:
+            return (date(int(s8[4:8]), int(s8[2:4]), int(s8[0:2])), shift_val)
+        except ValueError:
+            pass
+        try:
+            return (date(int(s8[0:4]), int(s8[4:6]), int(s8[6:8])), shift_val)
+        except ValueError:
+            pass
+
+    for m6 in re.finditer(r"(?<!\d)(\d{6})(?!\d)", txt):
+        s6 = m6.group(1)
+        start_idx = m6.start()
+        shift_char = txt[start_idx - 1] if start_idx > 0 else ""
+        shift_val = int(shift_char) if shift_char in {"1", "2", "3"} else 0
+        dd, mm, yy = int(s6[0:2]), int(s6[2:4]), int(s6[4:6])
+        try:
+            return (date(2000 + yy, mm, dd), shift_val)
+        except ValueError:
+            pass
+
+    return None
+
+
 def _jarak_hari_dari_hari_ini(lot_str: str, hari_ini: date) -> int:
     tgl_lot = _ekstrak_tanggal_lot(lot_str)
     if tgl_lot is None:
@@ -72,6 +109,7 @@ def hitung_kandidat_rak_inbound(
     part_num,
     sisi_masuk: str = "BELAKANG",
     target_lot: str = "",
+    mode_fifo_retur: bool = False,
 ) -> pd.DataFrame:
     slot_map = {
         f"{k}-{b}": []
@@ -90,6 +128,7 @@ def hitung_kandidat_rak_inbound(
     target_item_clean = clean_str(target_item)
     target_item_upper = target_item_clean.upper()
     target_lot_clean = clean_str(target_lot).upper()
+    krono_target = _ekstrak_kronologi_lot(target_lot_clean)
     sisi_clean = "DEPAN" if clean_str(sisi_masuk).upper() == "DEPAN" else "BELAKANG"
     hari_ini = get_waktu_jkt().date()
 
@@ -142,48 +181,103 @@ def hitung_kandidat_rak_inbound(
         if sisa_slot_pallet <= 0:
             continue
 
-        # PRIORITAS 2: Lorong Kosong
+        # Lorong Kosong
         if len(distinct_items) == 0:
-            prio = 2
+            prio = 3 if mode_fifo_retur else 2
             status = "⚪ Lorong Kosong"
             isi_eksisting = f"Kosong (Kapasitas {max_target} Pallet)"
-            sub_sort = (0, 0, 0, 0, 0.0)
+            pos_sort = (b, k) if (mode_fifo_retur and sisi_clean == "DEPAN") else (k, b)
+            sub_sort = (0, 0, 0, 0, 0.0, pos_sort)
 
-        # PRIORITAS 1: Rak terisi (1 item maupun >1 item) dengan item ujung pintu masuk sejenis
+        # Rak Terisi: wajib item ujung di sisi pintu masuk sejenis
         else:
             pallet_ujung = pallets_sorted[0] if sisi_clean == "DEPAN" else pallets_sorted[-1]
             item_ujung = clean_str(pallet_ujung.get("Nama Produk"))
             if item_ujung.upper() != target_item_upper:
                 continue
 
-            prio = 1
             lot_ujung = clean_str(pallet_ujung.get("Lot Number"))
-            sama_lot = (
-                (lot_ujung.upper() == target_lot_clean or any(l.upper() == target_lot_clean for l in sejenis_lots))
+            sama_lot_ujung = bool(target_lot_clean and lot_ujung.upper() == target_lot_clean)
+            sama_lot_any = (
+                (sama_lot_ujung or any(l.upper() == target_lot_clean for l in sejenis_lots))
                 if target_lot_clean
                 else False
             )
 
-            kandidat_lots = [lot_ujung] if lot_ujung else []
-            kandidat_lots.extend(sejenis_lots)
-            min_jarak_hari = min(
-                (_jarak_hari_dari_hari_ini(l, hari_ini) for l in kandidat_lots),
-                default=999999,
-            )
-            newest_rank = max([parse_lifo_rank(l) for l in kandidat_lots], default=0)
-
-            if len(distinct_items) == 1:
-                if sama_lot:
-                    status = "🟢 Gabung Lot Sama"
-                    isi_eksisting = f"{jml_sejenis} Pallet (Lot {target_lot_clean or lot_ujung})"
+            # Mode Re-Inbound (Pengembalian WIP & OK Treatment): jaga urutan FIFO berdasarkan umur Lot
+            if mode_fifo_retur:
+                if sama_lot_ujung:
+                    prio = 1
+                    if len(distinct_items) == 1:
+                        status = "🟢 Gabung Lot Sama"
+                        isi_eksisting = f"{jml_sejenis} Pallet (Lot {target_lot_clean})"
+                    else:
+                        status = f"🟢 Gabung Lot Sama (Ujung {sisi_clean.title()})"
+                        isi_eksisting = f"{len(distinct_items)} jenis item | Lot {target_lot_clean} di ujung {sisi_clean.lower()}"
+                    pos_sort = (b, k) if sisi_clean == "DEPAN" else (k, b)
+                    sub_sort = (0 if len(distinct_items) == 1 else 1, 0, 0, -used_cap, 0.0, pos_sort)
                 else:
-                    status = "🟢 Gabung Item Sama (Beda Lot)"
-                    isi_eksisting = f"{jml_sejenis} Pallet (Lot {lot_ujung or 'lain'})"
-                sub_sort = (0, 0 if sama_lot else 1, min_jarak_hari, -newest_rank, -used_cap)
+                    krono_ujung = _ekstrak_kronologi_lot(lot_ujung)
+                    if krono_target is None or krono_ujung is None:
+                        continue
+
+                    if sisi_clean == "BELAKANG":
+                        # Dari belakang: Lot eksisting di bagian belakang wajib lebih tua (atau setara) dari barang kembali
+                        if krono_ujung > krono_target:
+                            continue
+                        umur_key = -krono_ujung[0].toordinal()
+                        shift_key = -krono_ujung[1]
+                        ket_umur = "Lot Lebih Tua" if krono_ujung < krono_target else "Lot Setara"
+                        pos_sort = (k, b)
+                    else:
+                        # Dari depan: Lot eksisting di bagian paling depan wajib lebih muda (atau setara) dari barang kembali
+                        if krono_ujung < krono_target:
+                            continue
+                        umur_key = krono_ujung[0].toordinal()
+                        shift_key = krono_ujung[1]
+                        ket_umur = "Lot Lebih Muda" if krono_ujung > krono_target else "Lot Setara"
+                        pos_sort = (b, k)
+
+                    prio = 2
+                    if len(distinct_items) == 1:
+                        status = f"🟢 Gabung Item Sejenis ({ket_umur})"
+                        isi_eksisting = f"{jml_sejenis} Pallet (Lot {lot_ujung or '-'})"
+                    else:
+                        status = f"🟡 Lanjut Ekor {sisi_clean.title()} ({ket_umur})"
+                        isi_eksisting = f"{len(distinct_items)} jenis item | Ujung {sisi_clean.lower()}: Lot {lot_ujung or '-'}"
+
+                    sub_sort = (
+                        0 if len(distinct_items) == 1 else 1,
+                        umur_key,
+                        shift_key,
+                        -used_cap,
+                        0.0,
+                        pos_sort,
+                    )
+
+            # Mode Inbound Reguler (Produksi Baru)
             else:
-                status = f"🟡 Lanjut Ekor {sisi_clean.title()} ({len(distinct_items)} Item)"
-                isi_eksisting = f"{len(distinct_items)} jenis item | {jml_sejenis}P sejenis di ujung {sisi_clean.lower()}"
-                sub_sort = (1, 0 if sama_lot else 1, min_jarak_hari, -newest_rank, -used_cap)
+                prio = 1
+                kandidat_lots = [lot_ujung] if lot_ujung else []
+                kandidat_lots.extend(sejenis_lots)
+                min_jarak_hari = min(
+                    (_jarak_hari_dari_hari_ini(l, hari_ini) for l in kandidat_lots),
+                    default=999999,
+                )
+                newest_rank = max([parse_lifo_rank(l) for l in kandidat_lots], default=0)
+
+                if len(distinct_items) == 1:
+                    if sama_lot_any:
+                        status = "🟢 Gabung Lot Sama"
+                        isi_eksisting = f"{jml_sejenis} Pallet (Lot {target_lot_clean or lot_ujung})"
+                    else:
+                        status = "🟢 Gabung Item Sama (Beda Lot)"
+                        isi_eksisting = f"{jml_sejenis} Pallet (Lot {lot_ujung or 'lain'})"
+                    sub_sort = (0, 0 if sama_lot_any else 1, min_jarak_hari, -newest_rank, -used_cap, (k, b))
+                else:
+                    status = f"🟡 Lanjut Ekor {sisi_clean.title()} ({len(distinct_items)} Item)"
+                    isi_eksisting = f"{len(distinct_items)} jenis item | {jml_sejenis}P sejenis di ujung {sisi_clean.lower()}"
+                    sub_sort = (1, 0 if sama_lot_any else 1, min_jarak_hari, -newest_rank, -used_cap, (k, b))
 
         kandidat_rak.append(
             {
