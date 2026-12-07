@@ -128,6 +128,125 @@ def proses_inbound_multi_transaction(
     return backup_kolom
 
 
+def proses_inbound_batch_transaction(transaction, doc_refs_dict, batch_items: list):
+    """
+    Menyimpan 1 atau lebih item inbound sekaligus dalam satu snapshot backup kolom
+    agar fitur Undo aman meskipun beberapa item masuk ke kolom yang sama.
+    """
+    kolom_set = {_resolve_kolom_id(k) for k in doc_refs_dict.keys()}
+    for b_item in batch_items:
+        for al in b_item.get("alokasi_list", []):
+            if int(al.get("qty_p", 0)) > 0 or int(al.get("qty_c", 0)) > 0:
+                kolom_set.add(clean_str(al["Kolom"]).upper())
+
+    kolom_list = sorted(kolom_set)
+    backup_kolom = {}
+    data_per_kolom = {}
+
+    for kol in kolom_list:
+        existing = _fetch_kolom_rows(kol)
+        backup_kolom[kol] = [d.copy() for d in existing]
+        data_per_kolom[kol] = [d.copy() for d in existing]
+
+    for b_item in batch_items:
+        alokasi_list = b_item.get("alokasi_list", [])
+        lot_pilih = b_item["lot_pilih"]
+        part_num = b_item["part_num"]
+        item_name = b_item["item_name"]
+        tipe_pecahan = b_item["tipe_pecahan"]
+        catatan = b_item.get("catatan", "")
+        sisi_masuk = b_item.get("sisi_masuk", "BELAKANG")
+        approval_qc = b_item.get("approval_qc", "")
+        target_clean = str(item_name).strip()
+
+        for item_alok in alokasi_list:
+            k_pilih = clean_str(item_alok["Kolom"]).upper()
+            b_int = int(item_alok["Baris"])
+            b_pilih = float(b_int)
+            qty_p = int(item_alok["qty_p"])
+            qty_c = int(item_alok["qty_c"])
+
+            if qty_p == 0 and qty_c == 0:
+                continue
+
+            if not is_rak_ada_secara_fisik(k_pilih, b_int):
+                raise ValueError(
+                    f"Rak {k_pilih}-{b_int} tidak tersedia secara fisik (Baris 1-4: A-E, Baris 5-16: A-F, Baris 17-28: A-G)."
+                )
+
+            if not is_rak_valid_untuk_produk(k_pilih, b_int, part_num):
+                raise ValueError(
+                    f"Rak {k_pilih}-{b_int} bukan zona khusus untuk {item_name} (wajib Kolom E 1-4, F 5-16, atau G 17-28)."
+                )
+
+            all_col = data_per_kolom[k_pilih]
+            rak_ini = sorted(
+                [d for d in all_col if int(float(d.get("Baris", 0) or 0)) == b_int],
+                key=lambda x: pd.to_numeric(x.get("Pallet Ke", 0), errors="coerce"),
+            )
+            rak_lain = [d for d in all_col if int(float(d.get("Baris", 0) or 0)) != b_int]
+
+            existing_items = {
+                str(p.get("Nama Produk", "")).strip()
+                for p in rak_ini
+                if str(p.get("Nama Produk", "")).strip()
+            }
+            if len(existing_items) >= 2:
+                if target_clean not in existing_items:
+                    raise ValueError(
+                        f"Rak {k_pilih}-{b_int} sudah terisi {len(existing_items)} jenis item lain. Tidak boleh menambah item baru berbeda!"
+                    )
+                item_ujung = str((rak_ini[0] if sisi_masuk == "DEPAN" else rak_ini[-1]).get("Nama Produk", "")).strip()
+                if item_ujung != target_clean:
+                    raise ValueError(
+                        f"Rak {k_pilih}-{b_int} memiliki item lain di posisi {sisi_masuk.lower()}, tidak boleh dikunci dari sisi {sisi_masuk.lower()}!"
+                    )
+
+            pallets_baru = [
+                {
+                    "Kolom": k_pilih,
+                    "Baris": b_pilih,
+                    "Nama Produk": item_name,
+                    "Part Number": part_num,
+                    "Lot Number": lot_pilih,
+                    "Keterangan": "Utuh",
+                    "Catatan": catatan,
+                    "Approval QC": approval_qc,
+                    "Jadwal Kirim": "",
+                    "Target Penerima": "",
+                    "Pallet Ke": float(i + 1),
+                }
+                for i in range(qty_p)
+            ]
+
+            if qty_c > 0:
+                pallets_baru.append(
+                    {
+                        "Kolom": k_pilih,
+                        "Baris": b_pilih,
+                        "Nama Produk": item_name,
+                        "Part Number": part_num,
+                        "Lot Number": lot_pilih,
+                        "Keterangan": f"Pecahan: {qty_c} {tipe_pecahan}",
+                        "Catatan": catatan,
+                        "Approval QC": approval_qc,
+                        "Jadwal Kirim": "",
+                        "Target Penerima": "",
+                        "Pallet Ke": float(qty_p + 1),
+                    }
+                )
+
+            gabungan_rak = (pallets_baru + rak_ini) if sisi_masuk == "DEPAN" else (rak_ini + pallets_baru)
+            gabungan_rak = update_bayangan_baris(gabungan_rak, k_pilih, b_int)
+
+            data_per_kolom[k_pilih] = rak_lain + gabungan_rak
+
+    for kol in kolom_list:
+        _sync_kolom_to_supabase(kol, data_per_kolom[kol])
+
+    return backup_kolom
+
+
 def proses_pengambilan_stok(
     transaction, doc_ref, k_pilih, b_pilih, lot_pilih, part_num, item_name,
     init_pallet, init_dus, final_pallet, final_dus, satuan_kemasan, catatan_lama
