@@ -3051,7 +3051,7 @@ with tab_plot:
                                             slot['Target Penerima'] = ""
                                             slot['Approval QC'] = ""
 
-                                for k_u in kolom_batal:
+                                for k_u in kol_batal:
                                     save_kolom_to_supabase(k_u, work_b[k_u], expected_version=ver_b[k_u])
 
                                 for jk_b, tp_b, pn_b in kombinasi_batal:
