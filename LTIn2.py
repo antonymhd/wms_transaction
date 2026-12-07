@@ -9,7 +9,7 @@ OPERATOR_INBOUND = ["Fahmi", "Adip", "Didik", "Agung"]
 df_master = core.load_master_data()
 
 keys_state = [
-    'slide', 'mode_transaksi', 'kategori', 'gramasi', 'item', 'pilih_part',
+    'slide', 'mode_transaksi', 'kategori', 'gramasi', 'item', 'pilih_part', 'in_cart',
     'in_lot', 'in_qty_p', 'in_qty_c', 'in_tipe_c', 'in_sisi_masuk', 'in_rak_skip', 'alokasi_terpilih',
     'wip_kolom', 'wip_baris', 'wip_lot', 'wip_catatan_rak', 'wip_max_pallet', 'wip_max_dus',
     'operator', 'undo_record', 'inbound_draft'
@@ -25,17 +25,36 @@ def pindah_slide(tujuan):
 
 def pulihkan_draft_ke_session(draft):
     st.session_state.mode_transaksi = "INBOUND"
-    st.session_state.kategori = draft.get("kategori") or ""
-    st.session_state.gramasi = draft.get("gramasi") or ""
-    st.session_state.item = draft.get("item") or ""
-    st.session_state.pilih_part = draft.get("pilih_part") or ""
-    st.session_state.in_lot = draft.get("in_lot") or ""
-    st.session_state.in_qty_p = int(draft.get("in_qty_p") or 0)
-    st.session_state.in_qty_c = int(draft.get("in_qty_c") or 0)
-    st.session_state.in_tipe_c = draft.get("in_tipe_c") or "Dus"
-    st.session_state.in_sisi_masuk = draft.get("in_sisi_masuk") or "BELAKANG"
-    st.session_state.in_rak_skip = draft.get("in_rak_skip") or []
-    st.session_state.alokasi_terpilih = draft.get("alokasi_terpilih") or []
+    cart_draft = draft.get("in_cart")
+    if not cart_draft and draft.get("item"):
+        cart_draft = [
+            {
+                "kategori": draft.get("kategori") or "",
+                "gramasi": draft.get("gramasi") or "",
+                "item": draft.get("item") or "",
+                "pilih_part": draft.get("pilih_part") or "",
+                "in_lot": draft.get("in_lot") or "",
+                "in_qty_p": int(draft.get("in_qty_p") or 0),
+                "in_qty_c": int(draft.get("in_qty_c") or 0),
+                "in_tipe_c": draft.get("in_tipe_c") or "Dus",
+                "in_sisi_masuk": draft.get("in_sisi_masuk") or "BELAKANG",
+                "in_rak_skip": draft.get("in_rak_skip") or [],
+                "alokasi_terpilih": draft.get("alokasi_terpilih") or [],
+            }
+        ]
+    st.session_state.in_cart = cart_draft or []
+    first = st.session_state.in_cart[0] if st.session_state.in_cart else draft
+    st.session_state.kategori = first.get("kategori") or ""
+    st.session_state.gramasi = first.get("gramasi") or ""
+    st.session_state.item = first.get("item") or ""
+    st.session_state.pilih_part = first.get("pilih_part") or ""
+    st.session_state.in_lot = first.get("in_lot") or ""
+    st.session_state.in_qty_p = int(first.get("in_qty_p") or 0)
+    st.session_state.in_qty_c = int(first.get("in_qty_c") or 0)
+    st.session_state.in_tipe_c = first.get("in_tipe_c") or "Dus"
+    st.session_state.in_sisi_masuk = first.get("in_sisi_masuk") or "BELAKANG"
+    st.session_state.in_rak_skip = first.get("in_rak_skip") or []
+    st.session_state.alokasi_terpilih = first.get("alokasi_terpilih") or []
     st.session_state.pop("_last_draft_sig", None)
     st.session_state.slide = int(draft.get("last_slide") or 6)
 
@@ -86,18 +105,26 @@ if st.session_state.slide == 1:
         core.muat_draft_inbound(PREFIX_APP, st.session_state.operator)
 
     draft = st.session_state.get("inbound_draft")
-    if draft and draft.get("item"):
-        alok_draft = draft.get("alokasi_terpilih") or []
-        ringkas_rak = ", ".join(f"{a['Kolom']}-{a['Baris']}" for a in alok_draft) or "-"
-        pec_draft = f" + {draft.get('in_qty_c', 0)} {draft.get('in_tipe_c', '')}" if int(draft.get("in_qty_c") or 0) > 0 else ""
+    if draft and (draft.get("in_cart") or draft.get("item")):
+        cart_list = draft.get("in_cart") or [draft]
         slide_tujuan_draft = int(draft.get("last_slide") or 6)
         tahap_label = "Konfirmasi Aktual" if slide_tujuan_draft == 7 else "Rekomendasi Lokasi"
+
+        baris_info_draft = []
+        for idx_d, it_d in enumerate(cart_list, 1):
+            alok_d = it_d.get("alokasi_terpilih") or []
+            rak_d = ", ".join(f"{a['Kolom']}-{a['Baris']}" for a in alok_d) or "-"
+            pec_d = f" + {it_d.get('in_qty_c', 0)} {it_d.get('in_tipe_c', '')}" if int(it_d.get("in_qty_c") or 0) > 0 else ""
+            prefix_d = f"{idx_d}. " if len(cart_list) > 1 else ""
+            baris_info_draft.append(
+                f"📦 **{prefix_d}{it_d.get('item')}** | Lot: `{it_d.get('in_lot')}`\n"
+                f"📊 Total: **{it_d.get('in_qty_p', 0)} Pallet{pec_d}** ➔ Rak **{rak_d}**"
+            )
 
         with st.container(border=True):
             st.warning(
                 f"📋 **DRAFT INBOUND BELUM SELESAI** *(Disimpan {draft.get('saved_at', '')[-8:]} WIB | Tahap: {tahap_label})*\n\n"
-                f"📦 **{draft.get('item')}** | Lot: `{draft.get('in_lot')}`\n\n"
-                f"📊 Total: **{draft.get('in_qty_p', 0)} Pallet{pec_draft}** ➔ Rak **{ringkas_rak}**"
+                + "\n\n".join(baris_info_draft)
             )
             c_dr1, c_dr2 = st.columns([2.6, 1.4])
             with c_dr1:
@@ -118,12 +145,14 @@ if st.session_state.slide == 1:
     st.write("")
     if st.button("📥 INBOUND (Simpan Barang Masuk ke Rak)\nMemasukkan palet baru hasil produksi / datang ke dalam rak", type="primary", use_container_width=True):
         st.session_state.mode_transaksi = "INBOUND"
+        st.session_state.in_cart = []
         pindah_slide(2)
         st.rerun()
 
     st.write("")
     if st.button("🏭 AMBIL WIP (Suplai Bahan ke Produksi)\nMengeluarkan stok dari rak berdasarkan akses 2 pintu (Depan FIFO / Belakang LIFO)", use_container_width=True):
         st.session_state.mode_transaksi = "WIP"
+        st.session_state.in_cart = []
         pindah_slide(2)
         st.rerun()
 
