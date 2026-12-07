@@ -223,6 +223,8 @@ def render_header_dan_undo(app_title, accent_color, prefix_app, mode_badge="", r
             st.session_state.outbound_draft = None
             if "in_cart" in st.session_state:
                 st.session_state.in_cart = []
+            if "in_jenis_inbound" in st.session_state:
+                st.session_state.in_jenis_inbound = None
             if reset_keys:
                 for rk in reset_keys:
                     st.session_state[rk] = None
@@ -553,6 +555,33 @@ def _bangun_payload_draft_inbound(in_cart: list, last_slide: int) -> dict:
     }
 
 
+def _meta_jenis_inbound(kode_jenis: str, default_jenis_log: str) -> dict:
+    kode = str(kode_jenis or "REGULER").strip().upper()
+    if kode == "RETUR_WIP":
+        return {
+            "kode": "RETUR_WIP",
+            "label": "♻️ Pengembalian WIP",
+            "badge_html": "<span style='color:#F59E0B;font-weight:bold;'>♻️ PENGEMBALIAN WIP</span>",
+            "jenis_log": "PENGEMBALIAN WIP (Remote)",
+            "mode_fifo_retur": True,
+        }
+    if kode == "OK_TREATMENT":
+        return {
+            "kode": "OK_TREATMENT",
+            "label": "🩺 OK Treatment",
+            "badge_html": "<span style='color:#3B82F6;font-weight:bold;'>🩺 OK TREATMENT</span>",
+            "jenis_log": "INBOUND OK TREATMENT (Remote)",
+            "mode_fifo_retur": True,
+        }
+    return {
+        "kode": "REGULER",
+        "label": "🏭 Produksi Baru",
+        "badge_html": "",
+        "jenis_log": default_jenis_log,
+        "mode_fifo_retur": False,
+    }
+
+
 def render_alur_inbound_terpadu(
     prefix_app, judul_inbound, default_sisi_masuk: str = "BELAKANG",
     jenis_log: str = "INBOUND (Remote)", judul_tele: str = "INBOUND - RACK NAVIGATOR",
@@ -581,8 +610,10 @@ def render_alur_inbound_terpadu(
         if len(in_cart) >= 1:
             it1 = in_cart[0]
             pec1 = f" + {it1['in_qty_c']} {it1['in_tipe_c']}" if int(it1.get("in_qty_c") or 0) > 0 else ""
+            meta1 = _meta_jenis_inbound(it1.get("jenis_inbound"), jenis_log)
+            tag1 = f" | {meta1['label']}" if meta1["kode"] != "REGULER" else ""
             st.success(
-                f"🛒 **Item ke-1:** {it1['item']} | Lot: `{it1['in_lot']}` | "
+                f"🛒 **Item ke-1:** {it1['item']}{tag1} | Lot: `{it1['in_lot']}` | "
                 f"**{it1['in_qty_p']} Pallet{pec1}** ({it1['in_sisi_masuk']})"
             )
 
@@ -602,58 +633,97 @@ def render_alur_inbound_terpadu(
         shift_kerja_wib, shift_lot_terkunci, tgl_lot_terkunci = hitung_lot_terkunci_wib(now_jkt)
 
         with st.container(border=True):
-            st.markdown("**🏷️ Susun Nomor Lot Produksi:**")
-            lot_awal = str(st.session_state.get("in_lot") or "").strip().upper()
-            default_retur_wip = lot_awal.startswith("PENGEMBALIAN WIP")
-
-            mode_retur_wip = st.checkbox(
-                "♻️ Pengembalian WIP (Ganti format non-Lot)",
-                value=default_retur_wip,
-                key=f"chk_retur_wip_{prefix_app}_{item_ke}",
+            st.markdown("**📋 Jenis Barang Masuk:**")
+            opsi_jenis_inb = [
+                "🏭 Produksi Baru (Reguler)",
+                "♻️ Pengembalian WIP (Retur Produksi)",
+                "🩺 OK Treatment (Rilis Treatment QC)",
+            ]
+            kode_awal = str(st.session_state.get("in_jenis_inbound") or "REGULER").strip().upper()
+            idx_jenis_default = 1 if kode_awal == "RETUR_WIP" else (2 if kode_awal == "OK_TREATMENT" else 0)
+            pilihan_jenis_str = st.radio(
+                "Pilih asal barang masuk:",
+                options=opsi_jenis_inb,
+                index=idx_jenis_default,
+                label_visibility="collapsed",
+                key=f"jenis_inb_{prefix_app}_{item_ke}",
             )
 
-            if mode_retur_wip:
-                tgl_wip_default = now_jkt.date()
-                if default_retur_wip and len(lot_awal) >= 6:
-                    try:
-                        tgl_wip_default = datetime.strptime(lot_awal[-6:], "%d%m%y").date()
-                    except Exception:
-                        pass
+            if pilihan_jenis_str.startswith("♻️"):
+                jenis_kode_aktif = "RETUR_WIP"
+            elif pilihan_jenis_str.startswith("🩺"):
+                jenis_kode_aktif = "OK_TREATMENT"
+            else:
+                jenis_kode_aktif = "REGULER"
 
-                sel_tgl_wip = st.date_input(
-                    "Tanggal Pengembalian WIP",
-                    value=tgl_wip_default,
-                    format="DD/MM/YYYY",
-                    key=f"tgl_retur_wip_{prefix_app}_{item_ke}",
+            is_mode_retur_fifo = jenis_kode_aktif in {"RETUR_WIP", "OK_TREATMENT"}
+
+            st.markdown("**🏷️ Susun Nomor Lot Produksi:**")
+            lot_awal = str(st.session_state.get("in_lot") or "").strip().upper()
+
+            opsi_mesin = ["1", "2", "3", "4", "5", "6"]
+            opsi_grup = ["A", "B", "C", "D"]
+            opsi_shift = ["1", "2", "3"]
+            idx_m, idx_g = 0, 0
+            idx_s = opsi_shift.index(shift_lot_terkunci)
+            tgl_default_form = tgl_lot_terkunci
+
+            if len(lot_awal) == 9:
+                if lot_awal[0] in opsi_mesin:
+                    idx_m = opsi_mesin.index(lot_awal[0])
+                if lot_awal[1] in opsi_grup:
+                    idx_g = opsi_grup.index(lot_awal[1])
+                if is_mode_retur_fifo:
+                    if lot_awal[2] in opsi_shift:
+                        idx_s = opsi_shift.index(lot_awal[2])
+                    try:
+                        tgl_default_form = datetime.strptime(lot_awal[3:], "%d%m%y").date()
+                    except Exception:
+                        tgl_default_form = tgl_lot_terkunci
+
+            c_l1, c_l2, c_l3, c_l4 = st.columns([1, 1, 1, 1.8])
+            with c_l1:
+                sel_mesin = st.selectbox("Mesin", opsi_mesin, index=idx_m, key=f"lot_m_{prefix_app}_{item_ke}")
+            with c_l2:
+                sel_grup = st.selectbox("Grup", opsi_grup, index=idx_g, key=f"lot_g_{prefix_app}_{item_ke}")
+
+            if is_mode_retur_fifo:
+                with c_l3:
+                    sel_shift = st.selectbox(
+                        "Shift",
+                        opsi_shift,
+                        index=idx_s,
+                        disabled=False,
+                        key=f"lot_s_retur_{prefix_app}_{item_ke}",
+                    )
+                with c_l4:
+                    sel_tgl = st.date_input(
+                        "Tanggal",
+                        value=tgl_default_form,
+                        format="DD/MM/YYYY",
+                        disabled=False,
+                        key=f"lot_d_retur_{prefix_app}_{item_ke}",
+                    )
+
+                ket_banner_retur = (
+                    "Pengembalian WIP — Input Lot asli palet retur agar tergabung ke Lot serupa & terjaga urutan FIFO."
+                    if jenis_kode_aktif == "RETUR_WIP"
+                    else "OK Treatment — Input Lot asli hasil treatment QC agar tergabung ke Lot serupa & terjaga urutan FIFO."
                 )
-                in_lot = f"PENGEMBALIAN WIP {sel_tgl_wip.strftime('%d%m%y')}"
+                warna_border_lot = "#F59E0B" if jenis_kode_aktif == "RETUR_WIP" else "#3B82F6"
+                warna_bg_lot = "rgba(245,158,11,0.12)" if jenis_kode_aktif == "RETUR_WIP" else "rgba(59,130,246,0.12)"
+                st.caption(f"🔓 *{ket_banner_retur}*")
+
+                in_lot = f"{sel_mesin}{sel_grup}{sel_shift}{sel_tgl.strftime('%d%m%y')}"
                 st.markdown(
-                    f"<div style='background:rgba(245,158,11,0.12); border:1px solid #F59E0B; "
+                    f"<div style='background:{warna_bg_lot}; border:1px solid {warna_border_lot}; "
                     f"padding:8px 12px; border-radius:8px; text-align:center; margin-top:4px;'>"
-                    f"Identitas Lot: <span style='font-size:18px; font-weight:bold; letter-spacing:1px;'>{in_lot}</span>"
-                    f"<div style='font-size:12px; opacity:0.85; margin-top:2px;'>Tanggal Pengembalian: {sel_tgl_wip.strftime('%d/%m/%Y')}</div>"
+                    f"Nomor Lot Asli ({'Pengembalian WIP' if jenis_kode_aktif == 'RETUR_WIP' else 'OK Treatment'}): "
+                    f"<span style='font-size:20px; font-weight:bold; letter-spacing:1.5px;'>{in_lot}</span>"
                     f"</div>",
                     unsafe_allow_html=True,
                 )
             else:
-                opsi_mesin = ["1", "2", "3", "4", "5", "6"]
-                opsi_grup = ["A", "B", "C", "D"]
-                opsi_shift = ["1", "2", "3"]
-                idx_m, idx_g = 0, 0
-
-                if len(lot_awal) == 9:
-                    if lot_awal[0] in opsi_mesin:
-                        idx_m = opsi_mesin.index(lot_awal[0])
-                    if lot_awal[1] in opsi_grup:
-                        idx_g = opsi_grup.index(lot_awal[1])
-
-                idx_s = opsi_shift.index(shift_lot_terkunci)
-
-                c_l1, c_l2, c_l3, c_l4 = st.columns([1, 1, 1, 1.8])
-                with c_l1:
-                    sel_mesin = st.selectbox("Mesin", opsi_mesin, index=idx_m, key=f"lot_m_{prefix_app}_{item_ke}")
-                with c_l2:
-                    sel_grup = st.selectbox("Grup", opsi_grup, index=idx_g, key=f"lot_g_{prefix_app}_{item_ke}")
                 with c_l3:
                     sel_shift = st.selectbox(
                         "Shift",
@@ -715,6 +785,8 @@ def render_alur_inbound_terpadu(
                 "gramasi": st.session_state.get("gramasi") or "",
                 "item": st.session_state.item,
                 "pilih_part": str(st.session_state.pilih_part).strip().upper(),
+                "jenis_inbound": jenis_kode_aktif,
+                "mode_fifo_retur": is_mode_retur_fifo,
                 "in_lot": in_lot.strip().upper(),
                 "in_qty_p": int(in_qty_p),
                 "in_qty_c": int(in_qty_c),
@@ -735,7 +807,10 @@ def render_alur_inbound_terpadu(
                         st.error("⚠️ Masukkan minimal 1 kuantitas!")
                     else:
                         st.session_state.in_cart = in_cart + [_rakit_entry_item_sekarang()]
-                        for k_rst in ["item", "pilih_part", "in_lot", "in_qty_p", "in_qty_c", "in_tipe_c", "in_rak_skip", "alokasi_terpilih"]:
+                        for k_rst in [
+                            "item", "pilih_part", "in_jenis_inbound", "in_lot",
+                            "in_qty_p", "in_qty_c", "in_tipe_c", "in_rak_skip", "alokasi_terpilih",
+                        ]:
                             st.session_state[k_rst] = None
                         st.session_state.slide = 2
                         st.rerun()
@@ -748,6 +823,7 @@ def render_alur_inbound_terpadu(
                     else:
                         entry_now = _rakit_entry_item_sekarang()
                         st.session_state.in_cart = [entry_now]
+                        st.session_state.in_jenis_inbound = entry_now["jenis_inbound"]
                         st.session_state.in_lot = entry_now["in_lot"]
                         st.session_state.in_qty_p = entry_now["in_qty_p"]
                         st.session_state.in_qty_c = entry_now["in_qty_c"]
@@ -766,6 +842,7 @@ def render_alur_inbound_terpadu(
                 else:
                     entry_now = _rakit_entry_item_sekarang()
                     st.session_state.in_cart = in_cart + [entry_now]
+                    st.session_state.in_jenis_inbound = entry_now["jenis_inbound"]
                     st.session_state.in_lot = entry_now["in_lot"]
                     st.session_state.in_qty_p = entry_now["in_qty_p"]
                     st.session_state.in_qty_c = entry_now["in_qty_c"]
@@ -780,12 +857,15 @@ def render_alur_inbound_terpadu(
     # ==========================================================
     elif st.session_state.slide == 6:
         if not in_cart and st.session_state.get("item"):
+            kode_fallback = str(st.session_state.get("in_jenis_inbound") or "REGULER").strip().upper()
             in_cart = [
                 {
                     "kategori": st.session_state.get("kategori") or "",
                     "gramasi": st.session_state.get("gramasi") or "",
                     "item": st.session_state.item,
                     "pilih_part": str(st.session_state.pilih_part).strip().upper(),
+                    "jenis_inbound": kode_fallback,
+                    "mode_fifo_retur": kode_fallback in {"RETUR_WIP", "OK_TREATMENT"},
                     "in_lot": str(st.session_state.in_lot or "").strip(),
                     "in_qty_p": int(st.session_state.in_qty_p or 0),
                     "in_qty_c": int(st.session_state.in_qty_c or 0),
@@ -805,6 +885,7 @@ def render_alur_inbound_terpadu(
                 st.session_state.gramasi = last_it.get("gramasi") or ""
                 st.session_state.item = last_it["item"]
                 st.session_state.pilih_part = last_it["pilih_part"]
+                st.session_state.in_jenis_inbound = last_it.get("jenis_inbound") or "REGULER"
                 st.session_state.in_lot = last_it["in_lot"]
                 st.session_state.in_qty_p = last_it["in_qty_p"]
                 st.session_state.in_qty_c = last_it["in_qty_c"]
@@ -833,17 +914,21 @@ def render_alur_inbound_terpadu(
                 satuan_c = it_data["in_tipe_c"]
                 total_slot_butuh = qty_p_in + (1 if qty_c_in > 0 else 0)
                 rak_skip_list = list(it_data.get("in_rak_skip") or [])
+                meta_it = _meta_jenis_inbound(it_data.get("jenis_inbound"), jenis_log)
+                is_retur_fifo = bool(it_data.get("mode_fifo_retur")) or meta_it["mode_fifo_retur"]
 
                 if len(in_cart) > 1:
                     st.markdown(f"#### 📦 Item ke-{idx_it + 1} dari {len(in_cart)}")
 
                 teks_pec_hdr = f" + {qty_c_in} {satuan_c}" if qty_c_in > 0 else ""
+                badge_jenis_hdr = f"  |  {meta_it['badge_html']}" if meta_it["badge_html"] else ""
                 with st.container(border=True):
                     st.markdown(f"📦 {format_nama_warna_bold(it_data['item'])}")
                     st.markdown(
                         f"<div style='font-size:13px; opacity:0.9;'>Lot: <strong>{lot_aktif}</strong>  |  "
                         f"Total: <strong>{qty_p_in} Pallet{teks_pec_hdr}</strong>  |  "
-                        f"Masuk: <span style='color:{sisi_color}; font-weight:bold;'>{sisi_label.upper()}</span></div>",
+                        f"Masuk: <span style='color:{sisi_color}; font-weight:bold;'>{sisi_label.upper()}</span>"
+                        f"{badge_jenis_hdr}</div>",
                         unsafe_allow_html=True,
                     )
 
@@ -868,7 +953,12 @@ def render_alur_inbound_terpadu(
                                 st.markdown("</div>", unsafe_allow_html=True)
                 else:
                     df_kandidat = hitung_kandidat_rak_inbound(
-                        simulasi_data, it_data["item"], part_aktif, sisi_masuk=sisi_masuk, target_lot=lot_aktif
+                        simulasi_data,
+                        it_data["item"],
+                        part_aktif,
+                        sisi_masuk=sisi_masuk,
+                        target_lot=lot_aktif,
+                        mode_fifo_retur=is_retur_fifo,
                     )
                     in_is_sac = part_aktif.endswith("C")
 
@@ -877,7 +967,7 @@ def render_alur_inbound_terpadu(
                         st.error(
                             "❌ Seluruh rak zona khusus JDO (E1–E4, F5–F16 & G17–G28) tercatat penuh di sistem!"
                             if part_aktif in PART_KHUSUS_TOP_TIER
-                            else "❌ Seluruh rak tercatat penuh di sistem atau tidak memenuhi syarat posisi item!"
+                            else "❌ Tidak ada rak kosong atau rak sejenis yang memenuhi aturan urutan FIFO dari sisi pintu ini!"
                         )
                     else:
                         if in_is_sac:
@@ -1012,7 +1102,7 @@ def render_alur_inbound_terpadu(
                 st.session_state.alokasi_terpilih = rencana_per_item[0]
 
                 draft_sig = "S6|" + "|".join(
-                    f"{it['item']}:{it['in_lot']}:{it['in_qty_p']}:{it['in_qty_c']}:"
+                    f"{it.get('jenis_inbound', 'REGULER')}:{it['item']}:{it['in_lot']}:{it['in_qty_p']}:{it['in_qty_c']}:"
                     + ",".join(f"{x['Kolom']}-{x['Baris']}:{x['qty_p']}:{x['qty_c']}" for x in (it.get("alokasi_terpilih") or []))
                     for it in in_cart
                 )
@@ -1041,12 +1131,15 @@ def render_alur_inbound_terpadu(
             st.rerun()
 
         if not in_cart and st.session_state.get("item"):
+            kode_fallback = str(st.session_state.get("in_jenis_inbound") or "REGULER").strip().upper()
             in_cart = [
                 {
                     "kategori": st.session_state.get("kategori") or "",
                     "gramasi": st.session_state.get("gramasi") or "",
                     "item": st.session_state.item,
                     "pilih_part": str(st.session_state.pilih_part).strip().upper(),
+                    "jenis_inbound": kode_fallback,
+                    "mode_fifo_retur": kode_fallback in {"RETUR_WIP", "OK_TREATMENT"},
                     "in_lot": str(st.session_state.in_lot or "").strip(),
                     "in_qty_p": int(st.session_state.in_qty_p or 0),
                     "in_qty_c": int(st.session_state.in_qty_c or 0),
@@ -1073,13 +1166,16 @@ def render_alur_inbound_terpadu(
             part_aktif = str(it_data["pilih_part"]).strip().upper()
             in_is_sac = part_aktif.endswith("C")
             lot_aktif = str(it_data["in_lot"] or "").strip()
+            meta_it = _meta_jenis_inbound(it_data.get("jenis_inbound"), jenis_log)
+            is_retur_fifo = bool(it_data.get("mode_fifo_retur")) or meta_it["mode_fifo_retur"]
 
             if len(in_cart) > 1:
                 st.markdown(f"#### 📦 Item ke-{idx_it + 1}:")
 
+            badge_jenis_s7 = f"  |  {meta_it['label']}" if meta_it["kode"] != "REGULER" else ""
             with st.container(border=True):
                 st.markdown(format_nama_warna_bold(it_data["item"]))
-                st.markdown(f"**Lot:** `{lot_aktif}`  |  **Pintu:** {sisi_str}")
+                st.markdown(f"**Lot:** `{lot_aktif}`  |  **Pintu:** {sisi_str}{badge_jenis_s7}")
                 teks_pec_target = f", {target_c_awal} {satuan_c}" if target_c_awal > 0 else ""
                 st.caption(f"Rencana Awal: {target_p_awal} Pallet Utuh{teks_pec_target} *(Ubah angka di bawah jika aktual lapangan berbeda)*")
 
@@ -1150,7 +1246,12 @@ def render_alur_inbound_terpadu(
                     + (f", **{max(0, sisa_c_belum)} {satuan_c}**" if sisa_c_belum > 0 else "")
                 )
                 df_kandidat_sisa = hitung_kandidat_rak_inbound(
-                    semua_data_cek, it_data["item"], part_aktif, sisi_masuk=sisi_masuk, target_lot=lot_aktif
+                    semua_data_cek,
+                    it_data["item"],
+                    part_aktif,
+                    sisi_masuk=sisi_masuk,
+                    target_lot=lot_aktif,
+                    mode_fifo_retur=is_retur_fifo,
                 )
                 rak_sudah_dipakai = {f"{x['Kolom']}-{x['Baris']}" for x in alokasi_aktual}
 
@@ -1207,7 +1308,7 @@ def render_alur_inbound_terpadu(
                 semua_item_valid = False
 
         draft_sig_s7 = "S7|" + "|".join(
-            f"{it['item']}:{it['in_lot']}:"
+            f"{it.get('jenis_inbound', 'REGULER')}:{it['item']}:{it['in_lot']}:"
             + ",".join(f"{x['Kolom']}-{x['Baris']}:{x['qty_p']}:{x['qty_c']}" for x in (it.get("alokasi_terpilih") or []))
             for it in in_cart
         )
@@ -1275,6 +1376,8 @@ def render_alur_inbound_terpadu(
                             sisi_masuk = it_data.get("in_sisi_masuk", default_sisi_masuk)
                             sisi_str = "DEPAN (Push-Back)" if sisi_masuk == "DEPAN" else "BELAKANG (Normal)"
                             alok_valid = [x for x in (it_data.get("alokasi_terpilih") or []) if x["qty_p"] > 0 or x["qty_c"] > 0]
+                            meta_it = _meta_jenis_inbound(it_data.get("jenis_inbound"), jenis_log)
+                            jenis_log_item = meta_it["jenis_log"]
 
                             tot_p_akt = sum(x["qty_p"] for x in alok_valid)
                             tot_c_akt = sum(x["qty_c"] for x in alok_valid)
@@ -1282,6 +1385,8 @@ def render_alur_inbound_terpadu(
                             target_c_awal = int(it_data["in_qty_c"] or 0)
 
                             teks_keterangan = f"Op: {st.session_state.operator} (Shift {shift_op}) | Sisi: {sisi_str}"
+                            if meta_it["kode"] != "REGULER":
+                                teks_keterangan += f" | Jenis: {meta_it['label']}"
                             if tot_p_akt != target_p_awal or tot_c_akt != target_c_awal:
                                 teks_keterangan += f" | Rencana:{target_p_awal}P -> Aktual:{tot_p_akt}P"
                             if catatan_operator.strip():
@@ -1290,7 +1395,7 @@ def render_alur_inbound_terpadu(
                             ringkasan_rak = []
                             for al in alok_valid:
                                 catat_log_mutasi(
-                                    jenis_log,
+                                    jenis_log_item,
                                     al["Kolom"],
                                     al["Baris"],
                                     it_data["item"],
@@ -1307,15 +1412,18 @@ def render_alur_inbound_terpadu(
                             lokasi_gabungan = ", ".join(ringkasan_rak)
                             pecahan_tele = f", {tot_c_akt} {satuan_c}" if tot_c_akt > 0 else ""
                             prefix_nomor = f"{idx_it}. " if len(in_cart) > 1 else ""
+                            baris_jenis_tele = f"🏷️ <b>Jenis:</b> {escape_html(meta_it['label'])}\n" if meta_it["kode"] != "REGULER" else ""
 
                             blok_tele_items.append(
                                 f"📦 <b>{prefix_nomor}Item:</b> {escape_html(it_data['item'])}\n"
-                                f"🏷️ <b>Lot:</b> <code>{escape_html(lot_aktif)}</code>\n"
+                                f"{baris_jenis_tele}"
+                                f"🔖 <b>Lot:</b> <code>{escape_html(lot_aktif)}</code>\n"
                                 f"📊 <b>Total Aktual:</b> {tot_p_akt} Pallet{pecahan_tele}\n"
                                 f"📍 <b>Penempatan:</b> {escape_html(lokasi_gabungan)} ({sisi_str})"
                             )
+                            tag_undo = f" ({meta_it['label']})" if meta_it["kode"] != "REGULER" else ""
                             ringkasan_undo_items.append(
-                                f"[{it_data['item']} | Lot: {lot_aktif}] {tot_p_akt}P{pecahan_tele} -> {lokasi_gabungan}"
+                                f"[{it_data['item']}{tag_undo} | Lot: {lot_aktif}] {tot_p_akt}P{pecahan_tele} -> {lokasi_gabungan}"
                             )
 
                         pesan_tele = (
@@ -1339,7 +1447,8 @@ def render_alur_inbound_terpadu(
                         st.toast(msg_sukses, icon="✅")
                         keys_clear = [
                             "kategori", "gramasi", "item", "pilih_part", "mode_transaksi", "in_cart",
-                            "in_lot", "in_qty_p", "in_qty_c", "in_tipe_c", "in_sisi_masuk", "in_rak_skip", "alokasi_terpilih",
+                            "in_jenis_inbound", "in_lot", "in_qty_p", "in_qty_c", "in_tipe_c",
+                            "in_sisi_masuk", "in_rak_skip", "alokasi_terpilih",
                         ] + (list(reset_keys) if reset_keys else [])
                         for k in set(keys_clear):
                             if k in st.session_state:
