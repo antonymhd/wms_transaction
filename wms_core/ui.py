@@ -965,9 +965,11 @@ def render_alur_inbound_terpadu(
                     if df_kandidat.empty:
                         semua_item_siap = False
                         st.error(
-                            "❌ Seluruh rak zona khusus JDO (E1–E4, F5–F16 & G17–G28) tercatat penuh di sistem!"
+                            "❌ Seluruh rak zona khusus JDO (E1–E4, F5–F16 & G17–G28) tercatat penuh di sistem! "
+                            "Pilih lorong manual di bawah jika aktual lapangan masih muat."
                             if part_aktif in PART_KHUSUS_TOP_TIER
-                            else "❌ Tidak ada rak kosong atau rak sejenis yang memenuhi aturan urutan FIFO dari sisi pintu ini!"
+                            else "❌ Tidak ada rak kosong atau rak sejenis yang memenuhi aturan urutan FIFO dari sisi pintu ini! "
+                            "Pilih lorong manual di bawah jika aktual lapangan masih muat."
                         )
                     else:
                         if in_is_sac:
@@ -1046,35 +1048,36 @@ def render_alur_inbound_terpadu(
                                 st.rerun()
                             st.markdown("</div>", unsafe_allow_html=True)
 
-                    # Opsi pilih lorong manual per item
-                    with st.expander(f"👻 Pilih Lorong Manual / Paksa Masuk{' (Item ' + str(idx_it + 1) + ')' if len(in_cart) > 1 else ''}"):
-                        st.caption("Gunakan jika palet masuk ke lorong tertentu yang di sistem terlihat penuh (1A–28G).")
-                        c_m1, c_m2 = st.columns(2)
-                        with c_m1:
-                            man_baris = st.selectbox("Baris (1–28)", options=BARIS_RAK_UTAMA, key=f"man_b_{prefix_app}_{idx_it}")
-                        with c_m2:
-                            kol_valid = [
-                                k for k in get_kolom_valid_baris(int(man_baris))
-                                if is_rak_valid_untuk_produk(k, int(man_baris), part_aktif)
-                            ]
-                            man_kolom = st.selectbox("Kolom", options=kol_valid, key=f"man_k_{prefix_app}_{idx_it}_{man_baris}")
+                    # Opsi pilih lorong manual hanya muncul jika rekomendasi otomatis tidak menemukan rak / semua penuh
+                    if not rencana_alokasi:
+                        with st.expander(f"👻 Pilih Lorong Manual / Paksa Masuk{' (Item ' + str(idx_it + 1) + ')' if len(in_cart) > 1 else ''}"):
+                            st.caption("Gunakan jika palet masuk ke lorong tertentu yang di sistem terlihat penuh (1A–28G).")
+                            c_m1, c_m2 = st.columns(2)
+                            with c_m1:
+                                man_baris = st.selectbox("Baris (1–28)", options=BARIS_RAK_UTAMA, key=f"man_b_{prefix_app}_{idx_it}")
+                            with c_m2:
+                                kol_valid = [
+                                    k for k in get_kolom_valid_baris(int(man_baris))
+                                    if is_rak_valid_untuk_produk(k, int(man_baris), part_aktif)
+                                ]
+                                man_kolom = st.selectbox("Kolom", options=kol_valid, key=f"man_k_{prefix_app}_{idx_it}_{man_baris}")
 
-                        if st.button(f"➡️ PAKAI RAK {man_kolom}-{man_baris}", use_container_width=True, key=f"btn_man_{prefix_app}_{idx_it}"):
-                            it_data["alokasi_terpilih"] = [
-                                {
-                                    "Kolom": man_kolom,
-                                    "Baris": int(man_baris),
-                                    "qty_p": qty_p_in,
-                                    "qty_c": qty_c_in,
-                                    "Status": "👻 Manual / Palet Bayangan",
-                                }
-                            ]
-                            it_data["_manual_override"] = True
-                            if len(in_cart) == 1:
-                                it_data.pop("_manual_override", None)
-                                st.session_state.alokasi_terpilih = it_data["alokasi_terpilih"]
-                                st.session_state.slide = 7
-                            st.rerun()
+                            if st.button(f"➡️ PAKAI RAK {man_kolom}-{man_baris}", use_container_width=True, key=f"btn_man_{prefix_app}_{idx_it}"):
+                                it_data["alokasi_terpilih"] = [
+                                    {
+                                        "Kolom": man_kolom,
+                                        "Baris": int(man_baris),
+                                        "qty_p": qty_p_in,
+                                        "qty_c": qty_c_in,
+                                        "Status": "👻 Manual / Palet Bayangan",
+                                    }
+                                ]
+                                it_data["_manual_override"] = True
+                                if len(in_cart) == 1:
+                                    it_data.pop("_manual_override", None)
+                                    st.session_state.alokasi_terpilih = it_data["alokasi_terpilih"]
+                                    st.session_state.slide = 7
+                                st.rerun()
 
                 rencana_per_item.append(rencana_alokasi)
 
@@ -1262,15 +1265,14 @@ def render_alur_inbound_terpadu(
                         opsi_label.append(f"{r['Loc']} | {r['Status']} (Sisa {r['SisaSlot']} slot)")
                         opsi_meta.append((r["Kolom"], int(r["Baris"]), r["Status"]))
 
-                for b_opt in BARIS_RAK_UTAMA:
-                    for k_opt in get_kolom_valid_baris(b_opt):
-                        loc_opt = f"{k_opt}-{b_opt}"
-                        if loc_opt in rak_sudah_dipakai or not is_rak_valid_untuk_produk(k_opt, b_opt, part_aktif):
-                            continue
-                        if any(m[0] == k_opt and m[1] == b_opt for m in opsi_meta):
-                            continue
-                        opsi_label.append(f"{loc_opt} | 👻 Palet Bayangan (Lorong Terisi Penuh di DB)")
-                        opsi_meta.append((k_opt, b_opt, "👻 Palet Bayangan"))
+                if not opsi_label:
+                    for b_opt in BARIS_RAK_UTAMA:
+                        for k_opt in get_kolom_valid_baris(b_opt):
+                            loc_opt = f"{k_opt}-{b_opt}"
+                            if loc_opt in rak_sudah_dipakai or not is_rak_valid_untuk_produk(k_opt, b_opt, part_aktif):
+                                continue
+                            opsi_label.append(f"{loc_opt} | 👻 Palet Bayangan (Lorong Terisi Penuh di DB)")
+                            opsi_meta.append((k_opt, b_opt, "👻 Palet Bayangan"))
 
                 if opsi_label:
                     c_add1, c_add2 = st.columns([2.6, 1.4])
