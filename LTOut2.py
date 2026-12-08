@@ -3,6 +3,8 @@ import inspect
 import pandas as pd
 import streamlit as st
 import wms_core as core
+from wms_core.db_store import hapus_draft_inbound, muat_draft_inbound
+from wms_core.ui import render_alur_inbound_terpadu, render_pemilihan_produk
 
 st.set_page_config(
     page_title="Outbound Plotting & QC - Rack Navigator",
@@ -28,10 +30,49 @@ DEFAULT_STATE = {
     'out_jadwal_pilih': None,
     'out_customer_pilih': None,
     'out_last_summary': None,
+    'inbound_draft': None,
+    'kategori': None,
+    'gramasi': None,
+    'item': None,
+    'pilih_part': None,
+    'in_cart': [],
+    'in_jenis_inbound': None,
+    'in_lot': None,
+    'in_qty_p': None,
+    'in_qty_c': None,
+    'in_tipe_c': None,
+    'in_sisi_masuk': "BELAKANG",
+    'in_rak_skip': [],
+    'alokasi_terpilih': None,
 }
 for k, v in DEFAULT_STATE.items():
     if k not in st.session_state:
         st.session_state[k] = v
+
+RESET_KEYS_ALL = [
+    'out_jadwal_pilih',
+    'out_customer_pilih',
+    'out_last_summary',
+    'outbound_draft',
+    '_last_out_draft_sig',
+    'kategori',
+    'gramasi',
+    'item',
+    'pilih_part',
+    'mode_transaksi',
+    'in_cart',
+    'in_jenis_inbound',
+    'in_lot',
+    'in_qty_p',
+    'in_qty_c',
+    'in_tipe_c',
+    'in_sisi_masuk',
+    'in_rak_skip',
+    'alokasi_terpilih',
+    'inbound_draft',
+    '_last_draft_sig',
+    f'_login_selected_user_{PREFIX_APP}',
+]
 
 
 def pindah_slide(tujuan):
@@ -199,29 +240,36 @@ if st.session_state.slide == 0:
 # ==========================================================
 # HEADER STATUS, NOTIFIKASI UNDO & PROGRESS BAR
 # ==========================================================
-st.session_state.mode_transaksi = "OUTBOUND_PLOT"
+if st.session_state.slide == 1 or not st.session_state.get("mode_transaksi"):
+    st.session_state.mode_transaksi = "OUTBOUND_PLOT"
+
+is_bongkaran_mode = (st.session_state.get("mode_transaksi") == "BONGKARAN")
+badge_aktif = (
+    "  |  <span style='color:#0284C7;font-weight:bold;'>🚛 INBOUND BONGKARAN</span>"
+    if is_bongkaran_mode
+    else "  |  <span style='color:#F59E0B;font-weight:bold;'>🚚 OUTBOUND STAGING</span>"
+)
+
 core.render_header_dan_undo(
     app_title="Outbound Plotting & QC - Rack Navigator",
     accent_color="#F59E0B",
     prefix_app=PREFIX_APP,
-    mode_badge="  |  <span style='color:#F59E0B;font-weight:bold;'>🚚 OUTBOUND STAGING</span>",
-    reset_keys=[
-        'out_jadwal_pilih',
-        'out_customer_pilih',
-        'out_last_summary',
-        'outbound_draft',
-        '_last_out_draft_sig',
-        f'_login_selected_user_{PREFIX_APP}'
-    ]
+    mode_badge=badge_aktif,
+    reset_keys=RESET_KEYS_ALL
 )
-core.render_progress_bar(st.session_state.slide, "OUTBOUND_PLOT")
+core.render_progress_bar(
+    st.session_state.slide,
+    "BONGKARAN" if is_bongkaran_mode else "OUTBOUND_PLOT"
+)
 
 # ==========================================================
-# AUTO-RELOAD & BANNER PEMULIHAN DRAFT OUTBOUND
+# AUTO-RELOAD & BANNER PEMULIHAN DRAFT (OUTBOUND & BONGKARAN)
 # ==========================================================
-if st.session_state.slide == 1:
-    if st.session_state.get("operator") and not st.session_state.get("outbound_draft"):
+if st.session_state.slide == 1 and st.session_state.get("operator"):
+    if not st.session_state.get("outbound_draft"):
         core.muat_draft_outbound(PREFIX_APP, st.session_state.operator)
+    if not st.session_state.get("inbound_draft"):
+        muat_draft_inbound(PREFIX_APP, st.session_state.operator)
 
 draft_out = st.session_state.get("outbound_draft")
 if draft_out and st.session_state.slide == 1:
@@ -245,6 +293,38 @@ if draft_out and st.session_state.slide == 1:
                 st.session_state.pop("_last_out_draft_sig", None)
                 st.rerun()
 
+draft_inb = st.session_state.get("inbound_draft")
+if draft_inb and st.session_state.slide == 1:
+    with st.container(border=True):
+        st.info(
+            f"💾 **Ada Draft Inbound Bongkaran Belum Selesai:** "
+            f"**{draft_inb.get('item', '-')}** (Lot: `{draft_inb.get('in_lot', '-')}`)"
+        )
+        c_bi1, c_bi2 = st.columns([2.5, 1.2])
+        with c_bi1:
+            if st.button("▶️ LANJUTKAN BONGKARAN", type="primary", use_container_width=True, key="btn_resume_bongkaran_ltout2"):
+                st.session_state.mode_transaksi = "BONGKARAN"
+                st.session_state.in_jenis_inbound = "BONGKARAN"
+                st.session_state.in_cart = draft_inb.get("in_cart") or []
+                st.session_state.kategori = draft_inb.get("kategori")
+                st.session_state.gramasi = draft_inb.get("gramasi")
+                st.session_state.item = draft_inb.get("item")
+                st.session_state.pilih_part = draft_inb.get("pilih_part")
+                st.session_state.in_lot = draft_inb.get("in_lot")
+                st.session_state.in_qty_p = draft_inb.get("in_qty_p")
+                st.session_state.in_qty_c = draft_inb.get("in_qty_c")
+                st.session_state.in_tipe_c = draft_inb.get("in_tipe_c")
+                st.session_state.in_sisi_masuk = draft_inb.get("in_sisi_masuk") or "BELAKANG"
+                st.session_state.in_rak_skip = draft_inb.get("in_rak_skip") or []
+                st.session_state.alokasi_terpilih = draft_inb.get("alokasi_terpilih") or []
+                pindah_slide(int(draft_inb.get("last_slide") or 6))
+                st.rerun()
+        with c_bi2:
+            if st.button("🗑️ Hapus", use_container_width=True, key="btn_del_draft_bongkaran_ltout2"):
+                hapus_draft_inbound(PREFIX_APP, st.session_state.operator)
+                st.session_state.inbound_draft = None
+                st.rerun()
+
 # Muat data rak, QC map & jadwal pengiriman PPIC
 semua_data = core.get_all_racking_data() or []
 qc_map = core.get_qc_approval_map() or {}
@@ -265,9 +345,24 @@ else:
     df_plotted_rak = pd.DataFrame()
 
 # ==========================================================
-# SLIDE 1: PILIH JADWAL KIRIM & CUSTOMER
+# SLIDE 1: TOMBOL BONGKARAN + PILIH JADWAL KIRIM & CUSTOMER
 # ==========================================================
 if st.session_state.slide == 1:
+    if st.button("📥 INBOUND BONGKARAN (PLANT LAIN)", use_container_width=True, key="btn_start_bongkaran_ltout2"):
+        st.session_state.mode_transaksi = "BONGKARAN"
+        st.session_state.in_jenis_inbound = "BONGKARAN"
+        st.session_state.in_cart = []
+        st.session_state.in_sisi_masuk = "BELAKANG"
+        for k_rst in [
+            "kategori", "gramasi", "item", "pilih_part",
+            "in_lot", "in_qty_p", "in_qty_c", "in_tipe_c",
+            "in_rak_skip", "alokasi_terpilih",
+        ]:
+            st.session_state[k_rst] = None
+        pindah_slide(2)
+        st.rerun()
+
+    st.divider()
     st.markdown("### 📅 1. Pilih Jadwal Kirim & Customer")
 
     jadwal_set = set()
@@ -347,6 +442,28 @@ if st.session_state.slide == 1:
                     st.session_state.out_customer_pilih = cust_name
                     pindah_slide(2)
                     st.rerun()
+
+# ==========================================================
+# ALUR INBOUND BONGKARAN (SLIDE 2 - 7)
+# ==========================================================
+elif is_bongkaran_mode:
+    if st.session_state.slide in (2, 3, 4):
+        render_pemilihan_produk(
+            df_master,
+            allow_back_to_slide1=True,
+            back_label="🔙 KEMBALI KE JADWAL PENGIRIMAN",
+        )
+    elif st.session_state.slide in (5, 6, 7):
+        render_alur_inbound_terpadu(
+            prefix_app=PREFIX_APP,
+            judul_inbound="Inbound Bongkaran (Plant Lain)",
+            default_sisi_masuk="BELAKANG",
+            jenis_log="INBOUND BONGKARAN (Remote)",
+            judul_tele="INBOUND BONGKARAN - RACK NAVIGATOR",
+            mode_undo_label="INBOUND BONGKARAN",
+            reset_keys=RESET_KEYS_ALL,
+            max_items=2,
+        )
 
 # ==========================================================
 # SLIDE 2: DAFTAR LOKASI APPROVED QC & KONFIRMASI TURUN KE S-1
