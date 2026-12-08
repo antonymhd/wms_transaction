@@ -67,19 +67,19 @@ def get_rqc_roles_config() -> dict:
     return {
         "cup_natural_color": {
             "label": "PIC Cup Natural & Cup Color",
-            "pin": str(sec_pins.get("cup_natural_color", "1111")).strip(),
+            "pin": str(sec_pins.get("cup_natural_color", "1011")).strip(),
             "categories": ["Cup Natural", "Cup Color"],
             "badge": "🟢 Cup Natural & 🌸 Cup Color",
         },
         "cup_printing": {
             "label": "PIC Cup Printing",
-            "pin": str(sec_pins.get("cup_printing", "2222")).strip(),
+            "pin": str(sec_pins.get("cup_printing", "2202")).strip(),
             "categories": ["Cup Printing"],
             "badge": "🟠 Cup Printing",
         },
         "preform": {
             "label": "PIC Preform",
-            "pin": str(sec_pins.get("preform", "3333")).strip(),
+            "pin": str(sec_pins.get("preform", "3330")).strip(),
             "categories": ["All Preform"],
             "badge": "🔵 All Preform",
         },
