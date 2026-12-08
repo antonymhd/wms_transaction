@@ -1,5 +1,6 @@
 # wms_core/ui.py
 import hmac
+import re
 from datetime import datetime, timedelta
 from io import BytesIO
 import pandas as pd
@@ -167,6 +168,7 @@ def render_progress_bar(current_slide: int, mode_transaksi: str):
         "OUTBOUND_PLOT": (["Jadwal & Customer", "Turun ke Staging", "Selesai"], {1: 1, 2: 2, 3: 3}),
         "OUTBOUND_QC": (["Kategori", "Gramasi", "Item", "Rak Approved", "Staging"], {2: 1, 3: 2, 4: 3, 5: 4, 6: 5}),
         "INBOUND": (["Aksi", "Kategori", "Item", "Input", "Lokasi", "Selesai"], {1: 1, 2: 2, 3: 2, 4: 3, 5: 4, 6: 5, 7: 6}),
+        "BONGKARAN": (["Menu", "Kategori", "Item", "Input", "Lokasi", "Selesai"], {1: 1, 2: 2, 3: 2, 4: 3, 5: 4, 6: 5, 7: 6}),
         "INBOUND_SISA": (["Aksi", "Kategori", "Item", "Input", "Lokasi", "Selesai"], {1: 1, 2: 2, 3: 2, 4: 3, 5: 4, 6: 5, 7: 6}),
         "WIP": (["Aksi", "Kategori", "Item", "Lokasi", "Selesai"], {1: 1, 2: 2, 3: 2, 4: 3, 5: 4, 6: 5}),
         "OUTBOUND": (["Aksi", "Kategori", "Item", "Lokasi", "Selesai"], {1: 1, 2: 2, 3: 2, 4: 3, 5: 4, 6: 5}),
@@ -225,6 +227,8 @@ def render_header_dan_undo(app_title, accent_color, prefix_app, mode_badge="", r
                 st.session_state.in_cart = []
             if "in_jenis_inbound" in st.session_state:
                 st.session_state.in_jenis_inbound = None
+            if "mode_transaksi" in st.session_state:
+                st.session_state.mode_transaksi = None
             if reset_keys:
                 for rk in reset_keys:
                     st.session_state[rk] = None
@@ -235,7 +239,7 @@ def render_header_dan_undo(app_title, accent_color, prefix_app, mode_badge="", r
     # Sinyal audit palet bayangan khusus untuk aplikasi Outbound (LTOut / LTOut2)
     pref_up = str(prefix_app or "").strip().upper()
     mode_now = str(st.session_state.get("mode_transaksi") or "").strip().upper()
-    if pref_up.startswith(("OUT", "LTOUT")) or mode_now in {"OUTBOUND", "OUTBOUND_PLOT", "OUTBOUND_QC", "STAGING"}:
+    if pref_up.startswith(("OUT", "LTOUT")) or mode_now in {"OUTBOUND", "OUTBOUND_PLOT", "OUTBOUND_QC", "STAGING", "BONGKARAN"}:
         lorong_ov = get_daftar_lorong_overcapacity(get_all_racking_data())
         if lorong_ov:
             ringkas_ov = ", ".join(
@@ -425,10 +429,19 @@ def render_login_operator(
                         st.error(f"❌ {res}")
 
 
-def render_pemilihan_produk(df_master: pd.DataFrame, allow_back_to_slide1: bool = True):
-    df_aktif = get_df_master_terfilter(df_master)
+def render_pemilihan_produk(df_master: pd.DataFrame, allow_back_to_slide1: bool = True, back_label: str = "🔙 GANTI AKSI"):
+    mode_now = str(st.session_state.get("mode_transaksi") or "").strip().upper()
+    if mode_now == "BONGKARAN":
+        df_aktif = df_master.copy() if df_master is not None else pd.DataFrame()
+        if not df_aktif.empty and "Part Number" in df_aktif.columns:
+            df_aktif = df_aktif[
+                ~df_aktif["Part Number"].astype(str).str.strip().str.upper().str.startswith("MJS")
+            ].copy()
+    else:
+        df_aktif = get_df_master_terfilter(df_master)
+
     in_cart = st.session_state.get("in_cart") or []
-    sedang_item_2 = st.session_state.get("mode_transaksi") == "INBOUND" and len(in_cart) >= 1
+    sedang_item_2 = mode_now in {"INBOUND", "BONGKARAN"} and len(in_cart) >= 1
 
     if sedang_item_2:
         it1 = in_cart[0]
@@ -447,16 +460,23 @@ def render_pemilihan_produk(df_master: pd.DataFrame, allow_back_to_slide1: bool 
                 st.rerun()
 
     if st.session_state.slide == 2:
-        if not sedang_item_2 and allow_back_to_slide1 and st.button("🔙 GANTI AKSI"):
+        if not sedang_item_2 and allow_back_to_slide1 and st.button(back_label):
             st.session_state.mode_transaksi = None
+            st.session_state.in_jenis_inbound = None
             st.session_state.in_cart = []
             st.session_state.slide = 1
             st.rerun()
 
         judul_kat = "### Pilih Kategori Produk (Item ke-2)" if sedang_item_2 else "### Pilih Kategori Produk"
         st.markdown(judul_kat)
-        if st.session_state.get("mode_transaksi") == "WIP":
+        if mode_now == "WIP":
             st.caption("🏭 *Menampilkan khusus item bahan WIP (Seluruh Preform, Cup Color, & Cup Mountea/JDB).*")
+        elif mode_now == "BONGKARAN":
+            st.caption("🚛 *Inbound Bongkaran: Menampilkan khusus item dari plant lain (Part Number non-MJS).*")
+
+        if df_aktif.empty:
+            st.warning("⚠️ Tidak ada daftar item yang tersedia untuk mode ini pada Master Data.")
+            return
 
         if sedang_item_2 and in_cart[0].get("kategori") and in_cart[0].get("gramasi"):
             kat1 = in_cart[0]["kategori"]
@@ -471,8 +491,12 @@ def render_pemilihan_produk(df_master: pd.DataFrame, allow_back_to_slide1: bool 
                 st.session_state.slide = 4
                 st.rerun()
 
-        urutan_kategori = ["PREFORM", "CUP NATURAL", "CUP COLOR", "CUP PRINTING", "CAP"]
-        kategori_ada = [k for k in urutan_kategori if k in set(df_aktif["Kategori"].unique())] or urutan_kategori
+        urutan_kategori = ["PREFORM", "CUP NATURAL", "CUP COLOR", "CUP PRINTING", "CAP", "LAINNYA"]
+        kategori_unik = set(df_aktif["Kategori"].unique())
+        kategori_ada = [k for k in urutan_kategori if k in kategori_unik]
+        for k_extra in sorted(kategori_unik):
+            if k_extra not in kategori_ada:
+                kategori_ada.append(k_extra)
 
         for i in range(0, len(kategori_ada), 2):
             cols = st.columns(2)
@@ -557,6 +581,14 @@ def _bangun_payload_draft_inbound(in_cart: list, last_slide: int) -> dict:
 
 def _meta_jenis_inbound(kode_jenis: str, default_jenis_log: str) -> dict:
     kode = str(kode_jenis or "REGULER").strip().upper()
+    if kode == "BONGKARAN":
+        return {
+            "kode": "BONGKARAN",
+            "label": "🚛 Inbound Bongkaran",
+            "badge_html": "<span style='color:#0284C7;font-weight:bold;'>🚛 BONGKARAN</span>",
+            "jenis_log": "INBOUND BONGKARAN (Remote)",
+            "mode_fifo_retur": True,
+        }
     if kode == "RETUR_WIP":
         return {
             "kode": "RETUR_WIP",
@@ -582,6 +614,24 @@ def _meta_jenis_inbound(kode_jenis: str, default_jenis_log: str) -> dict:
     }
 
 
+def _parse_lot_bongkaran_awal(lot_str: str, default_date):
+    raw = str(lot_str or "").strip()
+    if not raw.lower().startswith("bongkaran"):
+        return "", default_date
+    sisa = raw[len("bongkaran"):].strip()
+    m_date = re.search(r"(\d{6})$", sisa)
+    tgl_hasil = default_date
+    plant_hasil = sisa
+    if m_date:
+        ddmmyy = m_date.group(1)
+        plant_hasil = sisa[:m_date.start()].strip()
+        try:
+            tgl_hasil = datetime.strptime(ddmmyy, "%d%m%y").date()
+        except Exception:
+            tgl_hasil = default_date
+    return plant_hasil, tgl_hasil
+
+
 def render_alur_inbound_terpadu(
     prefix_app, judul_inbound, default_sisi_masuk: str = "BELAKANG",
     jenis_log: str = "INBOUND (Remote)", judul_tele: str = "INBOUND - RACK NAVIGATOR",
@@ -590,6 +640,10 @@ def render_alur_inbound_terpadu(
     if st.session_state.get("in_cart") is None:
         st.session_state.in_cart = []
     in_cart = st.session_state.in_cart
+
+    mode_now = str(st.session_state.get("mode_transaksi") or "").strip().upper()
+    kode_state_awal = str(st.session_state.get("in_jenis_inbound") or "").strip().upper()
+    is_bongkaran_flow = (mode_now == "BONGKARAN") or (kode_state_awal == "BONGKARAN")
 
     # ==========================================================
     # SLIDE 5: INPUT LOT & QTY (ITEM KE-1 ATAU ITEM KE-2)
@@ -628,132 +682,172 @@ def render_alur_inbound_terpadu(
             "BELAKANG (Normal - Lanjut Antrean Belakang)",
             "DEPAN (Push-Back - Dorong Stok Lama ke Dalam)",
         ]
-        idx_default_sisi = 1 if st.session_state.get("in_sisi_masuk", default_sisi_masuk) == "DEPAN" else 0
+        sisi_pref = st.session_state.get("in_sisi_masuk") or ("BELAKANG" if is_bongkaran_flow else default_sisi_masuk)
+        idx_default_sisi = 1 if sisi_pref == "DEPAN" else 0
         now_jkt = get_waktu_jkt()
         shift_kerja_wib, shift_lot_terkunci, tgl_lot_terkunci = hitung_lot_terkunci_wib(now_jkt)
 
         with st.container(border=True):
-            st.markdown("**📋 Jenis Barang Masuk:**")
-            opsi_jenis_inb = [
-                "🏭 Produksi Baru (Reguler)",
-                "♻️ Pengembalian WIP (Retur Produksi)",
-                "🩺 OK Treatment (Rilis Treatment QC)",
-            ]
-            kode_awal = str(st.session_state.get("in_jenis_inbound") or "REGULER").strip().upper()
-            idx_jenis_default = 1 if kode_awal == "RETUR_WIP" else (2 if kode_awal == "OK_TREATMENT" else 0)
-            pilihan_jenis_str = st.radio(
-                "Pilih asal barang masuk:",
-                options=opsi_jenis_inb,
-                index=idx_jenis_default,
-                label_visibility="collapsed",
-                key=f"jenis_inb_{prefix_app}_{item_ke}",
-            )
+            if is_bongkaran_flow:
+                jenis_kode_aktif = "BONGKARAN"
+                is_mode_retur_fifo = True
+                st.markdown("**🚛 Inbound Bongkaran (Barang Datang dari Plant Lain):**")
 
-            if pilihan_jenis_str.startswith("♻️"):
-                jenis_kode_aktif = "RETUR_WIP"
-            elif pilihan_jenis_str.startswith("🩺"):
-                jenis_kode_aktif = "OK_TREATMENT"
+                default_plant, default_tgl_bongkar = _parse_lot_bongkaran_awal(
+                    st.session_state.get("in_lot") or "",
+                    now_jkt.date(),
+                )
+                c_b1, c_b2 = st.columns([1.6, 1.4])
+                with c_b1:
+                    asal_plant = st.text_input(
+                        "Nama Plant Asal (Opsional)",
+                        value=default_plant,
+                        placeholder="Default: Bongkaran (cth: Cikarang)",
+                        key=f"bongkaran_plant_{prefix_app}_{item_ke}",
+                    )
+                with c_b2:
+                    tgl_bongkar = st.date_input(
+                        "Tanggal Bongkaran (FIFO)",
+                        value=default_tgl_bongkar,
+                        format="DD/MM/YYYY",
+                        key=f"bongkaran_tgl_{prefix_app}_{item_ke}",
+                    )
+
+                plant_clean = re.sub(r"^bongkaran\b\s*", "", asal_plant.strip(), flags=re.IGNORECASE)
+                plant_clean = " ".join(plant_clean.split())
+                prefix_lot = f"Bongkaran {plant_clean}" if plant_clean else "Bongkaran"
+                in_lot = f"{prefix_lot} {tgl_bongkar.strftime('%d%m%y')}"
+
+                st.caption("📅 *Tanggal pembongkaran (`ddmmyy`) digunakan untuk urutan FIFO saat masuk maupun keluar dari rak.*")
+                st.markdown(
+                    f"<div style='background:rgba(2,132,199,0.12); border:1px solid #0284C7; "
+                    f"padding:8px 12px; border-radius:8px; text-align:center; margin-top:4px;'>"
+                    f"Hasil Nomor Lot Bongkaran: "
+                    f"<span style='font-size:20px; font-weight:bold; letter-spacing:1px;'>{escape_html(in_lot)}</span>"
+                    f"</div>",
+                    unsafe_allow_html=True,
+                )
             else:
-                jenis_kode_aktif = "REGULER"
+                st.markdown("**📋 Jenis Barang Masuk:**")
+                opsi_jenis_inb = [
+                    "🏭 Produksi Baru (Reguler)",
+                    "♻️ Pengembalian WIP (Retur Produksi)",
+                    "🩺 OK Treatment (Rilis Treatment QC)",
+                ]
+                idx_jenis_default = 1 if kode_state_awal == "RETUR_WIP" else (2 if kode_state_awal == "OK_TREATMENT" else 0)
+                pilihan_jenis_str = st.radio(
+                    "Pilih asal barang masuk:",
+                    options=opsi_jenis_inb,
+                    index=idx_jenis_default,
+                    label_visibility="collapsed",
+                    key=f"jenis_inb_{prefix_app}_{item_ke}",
+                )
 
-            is_mode_retur_fifo = jenis_kode_aktif in {"RETUR_WIP", "OK_TREATMENT"}
+                if pilihan_jenis_str.startswith("♻️"):
+                    jenis_kode_aktif = "RETUR_WIP"
+                elif pilihan_jenis_str.startswith("🩺"):
+                    jenis_kode_aktif = "OK_TREATMENT"
+                else:
+                    jenis_kode_aktif = "REGULER"
 
-            st.markdown("**🏷️ Susun Nomor Lot Produksi:**")
-            lot_awal = str(st.session_state.get("in_lot") or "").strip().upper()
+                is_mode_retur_fifo = jenis_kode_aktif in {"RETUR_WIP", "OK_TREATMENT"}
 
-            opsi_mesin = ["1", "2", "3", "4", "5", "6"]
-            opsi_grup = ["A", "B", "C", "D"]
-            opsi_shift = ["1", "2", "3"]
-            idx_m, idx_g = 0, 0
-            idx_s = opsi_shift.index(shift_lot_terkunci)
-            tgl_default_form = tgl_lot_terkunci
+                st.markdown("**🏷️ Susun Nomor Lot Produksi:**")
+                lot_awal = str(st.session_state.get("in_lot") or "").strip().upper()
 
-            if len(lot_awal) == 9:
-                if lot_awal[0] in opsi_mesin:
-                    idx_m = opsi_mesin.index(lot_awal[0])
-                if lot_awal[1] in opsi_grup:
-                    idx_g = opsi_grup.index(lot_awal[1])
+                opsi_mesin = ["1", "2", "3", "4", "5", "6"]
+                opsi_grup = ["A", "B", "C", "D"]
+                opsi_shift = ["1", "2", "3"]
+                idx_m, idx_g = 0, 0
+                idx_s = opsi_shift.index(shift_lot_terkunci)
+                tgl_default_form = tgl_lot_terkunci
+
+                if len(lot_awal) == 9:
+                    if lot_awal[0] in opsi_mesin:
+                        idx_m = opsi_mesin.index(lot_awal[0])
+                    if lot_awal[1] in opsi_grup:
+                        idx_g = opsi_grup.index(lot_awal[1])
+                    if is_mode_retur_fifo:
+                        if lot_awal[2] in opsi_shift:
+                            idx_s = opsi_shift.index(lot_awal[2])
+                        try:
+                            tgl_default_form = datetime.strptime(lot_awal[3:], "%d%m%y").date()
+                        except Exception:
+                            tgl_default_form = tgl_lot_terkunci
+
+                c_l1, c_l2, c_l3, c_l4 = st.columns([1, 1, 1, 1.8])
+                with c_l1:
+                    sel_mesin = st.selectbox("Mesin", opsi_mesin, index=idx_m, key=f"lot_m_{prefix_app}_{item_ke}")
+                with c_l2:
+                    sel_grup = st.selectbox("Grup", opsi_grup, index=idx_g, key=f"lot_g_{prefix_app}_{item_ke}")
+
                 if is_mode_retur_fifo:
-                    if lot_awal[2] in opsi_shift:
-                        idx_s = opsi_shift.index(lot_awal[2])
-                    try:
-                        tgl_default_form = datetime.strptime(lot_awal[3:], "%d%m%y").date()
-                    except Exception:
-                        tgl_default_form = tgl_lot_terkunci
+                    with c_l3:
+                        sel_shift = st.selectbox(
+                            "Shift",
+                            opsi_shift,
+                            index=idx_s,
+                            disabled=False,
+                            key=f"lot_s_retur_{prefix_app}_{item_ke}",
+                        )
+                    with c_l4:
+                        sel_tgl = st.date_input(
+                            "Tanggal",
+                            value=tgl_default_form,
+                            format="DD/MM/YYYY",
+                            disabled=False,
+                            key=f"lot_d_retur_{prefix_app}_{item_ke}",
+                        )
 
-            c_l1, c_l2, c_l3, c_l4 = st.columns([1, 1, 1, 1.8])
-            with c_l1:
-                sel_mesin = st.selectbox("Mesin", opsi_mesin, index=idx_m, key=f"lot_m_{prefix_app}_{item_ke}")
-            with c_l2:
-                sel_grup = st.selectbox("Grup", opsi_grup, index=idx_g, key=f"lot_g_{prefix_app}_{item_ke}")
-
-            if is_mode_retur_fifo:
-                with c_l3:
-                    sel_shift = st.selectbox(
-                        "Shift",
-                        opsi_shift,
-                        index=idx_s,
-                        disabled=False,
-                        key=f"lot_s_retur_{prefix_app}_{item_ke}",
+                    ket_banner_retur = (
+                        "Pengembalian WIP — Input Lot asli palet retur agar tergabung ke Lot serupa & terjaga urutan FIFO."
+                        if jenis_kode_aktif == "RETUR_WIP"
+                        else "OK Treatment — Input Lot asli hasil treatment QC agar tergabung ke Lot serupa & terjaga urutan FIFO."
                     )
-                with c_l4:
-                    sel_tgl = st.date_input(
-                        "Tanggal",
-                        value=tgl_default_form,
-                        format="DD/MM/YYYY",
-                        disabled=False,
-                        key=f"lot_d_retur_{prefix_app}_{item_ke}",
-                    )
+                    warna_border_lot = "#F59E0B" if jenis_kode_aktif == "RETUR_WIP" else "#3B82F6"
+                    warna_bg_lot = "rgba(245,158,11,0.12)" if jenis_kode_aktif == "RETUR_WIP" else "rgba(59,130,246,0.12)"
+                    st.caption(f"🔓 *{ket_banner_retur}*")
 
-                ket_banner_retur = (
-                    "Pengembalian WIP — Input Lot asli palet retur agar tergabung ke Lot serupa & terjaga urutan FIFO."
-                    if jenis_kode_aktif == "RETUR_WIP"
-                    else "OK Treatment — Input Lot asli hasil treatment QC agar tergabung ke Lot serupa & terjaga urutan FIFO."
-                )
-                warna_border_lot = "#F59E0B" if jenis_kode_aktif == "RETUR_WIP" else "#3B82F6"
-                warna_bg_lot = "rgba(245,158,11,0.12)" if jenis_kode_aktif == "RETUR_WIP" else "rgba(59,130,246,0.12)"
-                st.caption(f"🔓 *{ket_banner_retur}*")
-
-                in_lot = f"{sel_mesin}{sel_grup}{sel_shift}{sel_tgl.strftime('%d%m%y')}"
-                st.markdown(
-                    f"<div style='background:{warna_bg_lot}; border:1px solid {warna_border_lot}; "
-                    f"padding:8px 12px; border-radius:8px; text-align:center; margin-top:4px;'>"
-                    f"Nomor Lot Asli ({'Pengembalian WIP' if jenis_kode_aktif == 'RETUR_WIP' else 'OK Treatment'}): "
-                    f"<span style='font-size:20px; font-weight:bold; letter-spacing:1.5px;'>{in_lot}</span>"
-                    f"</div>",
-                    unsafe_allow_html=True,
-                )
-            else:
-                with c_l3:
-                    sel_shift = st.selectbox(
-                        "Shift",
-                        opsi_shift,
-                        index=idx_s,
-                        disabled=True,
-                        key=f"lot_s_{prefix_app}_{item_ke}_{shift_lot_terkunci}",
+                    in_lot = f"{sel_mesin}{sel_grup}{sel_shift}{sel_tgl.strftime('%d%m%y')}"
+                    st.markdown(
+                        f"<div style='background:{warna_bg_lot}; border:1px solid {warna_border_lot}; "
+                        f"padding:8px 12px; border-radius:8px; text-align:center; margin-top:4px;'>"
+                        f"Nomor Lot Asli ({'Pengembalian WIP' if jenis_kode_aktif == 'RETUR_WIP' else 'OK Treatment'}): "
+                        f"<span style='font-size:20px; font-weight:bold; letter-spacing:1.5px;'>{in_lot}</span>"
+                        f"</div>",
+                        unsafe_allow_html=True,
                     )
-                with c_l4:
-                    sel_tgl = st.date_input(
-                        "Tanggal",
-                        value=tgl_lot_terkunci,
-                        format="DD/MM/YYYY",
-                        disabled=True,
-                        key=f"lot_d_{prefix_app}_{item_ke}_{tgl_lot_terkunci.strftime('%d%m%y')}",
+                else:
+                    with c_l3:
+                        sel_shift = st.selectbox(
+                            "Shift",
+                            opsi_shift,
+                            index=idx_s,
+                            disabled=True,
+                            key=f"lot_s_{prefix_app}_{item_ke}_{shift_lot_terkunci}",
+                        )
+                    with c_l4:
+                        sel_tgl = st.date_input(
+                            "Tanggal",
+                            value=tgl_lot_terkunci,
+                            format="DD/MM/YYYY",
+                            disabled=True,
+                            key=f"lot_d_{prefix_app}_{item_ke}_{tgl_lot_terkunci.strftime('%d%m%y')}",
+                        )
+
+                    st.caption(
+                        f"🔒 *Jam kerja **Shift {shift_kerja_wib}** ({now_jkt.strftime('%H:%M WIB')}): "
+                        f"Lot otomatis terkunci ke produksi **Shift {sel_shift}**, tanggal **{sel_tgl.strftime('%d/%m/%Y')}**.*"
                     )
 
-                st.caption(
-                    f"🔒 *Jam kerja **Shift {shift_kerja_wib}** ({now_jkt.strftime('%H:%M WIB')}): "
-                    f"Lot otomatis terkunci ke produksi **Shift {sel_shift}**, tanggal **{sel_tgl.strftime('%d/%m/%Y')}**.*"
-                )
-
-                in_lot = f"{sel_mesin}{sel_grup}{sel_shift}{sel_tgl.strftime('%d%m%y')}"
-                st.markdown(
-                    f"<div style='background:rgba(16,185,129,0.12); border:1px solid #10B981; "
-                    f"padding:8px 12px; border-radius:8px; text-align:center; margin-top:4px;'>"
-                    f"Hasil Nomor Lot: <span style='font-size:20px; font-weight:bold; letter-spacing:1.5px;'>{in_lot}</span>"
-                    f"</div>",
-                    unsafe_allow_html=True,
-                )
+                    in_lot = f"{sel_mesin}{sel_grup}{sel_shift}{sel_tgl.strftime('%d%m%y')}"
+                    st.markdown(
+                        f"<div style='background:rgba(16,185,129,0.12); border:1px solid #10B981; "
+                        f"padding:8px 12px; border-radius:8px; text-align:center; margin-top:4px;'>"
+                        f"Hasil Nomor Lot: <span style='font-size:20px; font-weight:bold; letter-spacing:1.5px;'>{in_lot}</span>"
+                        f"</div>",
+                        unsafe_allow_html=True,
+                    )
 
         with st.container(border=True):
             c_q1, c_q2 = st.columns(2)
@@ -780,6 +874,7 @@ def render_alur_inbound_terpadu(
 
         def _rakit_entry_item_sekarang():
             sisi_val = "DEPAN" if sisi_pilihan.startswith("DEPAN") else "BELAKANG"
+            lot_final = in_lot.strip() if jenis_kode_aktif == "BONGKARAN" else in_lot.strip().upper()
             return {
                 "kategori": st.session_state.get("kategori") or "",
                 "gramasi": st.session_state.get("gramasi") or "",
@@ -787,7 +882,7 @@ def render_alur_inbound_terpadu(
                 "pilih_part": str(st.session_state.pilih_part).strip().upper(),
                 "jenis_inbound": jenis_kode_aktif,
                 "mode_fifo_retur": is_mode_retur_fifo,
-                "in_lot": in_lot.strip().upper(),
+                "in_lot": lot_final,
                 "in_qty_p": int(in_qty_p),
                 "in_qty_c": int(in_qty_c),
                 "in_tipe_c": satuan_otomatis,
@@ -808,10 +903,12 @@ def render_alur_inbound_terpadu(
                     else:
                         st.session_state.in_cart = in_cart + [_rakit_entry_item_sekarang()]
                         for k_rst in [
-                            "item", "pilih_part", "in_jenis_inbound", "in_lot",
+                            "item", "pilih_part", "in_lot",
                             "in_qty_p", "in_qty_c", "in_tipe_c", "in_rak_skip", "alokasi_terpilih",
                         ]:
                             st.session_state[k_rst] = None
+                        if not is_bongkaran_flow:
+                            st.session_state.in_jenis_inbound = None
                         st.session_state.slide = 2
                         st.rerun()
             with c_act2:
@@ -857,7 +954,7 @@ def render_alur_inbound_terpadu(
     # ==========================================================
     elif st.session_state.slide == 6:
         if not in_cart and st.session_state.get("item"):
-            kode_fallback = str(st.session_state.get("in_jenis_inbound") or "REGULER").strip().upper()
+            kode_fallback = "BONGKARAN" if is_bongkaran_flow else str(st.session_state.get("in_jenis_inbound") or "REGULER").strip().upper()
             in_cart = [
                 {
                     "kategori": st.session_state.get("kategori") or "",
@@ -865,7 +962,7 @@ def render_alur_inbound_terpadu(
                     "item": st.session_state.item,
                     "pilih_part": str(st.session_state.pilih_part).strip().upper(),
                     "jenis_inbound": kode_fallback,
-                    "mode_fifo_retur": kode_fallback in {"RETUR_WIP", "OK_TREATMENT"},
+                    "mode_fifo_retur": kode_fallback in {"RETUR_WIP", "OK_TREATMENT", "BONGKARAN"},
                     "in_lot": str(st.session_state.in_lot or "").strip(),
                     "in_qty_p": int(st.session_state.in_qty_p or 0),
                     "in_qty_c": int(st.session_state.in_qty_c or 0),
@@ -885,7 +982,7 @@ def render_alur_inbound_terpadu(
                 st.session_state.gramasi = last_it.get("gramasi") or ""
                 st.session_state.item = last_it["item"]
                 st.session_state.pilih_part = last_it["pilih_part"]
-                st.session_state.in_jenis_inbound = last_it.get("jenis_inbound") or "REGULER"
+                st.session_state.in_jenis_inbound = last_it.get("jenis_inbound") or ("BONGKARAN" if is_bongkaran_flow else "REGULER")
                 st.session_state.in_lot = last_it["in_lot"]
                 st.session_state.in_qty_p = last_it["in_qty_p"]
                 st.session_state.in_qty_c = last_it["in_qty_c"]
@@ -925,7 +1022,7 @@ def render_alur_inbound_terpadu(
                 with st.container(border=True):
                     st.markdown(f"📦 {format_nama_warna_bold(it_data['item'])}")
                     st.markdown(
-                        f"<div style='font-size:13px; opacity:0.9;'>Lot: <strong>{lot_aktif}</strong>  |  "
+                        f"<div style='font-size:13px; opacity:0.9;'>Lot: <strong>{escape_html(lot_aktif)}</strong>  |  "
                         f"Total: <strong>{qty_p_in} Pallet{teks_pec_hdr}</strong>  |  "
                         f"Masuk: <span style='color:{sisi_color}; font-weight:bold;'>{sisi_label.upper()}</span>"
                         f"{badge_jenis_hdr}</div>",
@@ -1082,7 +1179,6 @@ def render_alur_inbound_terpadu(
                 rencana_per_item.append(rencana_alokasi)
 
                 # Simulasi slot item ini ke memori sebelum menghitung rekomendasi item berikutnya
-                # agar 2 item berbeda tidak dialokasikan ke baris rak yang sama
                 for al_sim in rencana_alokasi:
                     jml_sim = int(al_sim["qty_p"]) + (1 if int(al_sim["qty_c"]) > 0 else 0)
                     plt_ke_sim = 0.0 if sisi_masuk == "DEPAN" else 999.0
@@ -1134,7 +1230,7 @@ def render_alur_inbound_terpadu(
             st.rerun()
 
         if not in_cart and st.session_state.get("item"):
-            kode_fallback = str(st.session_state.get("in_jenis_inbound") or "REGULER").strip().upper()
+            kode_fallback = "BONGKARAN" if is_bongkaran_flow else str(st.session_state.get("in_jenis_inbound") or "REGULER").strip().upper()
             in_cart = [
                 {
                     "kategori": st.session_state.get("kategori") or "",
@@ -1142,7 +1238,7 @@ def render_alur_inbound_terpadu(
                     "item": st.session_state.item,
                     "pilih_part": str(st.session_state.pilih_part).strip().upper(),
                     "jenis_inbound": kode_fallback,
-                    "mode_fifo_retur": kode_fallback in {"RETUR_WIP", "OK_TREATMENT"},
+                    "mode_fifo_retur": kode_fallback in {"RETUR_WIP", "OK_TREATMENT", "BONGKARAN"},
                     "in_lot": str(st.session_state.in_lot or "").strip(),
                     "in_qty_p": int(st.session_state.in_qty_p or 0),
                     "in_qty_c": int(st.session_state.in_qty_c or 0),
