@@ -1,11 +1,11 @@
-import streamlit as st
-import pandas as pd
-from supabase import create_client, Client
-from postgrest.exceptions import APIError
-import re
 import copy
 import hmac
+import re
 from datetime import datetime, timedelta, timezone
+import pandas as pd
+from postgrest.exceptions import APIError
+import streamlit as st
+from supabase import Client, create_client
 
 # ==========================================================
 # 1. KONFIGURASI HALAMAN & SESSION STATE
@@ -22,7 +22,6 @@ DEFAULT_SESSION_STATE = {
     'rqc_role_key': "",
     'rqc_role_label': "",
     'rqc_allowed_categories': [],
-    'rqc_operator_name': "",
     'rqc_slide': 1,
     'selected_jk': "",
     'selected_tp': "",
@@ -38,7 +37,7 @@ for k_st, v_st in DEFAULT_SESSION_STATE.items():
         st.session_state[k_st] = copy.deepcopy(v_st)
 
 # ==========================================================
-# 2. INIT SUPABASE & KONSTANTA TABEL
+# 2. INIT SUPABASE, KONSTANTA TABEL & PIN 4 DIGIT PIC RQC
 # ==========================================================
 TBL_STOK_RAK = 'uji_coba_rak'
 TBL_JADWAL_PENGIRIMAN = 'jadwal_pengiriman'
@@ -668,7 +667,6 @@ def bangun_kandidat_stok_bebas_fifo(
     if sub_item.empty:
         return []
 
-    # Hitung slot tertinggi per (Kolom, Baris) di seluruh rak untuk deteksi halangan depan
     max_plt_rak_map = (
         df_rak.groupby(['Kolom', 'Baris'])['Pallet Ke']
         .max()
@@ -716,7 +714,6 @@ def bangun_kandidat_stok_bebas_fifo(
             "Total Pcs": int(pcs_grp),
         })
 
-    # Urutkan Strict FIFO terlebih dahulu, lalu yang tidak terhalang di depan, lalu lokasi rak
     kandidat_list.sort(key=lambda x: (x["Tgl_Sort"], x["Terhalang"], x["Kolom"], x["Baris"]))
     return kandidat_list
 
@@ -807,7 +804,6 @@ def eksekusi_approve_stok_rak(
         baris_records = [d for d in working_map[kol] if is_same_baris(d, bar)]
         lain_records = [d for d in working_map[kol] if not is_same_baris(d, bar)]
 
-        # Kumpulkan indeks slot bebas untuk (pn, lot) di baris ini, urut Pallet Ke descending (depan dulu)
         utuh_indices = []
         pecahan_indices = []
         for idx_r, slot in enumerate(baris_records):
@@ -839,7 +835,6 @@ def eksekusi_approve_stok_rak(
                 f"kurang dari {need_d} yang diminta."
             )
 
-        # 1. Kunci palet utuh
         for i_u in range(need_p):
             _, idx_slot = utuh_indices[i_u]
             baris_records[idx_slot]['Jadwal Kirim'] = jk
@@ -847,7 +842,6 @@ def eksekusi_approve_stok_rak(
             baris_records[idx_slot]['Approval QC'] = label_approval
             tot_p_locked += 1
 
-        # 2. Kunci pecahan (dengan split slot otomatis jika hanya sebagian dus/sak yang di-approve)
         sisa_need_d = need_d
         extra_split_slots = []
         for _, idx_p_slot, avail_d_slot in pecahan_indices:
@@ -860,9 +854,8 @@ def eksekusi_approve_stok_rak(
                 sisa_need_d -= avail_d_slot
                 tot_d_locked += avail_d_slot
             else:
-                # Split pecahan: sebagian dikunci untuk customer ini, sisanya tetap bebas di rak
                 sisa_bebas_slot = avail_d_slot - sisa_need_d
-                _, ec_orig = parse_keterangan_stok(baris_records[idx_p_slot].get('Keterangan', ''))[1:]
+                _, _, ec_orig = parse_keterangan_stok(baris_records[idx_p_slot].get('Keterangan', ''))
                 baris_records[idx_p_slot]['Keterangan'] = format_keterangan(sisa_bebas_slot, ec_orig)
 
                 locked_clone = copy.deepcopy(baris_records[idx_p_slot])
@@ -908,11 +901,6 @@ if not st.session_state.get('rqc_authenticated', False):
                 format_func=lambda k: f"{ROLES_CONFIG[k]['label']}  ({ROLES_CONFIG[k]['badge']})",
                 key="login_rqc_role_sel"
             )
-            nama_personil_input = st.text_input(
-                "Nama Personil QC (Opsional — untuk jejak log):",
-                placeholder="Cth: Budi / Sari",
-                key="login_rqc_personil"
-            )
             pin_input = st.text_input(
                 "Masukkan PIN 4 Digit:",
                 type="password",
@@ -931,7 +919,6 @@ if not st.session_state.get('rqc_authenticated', False):
                     st.session_state['rqc_role_key'] = pilih_role_key
                     st.session_state['rqc_role_label'] = role_obj['label']
                     st.session_state['rqc_allowed_categories'] = role_obj['categories']
-                    st.session_state['rqc_operator_name'] = clean_str(nama_personil_input) or role_obj['label']
                     st.session_state['rqc_slide'] = 1
                     st.rerun()
                 else:
@@ -954,15 +941,10 @@ if not st.session_state.get('rqc_authenticated', False):
 active_role_key = st.session_state['rqc_role_key']
 active_role_info = ROLES_CONFIG.get(active_role_key, ROLES_CONFIG['admin_qc'])
 allowed_categories = st.session_state['rqc_allowed_categories']
-operator_display = st.session_state['rqc_operator_name']
-pic_audit_stamp = (
-    f"{operator_display} ({active_role_info['label']})"
-    if operator_display != active_role_info['label']
-    else active_role_info['label']
-)
+pic_audit_stamp = active_role_info['label']
 
 st.sidebar.header("👤 Sesi PIC RQC Aktif")
-st.sidebar.success(f"**{active_role_info['label']}**\n\nPersonil: **{operator_display}**\n\nCakupan: {active_role_info['badge']}")
+st.sidebar.success(f"**{active_role_info['label']}**\n\nCakupan: {active_role_info['badge']}")
 
 if st.sidebar.button("🔄 Refresh Data Terbaru", use_container_width=True, type="primary"):
     clear_rqc_caches()
@@ -976,7 +958,6 @@ if st.sidebar.button("🚪 Ganti PIC / Kunci Layar", use_container_width=True):
 st.title("🛡️ Release & Approval QC (RQC)")
 st.caption(f"Mode PIC: **{active_role_info['label']}** ({active_role_info['badge']}) | Terhubung ke `jadwal_pengiriman` & `uji_coba_rak`")
 
-# Notifikasi & Fitur UNDO
 if st.session_state['action_status'] == 'DONE':
     st.toast(f"Berhasil: {st.session_state['action_msg']}", icon="✅")
     has_undo_data = bool(
@@ -1050,7 +1031,6 @@ if df_jadwal_all.empty:
     st.info("📭 Belum ada jadwal pengiriman aktif dari PPIC pada tabel `jadwal_pengiriman`.")
     st.stop()
 
-# Filter eksklusif berdasarkan kategori produk PIC yang sedang login
 df_jadwal_pic = df_jadwal_all[df_jadwal_all['Kategori'].isin(allowed_categories)].copy()
 
 if df_jadwal_pic.empty:
@@ -1100,7 +1080,6 @@ if st.session_state['rqc_slide'] == 1:
         st.warning("Tidak ada jadwal pengiriman yang cocok dengan filter pencarian.")
         st.stop()
 
-    # Hitung progres real-time tiap baris jadwal PIC
     item_progress_rows = []
     skip_cache_by_date = {}
 
@@ -1131,7 +1110,7 @@ if st.session_state['rqc_slide'] == 1:
         free_p = sum(k['Stok Palet'] for k in kand_free)
         free_d = sum(k['Stok Pecahan'] for k in kand_free)
 
-        if (tgt_p + tgt_d) > 0 and app_p >= tgt_p and app_d >= target_d if False else (app_p >= tgt_p and app_d >= tgt_d):
+        if (tgt_p + tgt_d) > 0 and app_p >= tgt_p and app_d >= tgt_d:
             st_lbl = "QC_APPROVED"
         elif (app_p + free_p) < tgt_p or (app_d + free_d) < tgt_d:
             st_lbl = "QC_SHORTAGE"
@@ -1254,7 +1233,6 @@ else:
         tgt_pcs = safe_int(j_item['Qty_Pcs'], 0)
         cat_ppic = clean_str(j_item.get('Catatan'))
 
-        # Daftar skip khusus (sel_jk, sel_tp, pn_it)
         skipped_item_entries = [
             x for x in skipped_all_date
             if clean_str(x.get('target_penerima')) == sel_tp and clean_str(x.get('part_number')).upper() == pn_it
@@ -1378,7 +1356,6 @@ else:
                     f"(semua stok sudah terkunci jadwal lain atau masuk daftar skip jadwal ini)."
                 )
             else:
-                # Saran kuota otomatis sesuai sisa kebutuhan jadwal (tidak over-approve)
                 rem_p_suggest = sisa_p
                 rem_d_suggest = sisa_d
                 editor_rows = []
