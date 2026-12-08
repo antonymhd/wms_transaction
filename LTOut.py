@@ -5,6 +5,8 @@ import copy
 from datetime import datetime, timezone
 from supabase import create_client
 import wms_core as core
+from wms_core.db_store import hapus_draft_inbound, muat_draft_inbound
+from wms_core.ui import render_alur_inbound_terpadu, render_pemilihan_produk
 
 st.set_page_config(page_title="Outbound Racking HDI", layout="centered", initial_sidebar_state="collapsed")
 core.inject_custom_css(accent_color="#2563EB", accent_border="#3B82F6", accent_bg_rgba="rgba(37, 99, 235, 0.1)")
@@ -27,19 +29,45 @@ TBL_STOK_RAK = getattr(core, "TBL_STOK_RAK", getattr(core, "NAMA_TABEL", "uji_co
 
 df_master = core.load_master_data()
 
-keys_state = [
-    'slide', 'input_baris_temp', 'pilih_kolom', 'pilih_baris', 'item', 'pilih_part',
-    'pilih_lot', 'pilih_catatan_rak', 'max_pallet', 'max_dus', 'max_eceran',
-    'operator', 'undo_record'
-]
-for key in keys_state:
+DEFAULT_STATE = {
+    'slide': 0,
+    'mode_transaksi': "STAGING",
+    'input_baris_temp': 1,
+    'pilih_kolom': None,
+    'pilih_baris': None,
+    'kategori': None,
+    'gramasi': None,
+    'item': None,
+    'pilih_part': None,
+    'pilih_lot': None,
+    'pilih_catatan_rak': None,
+    'max_pallet': None,
+    'max_dus': None,
+    'max_eceran': None,
+    'operator': None,
+    'undo_record': None,
+    'inbound_draft': None,
+    'in_cart': [],
+    'in_jenis_inbound': None,
+    'in_lot': None,
+    'in_qty_p': None,
+    'in_qty_c': None,
+    'in_tipe_c': None,
+    'in_sisi_masuk': "BELAKANG",
+    'in_rak_skip': [],
+    'alokasi_terpilih': None,
+}
+for key, def_val in DEFAULT_STATE.items():
     if key not in st.session_state:
-        if key == 'slide':
-            st.session_state[key] = 0
-        elif key == 'input_baris_temp':
-            st.session_state[key] = 1
-        else:
-            st.session_state[key] = None
+        st.session_state[key] = def_val
+
+RESET_KEYS_ALL = [
+    'pilih_kolom', 'pilih_baris', 'kategori', 'gramasi', 'item', 'pilih_part',
+    'pilih_lot', 'pilih_catatan_rak', 'max_pallet', 'max_dus', 'max_eceran',
+    'mode_transaksi', 'in_cart', 'in_jenis_inbound', 'in_lot', 'in_qty_p',
+    'in_qty_c', 'in_tipe_c', 'in_sisi_masuk', 'in_rak_skip', 'alokasi_terpilih',
+    'inbound_draft', '_last_draft_sig'
+]
 
 
 # ==========================================================
@@ -380,7 +408,9 @@ def pindah_slide(tujuan):
 
 def masuk_operator_tanpa_pin(nama_op):
     st.session_state.operator = nama_op
+    st.session_state.mode_transaksi = "STAGING"
     core.muat_undo_firestore(PREFIX_APP, nama_op)
+    muat_draft_inbound(PREFIX_APP, nama_op)
     pindah_slide(1)
     st.rerun()
 
@@ -427,19 +457,79 @@ if st.session_state.slide == 0:
 # ==========================================================
 # HEADER STATUS, NOTIFIKASI UNDO & PROGRESS BAR
 # ==========================================================
+if st.session_state.slide == 1:
+    st.session_state.mode_transaksi = "STAGING"
+
+is_bongkaran_mode = (st.session_state.get("mode_transaksi") == "BONGKARAN")
+badge_aktif = (
+    "  |  <span style='color:#0284C7;font-weight:bold;'>🚛 INBOUND BONGKARAN</span>"
+    if is_bongkaran_mode
+    else "  |  <span style='color:#2563EB;font-weight:bold;'>📤 OUTBOUND</span>"
+)
+
 core.render_header_dan_undo(
     app_title="Outbound Racking HDI",
     accent_color="#2563EB",
     prefix_app=PREFIX_APP,
-    mode_badge="  |  <span style='color:#2563EB;font-weight:bold;'>📤 OUTBOUND</span>",
-    reset_keys=['pilih_kolom', 'pilih_baris', 'item', 'pilih_part', 'pilih_lot', 'pilih_catatan_rak', 'max_pallet', 'max_dus', 'max_eceran']
+    mode_badge=badge_aktif,
+    reset_keys=RESET_KEYS_ALL
 )
-core.render_progress_bar(st.session_state.slide, "STAGING")
+core.render_progress_bar(
+    st.session_state.slide,
+    "BONGKARAN" if is_bongkaran_mode else "STAGING"
+)
 
 # ==========================================================
-# SLIDE 1: INPUT NOMOR BARIS (1-28) & PILIH KOLOM (A-G) DALAM 1 LAYAR
+# SLIDE 1: MENU BONGKARAN + INPUT NOMOR BARIS (1-28) & PILIH KOLOM (A-G)
 # ==========================================================
 if st.session_state.slide == 1:
+    draft_inb = st.session_state.get("inbound_draft")
+    if draft_inb:
+        with st.container(border=True):
+            st.info(
+                f"💾 **Ada Draft Inbound Bongkaran Belum Selesai:** "
+                f"**{draft_inb.get('item', '-')}** (Lot: `{draft_inb.get('in_lot', '-')}`)"
+            )
+            c_dr1, c_dr2 = st.columns([2.5, 1.2])
+            with c_dr1:
+                if st.button("▶️ LANJUTKAN BONGKARAN", type="primary", use_container_width=True, key="btn_resume_bongkaran_ltout"):
+                    st.session_state.mode_transaksi = "BONGKARAN"
+                    st.session_state.in_jenis_inbound = "BONGKARAN"
+                    st.session_state.in_cart = draft_inb.get("in_cart") or []
+                    st.session_state.kategori = draft_inb.get("kategori")
+                    st.session_state.gramasi = draft_inb.get("gramasi")
+                    st.session_state.item = draft_inb.get("item")
+                    st.session_state.pilih_part = draft_inb.get("pilih_part")
+                    st.session_state.in_lot = draft_inb.get("in_lot")
+                    st.session_state.in_qty_p = draft_inb.get("in_qty_p")
+                    st.session_state.in_qty_c = draft_inb.get("in_qty_c")
+                    st.session_state.in_tipe_c = draft_inb.get("in_tipe_c")
+                    st.session_state.in_sisi_masuk = draft_inb.get("in_sisi_masuk") or "BELAKANG"
+                    st.session_state.in_rak_skip = draft_inb.get("in_rak_skip") or []
+                    st.session_state.alokasi_terpilih = draft_inb.get("alokasi_terpilih") or []
+                    pindah_slide(int(draft_inb.get("last_slide") or 6))
+                    st.rerun()
+            with c_dr2:
+                if st.button("🗑️ Hapus", use_container_width=True, key="btn_del_draft_bongkaran_ltout"):
+                    hapus_draft_inbound(PREFIX_APP, st.session_state.operator)
+                    st.session_state.inbound_draft = None
+                    st.rerun()
+
+    if st.button("📥 INBOUND BONGKARAN (PLANT LAIN)", use_container_width=True, key="btn_start_bongkaran_ltout"):
+        st.session_state.mode_transaksi = "BONGKARAN"
+        st.session_state.in_jenis_inbound = "BONGKARAN"
+        st.session_state.in_cart = []
+        st.session_state.in_sisi_masuk = "BELAKANG"
+        for k_rst in [
+            "kategori", "gramasi", "item", "pilih_part",
+            "in_lot", "in_qty_p", "in_qty_c", "in_tipe_c",
+            "in_rak_skip", "alokasi_terpilih",
+        ]:
+            st.session_state[k_rst] = None
+        pindah_slide(2)
+        st.rerun()
+
+    st.divider()
     st.markdown("### 1. Pilih Lokasi Rak")
 
     with st.container(border=True):
@@ -492,6 +582,28 @@ if st.session_state.slide == 1:
                             st.session_state.pilih_kolom = kol
                             pindah_slide(2)
                             st.rerun()
+
+# ==========================================================
+# ALUR INBOUND BONGKARAN (SLIDE 2 - 7)
+# ==========================================================
+elif is_bongkaran_mode:
+    if st.session_state.slide in (2, 3, 4):
+        render_pemilihan_produk(
+            df_master,
+            allow_back_to_slide1=True,
+            back_label="🔙 KEMBALI KE PILIH RAK (STAGING)",
+        )
+    elif st.session_state.slide in (5, 6, 7):
+        render_alur_inbound_terpadu(
+            prefix_app=PREFIX_APP,
+            judul_inbound="Inbound Bongkaran (Plant Lain)",
+            default_sisi_masuk="BELAKANG",
+            jenis_log="INBOUND BONGKARAN (Remote)",
+            judul_tele="INBOUND BONGKARAN - RACK NAVIGATOR",
+            mode_undo_label="INBOUND BONGKARAN",
+            reset_keys=RESET_KEYS_ALL,
+            max_items=2,
+        )
 
 # ==========================================================
 # SLIDE 2: PILIH NAMA PRODUK & NOMOR LOT DI RAK TERPILIH
