@@ -1,5 +1,6 @@
 import copy
 import hmac
+import json
 import re
 from datetime import datetime, timedelta, timezone
 import pandas as pd
@@ -27,7 +28,6 @@ DEFAULT_SESSION_STATE = {
     'selected_tp': "",
     'kolom_versions': {},
     'undo_rak_dict': {},
-    'undo_skip_state': None,
     'undo_jadwal_rows': [],
     'action_msg': "",
     'action_status': None,
@@ -42,7 +42,6 @@ for k_st, v_st in DEFAULT_SESSION_STATE.items():
 TBL_STOK_RAK = 'uji_coba_rak'
 TBL_JADWAL_PENGIRIMAN = 'jadwal_pengiriman'
 TBL_LOG_MUTASI = 'log_mutasi_rak'
-TBL_APP_STATE = 'wms_app_state'
 KOLOM_RACKING_AG = ['A', 'B', 'C', 'D', 'E', 'F', 'G']
 
 @st.cache_resource
@@ -112,6 +111,27 @@ def safe_float(val, default=0.0):
 
 def safe_int(val, default=0):
     return int(round(safe_float(val, float(default))))
+
+def parse_json_list(val) -> list:
+    """Membaca kolom jsonb atau text JSON menjadi list Python secara aman."""
+    if val is None or (isinstance(val, float) and pd.isna(val)):
+        return []
+    if isinstance(val, list):
+        return copy.deepcopy(val)
+    if isinstance(val, dict):
+        return [copy.deepcopy(val)]
+    s = clean_str(val)
+    if not s:
+        return []
+    try:
+        parsed = json.loads(s)
+        if isinstance(parsed, list):
+            return parsed
+        if isinstance(parsed, dict):
+            return [parsed]
+    except Exception:
+        pass
+    return []
 
 @st.cache_data(ttl=3600)
 def load_master_produk() -> pd.DataFrame:
@@ -260,7 +280,7 @@ def format_qty_ringkas(palet: int, pecahan: int, satuan: str, pcs: int = 0) -> s
     return base
 
 # ==========================================================
-# 4. ADAPTER DATABASE SUPABASE (READ, WRITE, SKIP STATE & LOG)
+# 4. ADAPTER DATABASE SUPABASE (READ, WRITE, JADWAL & LOG)
 # ==========================================================
 def clear_rqc_caches():
     st.cache_data.clear()
@@ -427,6 +447,21 @@ def save_kolom_to_supabase(kolom_id: str, records_list: list, expected_version: 
     converted = [db_row_to_app_dict(r) for r in payload]
     st.session_state['kolom_versions'][kol] = _extract_max_updated_at(converted)
 
+def update_jadwal_pengiriman_fields(j_id: int, fields_dict: dict):
+    """Update jadwal_pengiriman secara aman untuk kolom jsonb maupun text."""
+    payload = copy.deepcopy(fields_dict)
+    payload["updated_at"] = datetime.now(timezone.utc).isoformat()
+    try:
+        supabase.table(TBL_JADWAL_PENGIRIMAN).update(payload).eq("id", j_id).execute()
+    except APIError:
+        fallback_payload = {}
+        for k, v in payload.items():
+            if isinstance(v, (list, dict)):
+                fallback_payload[k] = json.dumps(v, ensure_ascii=False)
+            else:
+                fallback_payload[k] = v
+        supabase.table(TBL_JADWAL_PENGIRIMAN).update(fallback_payload).eq("id", j_id).execute()
+
 @st.cache_data(ttl=60)
 def load_all_rak_ag() -> pd.DataFrame:
     semua = []
@@ -477,6 +512,27 @@ def load_jadwal_aktif() -> pd.DataFrame:
         if not rows:
             return pd.DataFrame()
         df_j = pd.DataFrame(rows)
+
+        # Fallback kolom lama (tanggal_kirim -> jadwal_kirim, tujuan_kirim -> target_penerima)
+        if 'jadwal_kirim' not in df_j.columns:
+            df_j['jadwal_kirim'] = ""
+        if 'tanggal_kirim' in df_j.columns:
+            mask_jk_empty = df_j['jadwal_kirim'].apply(clean_str) == ""
+            if mask_jk_empty.any():
+                tgl_fb = (
+                    pd.to_datetime(df_j.loc[mask_jk_empty, 'tanggal_kirim'], errors='coerce')
+                    .dt.strftime('%d-%m-%Y')
+                    .fillna("")
+                )
+                df_j.loc[mask_jk_empty, 'jadwal_kirim'] = tgl_fb
+
+        if 'target_penerima' not in df_j.columns:
+            df_j['target_penerima'] = ""
+        if 'tujuan_kirim' in df_j.columns:
+            mask_tp_empty = df_j['target_penerima'].apply(clean_str) == ""
+            if mask_tp_empty.any():
+                df_j.loc[mask_tp_empty, 'target_penerima'] = df_j.loc[mask_tp_empty, 'tujuan_kirim'].apply(clean_str)
+
         rename_map = {
             'jadwal_kirim': 'Jadwal Kirim',
             'target_penerima': 'Target Penerima',
@@ -501,6 +557,16 @@ def load_jadwal_aktif() -> pd.DataFrame:
             if col_n in df_j.columns:
                 df_j[col_n] = pd.to_numeric(df_j[col_n], errors='coerce').fillna(0).astype(int)
 
+        if 'skipped_lots' not in df_j.columns:
+            df_j['skipped_lots'] = [[] for _ in range(len(df_j))]
+        else:
+            df_j['skipped_lots'] = df_j['skipped_lots'].apply(parse_json_list)
+
+        if 'approved_lots' not in df_j.columns:
+            df_j['approved_lots'] = [[] for _ in range(len(df_j))]
+        else:
+            df_j['approved_lots'] = df_j['approved_lots'].apply(parse_json_list)
+
         if 'Status' in df_j.columns:
             df_j = df_j[~df_j['Status'].str.upper().isin(['CANCELLED', 'BATAL', 'IN_STAGING', 'COMPLETED'])].copy()
 
@@ -513,46 +579,6 @@ def load_jadwal_aktif() -> pd.DataFrame:
     except Exception as e:
         st.error(f"❌ Gagal membaca `{TBL_JADWAL_PENGIRIMAN}`: {e}")
         return pd.DataFrame()
-
-# ----------------------------------------------------------
-# STATE SKIP LOT PER JADWAL TANGGAL KIRIM (wms_app_state)
-# ----------------------------------------------------------
-def _skip_state_key(jadwal_kirim: str) -> str:
-    return f"rqc_skip::{clean_str(jadwal_kirim)}"
-
-@st.cache_data(ttl=60)
-def load_skipped_lots_for_date(jadwal_kirim: str) -> list:
-    """Membaca daftar Lot yang di-SKIP khusus pada tanggal Jadwal Kirim tertentu."""
-    s_key = _skip_state_key(jadwal_kirim)
-    try:
-        res = (
-            supabase.table(TBL_APP_STATE)
-            .select("state_key,payload")
-            .eq("state_key", s_key)
-            .limit(1)
-            .execute()
-        )
-        rows = res.data or []
-        if not rows:
-            return []
-        payload = rows[0].get("payload") or {}
-        if isinstance(payload, dict):
-            return copy.deepcopy(payload.get("skipped", []))
-        return []
-    except Exception:
-        return []
-
-def save_skipped_lots_for_date(jadwal_kirim: str, skipped_list: list):
-    s_key = _skip_state_key(jadwal_kirim)
-    now_iso = datetime.now(timezone.utc).isoformat()
-    supabase.table(TBL_APP_STATE).upsert(
-        {
-            "state_key": s_key,
-            "payload": {"skipped": skipped_list},
-            "updated_at": now_iso,
-        },
-        on_conflict="state_key"
-    ).execute()
 
 def catat_log_mutasi(
     jenis, kolom, baris, produk, part_num, no_lot,
@@ -692,6 +718,7 @@ def bangun_kandidat_stok_bebas_fifo(
             continue
 
         pallets = sorted(grp['Pallet Ke'].tolist())
+        plt_range = f"{pallets[0]}–{pallets[-1]}" if len(pallets) > 1 else str(pallets[0])
         max_grp_plt = max(pallets)
         max_rak_plt = safe_int(max_plt_rak_map.get((kol, bar), max_grp_plt), max_grp_plt)
         terhalang_plt = max(0, max_rak_plt - max_grp_plt)
@@ -705,6 +732,7 @@ def bangun_kandidat_stok_bebas_fifo(
             "Baris": int(bar),
             "Lokasi": f"{kol}-{int(bar)}",
             "Lot Number": lot_clean,
+            "Pallet Range": plt_range,
             "Tgl Prod": tgl_str,
             "Tgl_Sort": tgl_dt,
             "Terhalang": int(terhalang_plt),
@@ -720,9 +748,9 @@ def bangun_kandidat_stok_bebas_fifo(
 def sinkronkan_status_jadwal_item(
     jadwal_row: dict,
     df_rak_terbaru: pd.DataFrame,
-    skipped_lot_set: set
+    skipped_entries: list = None
 ) -> str:
-    """Memperbarui status baris jadwal_pengiriman berdasarkan realisasi approval QC & sisa stok bebas."""
+    """Memperbarui status, approved_lots, dan skipped_lots pada baris jadwal_pengiriman."""
     j_id = jadwal_row.get("id")
     if j_id is None:
         return clean_str(jadwal_row.get("Status"))
@@ -736,6 +764,10 @@ def sinkronkan_status_jadwal_item(
     pn = clean_str(jadwal_row.get("Part Number")).upper()
     target_p = safe_int(jadwal_row.get("Qty_Pallet"), 0)
     target_d = safe_int(jadwal_row.get("Qty_Pecahan"), 0)
+
+    if skipped_entries is None:
+        skipped_entries = parse_json_list(jadwal_row.get("skipped_lots"))
+    skipped_lot_set = {clean_str(x.get("lot_number")) for x in skipped_entries if clean_str(x.get("lot_number"))}
 
     app_info = hitung_slot_approved_item(df_rak_terbaru, jk, tp, pn)
     app_p = app_info["approved_p"]
@@ -754,11 +786,24 @@ def sinkronkan_status_jadwal_item(
         else:
             new_status = "PLOTTED"
 
-    if new_status != cur_status:
-        supabase.table(TBL_JADWAL_PENGIRIMAN).update({
-            "status": new_status,
-            "updated_at": datetime.now(timezone.utc).isoformat(),
-        }).eq("id", j_id).execute()
+    approved_summary = [
+        {
+            "lokasi": g["Lokasi"],
+            "lot_number": g["Lot Number"],
+            "pallet_range": g["Pallet Range"],
+            "palet_utuh": g["Palet Utuh"],
+            "pecahan": g["Pecahan"],
+            "total_pcs": g["Total Pcs"],
+            "approval_qc": g["Approval QC"],
+        }
+        for g in app_info["groups"]
+    ]
+
+    update_jadwal_pengiriman_fields(j_id, {
+        "status": new_status,
+        "approved_lots": approved_summary,
+        "skipped_lots": skipped_entries,
+    })
 
     return new_status
 
@@ -881,6 +926,42 @@ def eksekusi_approve_stok_rak(
     tot_pcs_locked = (tot_p_locked * isi_p) + (tot_d_locked * pcs_s) if isi_p > 0 else 0
     return snapshot_lama, tot_p_locked, tot_d_locked, tot_pcs_locked
 
+def konsolidasikan_pecahan_bebas_baris(records_kolom: list, kolom_id: str, baris_num: int, pn: str) -> list:
+    """Menggabungkan kembali slot pecahan bebas hasil split untuk (pn, lot) yang sama di satu baris."""
+    isi_p, pcs_s = get_master_konversi(pn)
+    max_unit_per_palet = (isi_p // pcs_s) if (isi_p > 0 and pcs_s > 0) else 0
+
+    baris_records = [d for d in records_kolom if is_same_baris(d, baris_num)]
+    lain_records = [d for d in records_kolom if not is_same_baris(d, baris_num)]
+
+    merged_baris = []
+    free_frac_index = {}
+
+    for slot in baris_records:
+        s_pn = clean_str(slot.get('Part Number')).upper()
+        s_lot = clean_str(slot.get('Lot Number')) or "-"
+        s_jk = clean_str(slot.get('Jadwal Kirim'))
+        s_tp = clean_str(slot.get('Target Penerima'))
+        u, p_val, e_val = parse_keterangan_stok(slot.get('Keterangan', ''))
+
+        if s_pn == pn and s_jk == "" and s_tp == "" and u == 0 and (p_val > 0 or e_val > 0):
+            key_fl = (s_pn, s_lot)
+            if key_fl in free_frac_index:
+                target_slot = merged_baris[free_frac_index[key_fl]]
+                _, prev_p, prev_e = parse_keterangan_stok(target_slot.get('Keterangan', ''))
+                gab_p = prev_p + p_val
+                gab_e = prev_e + e_val
+                if max_unit_per_palet == 0 or gab_p < max_unit_per_palet:
+                    target_slot['Keterangan'] = format_keterangan(gab_p, gab_e)
+                    continue
+            free_frac_index[key_fl] = len(merged_baris)
+        merged_baris.append(slot)
+
+    if len(merged_baris) != len(baris_records):
+        merged_baris = update_bayangan_baris(merged_baris, kolom_id, baris_num)
+
+    return lain_records + merged_baris
+
 # ==========================================================
 # 6. GERBANG LOGIN 3 PIC RQC (PIN 4 DIGIT)
 # ==========================================================
@@ -962,7 +1043,6 @@ if st.session_state['action_status'] == 'DONE':
     st.toast(f"Berhasil: {st.session_state['action_msg']}", icon="✅")
     has_undo_data = bool(
         st.session_state.get('undo_rak_dict') or
-        st.session_state.get('undo_skip_state') is not None or
         st.session_state.get('undo_jadwal_rows')
     )
     with st.container(border=True):
@@ -974,23 +1054,20 @@ if st.session_state['action_status'] == 'DONE':
             if has_undo_data and st.button("🔙 UNDO AKSI INI", type="primary", use_container_width=True, key="btn_rqc_undo"):
                 with st.spinner("Memulihkan data ke kondisi sebelum aksi terakhir..."):
                     rak_snap = copy.deepcopy(st.session_state.get('undo_rak_dict') or {})
-                    skip_snap = copy.deepcopy(st.session_state.get('undo_skip_state'))
                     jadwal_snap = copy.deepcopy(st.session_state.get('undo_jadwal_rows') or [])
                     pesan_batal = st.session_state['action_msg']
 
                     for kol_u, dat_u in rak_snap.items():
                         save_kolom_to_supabase(kol_u, dat_u)
 
-                    if skip_snap is not None:
-                        save_skipped_lots_for_date(skip_snap['jadwal_kirim'], skip_snap['skipped'])
-
                     for j_prev in jadwal_snap:
                         j_id_u = j_prev.get("id")
                         if j_id_u is not None:
-                            supabase.table(TBL_JADWAL_PENGIRIMAN).update({
+                            update_jadwal_pengiriman_fields(j_id_u, {
                                 "status": j_prev.get("Status", "PLOTTED"),
-                                "updated_at": datetime.now(timezone.utc).isoformat(),
-                            }).eq("id", j_id_u).execute()
+                                "approved_lots": parse_json_list(j_prev.get("approved_lots")),
+                                "skipped_lots": parse_json_list(j_prev.get("skipped_lots")),
+                            })
 
                     catat_log_mutasi(
                         "UNDO RQC", ",".join(rak_snap.keys()) if rak_snap else "RQC", "0",
@@ -1002,14 +1079,12 @@ if st.session_state['action_status'] == 'DONE':
                     )
                     clear_rqc_caches()
                     st.session_state['undo_rak_dict'] = {}
-                    st.session_state['undo_skip_state'] = None
                     st.session_state['undo_jadwal_rows'] = []
                     st.session_state['action_status'] = 'UNDONE'
                     st.rerun()
         with c_u3:
             if st.button("Tutup Notifikasi", use_container_width=True, key="btn_rqc_close_toast"):
                 st.session_state['undo_rak_dict'] = {}
-                st.session_state['undo_skip_state'] = None
                 st.session_state['undo_jadwal_rows'] = []
                 st.session_state['action_status'] = None
                 st.rerun()
@@ -1081,8 +1156,6 @@ if st.session_state['rqc_slide'] == 1:
         st.stop()
 
     item_progress_rows = []
-    skip_cache_by_date = {}
-
     for _, jrow in df_view_s1.iterrows():
         jk_v = jrow['Jadwal Kirim']
         tp_v = jrow['Target Penerima']
@@ -1092,12 +1165,11 @@ if st.session_state['rqc_slide'] == 1:
         tgt_p = safe_int(jrow['Qty_Pallet'], 0)
         tgt_d = safe_int(jrow['Qty_Pecahan'], 0)
 
-        if jk_v not in skip_cache_by_date:
-            skip_cache_by_date[jk_v] = load_skipped_lots_for_date(jk_v)
+        skipped_entries = parse_json_list(jrow.get('skipped_lots'))
         skipped_set = {
             clean_str(x.get('lot_number'))
-            for x in skip_cache_by_date[jk_v]
-            if clean_str(x.get('target_penerima')) == tp_v and clean_str(x.get('part_number')).upper() == pn_v
+            for x in skipped_entries
+            if clean_str(x.get('lot_number'))
         }
 
         app_stat = hitung_slot_approved_item(df_rak_all, jk_v, tp_v, pn_v)
@@ -1156,6 +1228,15 @@ if st.session_state['rqc_slide'] == 1:
         done_item_c = int((grp_c['Status_Live'] == 'QC_APPROVED').sum())
         short_item_c = int((grp_c['Status_Live'] == 'QC_SHORTAGE').sum())
 
+        other_div_cnt = int(
+            df_jadwal_all[
+                (df_jadwal_all['Jadwal Kirim'] == jk_card) &
+                (df_jadwal_all['Target Penerima'] == tp_card) &
+                (~df_jadwal_all['Kategori'].isin(allowed_categories))
+            ].shape[0]
+        )
+        other_div_note = f"  |  ℹ️ *+{other_div_cnt} item divisi QC lain*" if other_div_cnt > 0 else ""
+
         if done_item_c == tot_item_c:
             header_badge = "🟢 SELESAI QC APPROVED"
         elif short_item_c > 0:
@@ -1169,7 +1250,7 @@ if st.session_state['rqc_slide'] == 1:
             ch1, ch2 = st.columns([3.2, 1.1])
             with ch1:
                 st.markdown(f"#### 🚚 {tp_card}")
-                st.caption(f"📅 Jadwal Kirim: **{jk_card}**  |  Status Divisi Anda: **{header_badge}**")
+                st.caption(f"📅 Jadwal Kirim: **{jk_card}**  |  Status Divisi Anda: **{header_badge}**{other_div_note}")
             with ch2:
                 if st.button(
                     "🔍 Periksa & Approve Stok",
@@ -1221,8 +1302,6 @@ else:
         st.warning("Jadwal pengiriman ini sudah tidak aktif atau tidak memiliki item pada divisi Anda.")
         st.stop()
 
-    skipped_all_date = load_skipped_lots_for_date(sel_jk)
-
     for idx_it, (_, j_item) in enumerate(df_items_detail.iterrows()):
         pn_it = j_item['Part Number']
         nm_it = j_item['Nama Produk']
@@ -1233,11 +1312,8 @@ else:
         tgt_pcs = safe_int(j_item['Qty_Pcs'], 0)
         cat_ppic = clean_str(j_item.get('Catatan'))
 
-        skipped_item_entries = [
-            x for x in skipped_all_date
-            if clean_str(x.get('target_penerima')) == sel_tp and clean_str(x.get('part_number')).upper() == pn_it
-        ]
-        skipped_lot_set = {clean_str(x.get('lot_number')) for x in skipped_item_entries}
+        skipped_item_entries = parse_json_list(j_item.get('skipped_lots'))
+        skipped_lot_set = {clean_str(x.get('lot_number')) for x in skipped_item_entries if clean_str(x.get('lot_number'))}
 
         app_info = hitung_slot_approved_item(df_rak_all, sel_jk, sel_tp, pn_it)
         app_p = app_info['approved_p']
@@ -1287,13 +1363,16 @@ else:
                         else:
                             try:
                                 target_pairs = set()
+                                target_baris_by_kol = {}
                                 for lbl_u in pilih_unlock:
                                     parts_u = [p.strip() for p in lbl_u.split("|")]
                                     lok_u = parts_u[0]
                                     lot_u = parts_u[1].replace("Lot:", "").strip()
                                     target_pairs.add((lok_u, lot_u))
+                                    ku_p, bu_p = lok_u.split("-")
+                                    target_baris_by_kol.setdefault(ku_p, set()).add(int(bu_p))
 
-                                kol_unlock_set = sorted({lok.split("-")[0] for lok, _ in target_pairs})
+                                kol_unlock_set = sorted(target_baris_by_kol.keys())
                                 snap_unlock_lama = {}
                                 work_unlock_map = {}
                                 ver_unlock_map = {}
@@ -1320,11 +1399,16 @@ else:
                                             slot['Approval QC'] = ""
                                             unlocked_slots_cnt += 1
 
+                                    for bu in sorted(target_baris_by_kol[ku]):
+                                        work_unlock_map[ku] = konsolidasikan_pecahan_bebas_baris(
+                                            work_unlock_map[ku], ku, bu, pn_it
+                                        )
+
                                 for ku in kol_unlock_set:
                                     save_kolom_to_supabase(ku, work_unlock_map[ku], expected_version=ver_unlock_map[ku])
 
                                 df_rak_fresh = load_all_rak_ag()
-                                sinkronkan_status_jadwal_item(j_item.to_dict(), df_rak_fresh, skipped_lot_set)
+                                sinkronkan_status_jadwal_item(j_item.to_dict(), df_rak_fresh, skipped_item_entries)
 
                                 catat_log_mutasi(
                                     "BATAL APPROVE QC", ",".join(kol_unlock_set), "0",
@@ -1337,7 +1421,6 @@ else:
                                 clear_rqc_caches()
                                 st.session_state.update({
                                     'undo_rak_dict': snap_unlock_lama,
-                                    'undo_skip_state': None,
                                     'undo_jadwal_rows': [j_item.to_dict()],
                                     'action_msg': f"Berhasil melepas {unlocked_slots_cnt} slot dari jadwal {sel_tp} ({pn_it}).",
                                     'action_status': 'DONE',
@@ -1356,6 +1439,12 @@ else:
                     f"(semua stok sudah terkunci jadwal lain atau masuk daftar skip jadwal ini)."
                 )
             else:
+                if sisa_d > 0 and free_tot_d == 0:
+                    st.info(
+                        f"ℹ️ Target membutuhkan pecahan **{sisa_d} {sat_it}**, namun saat ini belum tersedia palet pecahan bebas di rak "
+                        f"(hanya tersedia palet utuh)."
+                    )
+
                 rem_p_suggest = sisa_p
                 rem_d_suggest = sisa_d
                 editor_rows = []
@@ -1369,6 +1458,7 @@ else:
                     editor_rows.append({
                         "Lokasi": k_row['Lokasi'],
                         "Lot Number": k_row['Lot Number'],
+                        "Pallet Range": k_row['Pallet Range'],
                         "Tgl Prod": k_row['Tgl Prod'],
                         "Akses Lorong": k_row['Akses Lorong'],
                         "Bebas Palet": k_row['Stok Palet'],
@@ -1384,6 +1474,7 @@ else:
                     column_config={
                         "Lokasi": st.column_config.TextColumn("Lokasi Rak", disabled=True),
                         "Lot Number": st.column_config.TextColumn("Lot Number", disabled=True),
+                        "Pallet Range": st.column_config.TextColumn("Plt Ke", disabled=True),
                         "Tgl Prod": st.column_config.TextColumn("Tgl Prod", disabled=True),
                         "Akses Lorong": st.column_config.TextColumn("Akses Lorong", disabled=True),
                         "Bebas Palet": st.column_config.NumberColumn("Bebas Plt", disabled=True, format="%d"),
@@ -1454,7 +1545,7 @@ else:
                                     pic_stamp=pic_audit_stamp
                                 )
                                 df_rak_fresh = load_all_rak_ag()
-                                sinkronkan_status_jadwal_item(j_item.to_dict(), df_rak_fresh, skipped_lot_set)
+                                sinkronkan_status_jadwal_item(j_item.to_dict(), df_rak_fresh, skipped_item_entries)
 
                                 rangkuman_lok = ", ".join(
                                     f"{r['Kolom']}-{r['Baris']} (Lot {r['Lot Number']}: {r['approve_p']}P"
@@ -1474,7 +1565,6 @@ else:
                                 clear_rqc_caches()
                                 st.session_state.update({
                                     'undo_rak_dict': snap_lama,
-                                    'undo_skip_state': None,
                                     'undo_jadwal_rows': [j_item.to_dict()],
                                     'action_msg': (
                                         f"Approved {locked_p} Plt + {locked_d} {sat_it} untuk {sel_tp} ({pn_it}). "
@@ -1524,20 +1614,15 @@ else:
                             st.error("⚠️ Alasan skip wajib diisi sebelum melanjutkan!")
                         else:
                             try:
-                                prev_skip_list = copy.deepcopy(skipped_all_date)
-                                new_skip_list = copy.deepcopy(skipped_all_date)
+                                new_skip_list = copy.deepcopy(skipped_item_entries)
                                 new_skip_list.append({
-                                    "target_penerima": sel_tp,
-                                    "part_number": pn_it,
                                     "lot_number": pilih_lot_skip,
                                     "alasan": clean_str(alasan_skip_in),
                                     "pic": pic_audit_stamp,
                                     "waktu": get_waktu_jkt().strftime("%Y-%m-%d %H:%M:%S"),
                                 })
-                                save_skipped_lots_for_date(sel_jk, new_skip_list)
 
-                                updated_skip_set = skipped_lot_set | {pilih_lot_skip}
-                                sinkronkan_status_jadwal_item(j_item.to_dict(), df_rak_all, updated_skip_set)
+                                sinkronkan_status_jadwal_item(j_item.to_dict(), df_rak_all, new_skip_list)
 
                                 catat_log_mutasi(
                                     "SKIP LOT QC", "RQC", "0",
@@ -1550,7 +1635,6 @@ else:
                                 clear_rqc_caches()
                                 st.session_state.update({
                                     'undo_rak_dict': {},
-                                    'undo_skip_state': {'jadwal_kirim': sel_jk, 'skipped': prev_skip_list},
                                     'undo_jadwal_rows': [j_item.to_dict()],
                                     'action_msg': f"Lot '{pilih_lot_skip}' di-skip di seluruh rak untuk {sel_tp} pada jadwal {sel_jk}.",
                                     'action_status': 'DONE',
@@ -1575,7 +1659,7 @@ else:
                 ])
                 st.dataframe(df_skip_view, hide_index=True, use_container_width=True)
 
-                lots_skipped_opts = [clean_str(x.get("lot_number")) for x in skipped_item_entries]
+                lots_skipped_opts = list(dict.fromkeys(clean_str(x.get("lot_number")) for x in skipped_item_entries if clean_str(x.get("lot_number"))))
                 cu1, cu2 = st.columns([2.5, 1.2])
                 with cu1:
                     pilih_unskip = st.multiselect(
@@ -1591,20 +1675,13 @@ else:
                             st.warning("Pilih minimal 1 Lot untuk dibatalkan skip-nya.")
                         else:
                             try:
-                                prev_skip_list = copy.deepcopy(skipped_all_date)
                                 unskip_set = set(pilih_unskip)
                                 filtered_skip_list = [
-                                    x for x in skipped_all_date
-                                    if not (
-                                        clean_str(x.get('target_penerima')) == sel_tp and
-                                        clean_str(x.get('part_number')).upper() == pn_it and
-                                        clean_str(x.get('lot_number')) in unskip_set
-                                    )
+                                    x for x in skipped_item_entries
+                                    if clean_str(x.get('lot_number')) not in unskip_set
                                 ]
-                                save_skipped_lots_for_date(sel_jk, filtered_skip_list)
 
-                                rem_skip_set = skipped_lot_set - unskip_set
-                                sinkronkan_status_jadwal_item(j_item.to_dict(), df_rak_all, rem_skip_set)
+                                sinkronkan_status_jadwal_item(j_item.to_dict(), df_rak_all, filtered_skip_list)
 
                                 catat_log_mutasi(
                                     "BATAL SKIP QC", "RQC", "0",
@@ -1617,7 +1694,6 @@ else:
                                 clear_rqc_caches()
                                 st.session_state.update({
                                     'undo_rak_dict': {},
-                                    'undo_skip_state': {'jadwal_kirim': sel_jk, 'skipped': prev_skip_list},
                                     'undo_jadwal_rows': [j_item.to_dict()],
                                     'action_msg': f"Status skip dibatalkan untuk Lot {', '.join(pilih_unskip)} ({sel_tp}).",
                                     'action_status': 'DONE',
