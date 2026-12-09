@@ -81,6 +81,15 @@ def safe_float(val, default=0.0):
 def safe_int(val, default=0):
     return int(round(safe_float(val, float(default))))
 
+def _parse_ddmmyyyy_to_iso_date(jk_str: str) -> str:
+    s = clean_str(jk_str)
+    for fmt in ("%d-%m-%Y", "%Y-%m-%d", "%d/%m/%Y"):
+        try:
+            return datetime.strptime(s, fmt).date().isoformat()
+        except ValueError:
+            continue
+    return get_waktu_jkt().date().isoformat()
+
 def db_row_to_app_dict(row: dict) -> dict:
     return {
         'Kolom': clean_str(row.get('kolom')).upper(),
@@ -237,6 +246,27 @@ def load_jadwal_pengiriman_from_supabase() -> pd.DataFrame:
         if not rows:
             return pd.DataFrame()
         df_j = pd.DataFrame(rows)
+
+        # Fallback kolom lama (tanggal_kirim -> jadwal_kirim, tujuan_kirim -> target_penerima)
+        if 'jadwal_kirim' not in df_j.columns:
+            df_j['jadwal_kirim'] = ""
+        if 'tanggal_kirim' in df_j.columns:
+            mask_jk_empty = df_j['jadwal_kirim'].apply(clean_str) == ""
+            if mask_jk_empty.any():
+                tgl_fb = (
+                    pd.to_datetime(df_j.loc[mask_jk_empty, 'tanggal_kirim'], errors='coerce')
+                    .dt.strftime('%d-%m-%Y')
+                    .fillna("")
+                )
+                df_j.loc[mask_jk_empty, 'jadwal_kirim'] = tgl_fb
+
+        if 'target_penerima' not in df_j.columns:
+            df_j['target_penerima'] = ""
+        if 'tujuan_kirim' in df_j.columns:
+            mask_tp_empty = df_j['target_penerima'].apply(clean_str) == ""
+            if mask_tp_empty.any():
+                df_j.loc[mask_tp_empty, 'target_penerima'] = df_j.loc[mask_tp_empty, 'tujuan_kirim'].apply(clean_str)
+
         rename_map = {
             'jadwal_kirim': 'Jadwal Kirim',
             'target_penerima': 'Target Penerima',
@@ -261,7 +291,8 @@ def load_jadwal_pengiriman_from_supabase() -> pd.DataFrame:
             if col_n in df_j.columns:
                 df_j[col_n] = pd.to_numeric(df_j[col_n], errors='coerce').fillna(0).astype(int)
         return df_j
-    except Exception:
+    except Exception as e:
+        st.warning(f"⚠️ Gagal memuat tabel `{TBL_JADWAL_PENGIRIMAN}`: {e}")
         return pd.DataFrame()
 
 def upsert_jadwal_pengiriman_ppic(
@@ -272,27 +303,34 @@ def upsert_jadwal_pengiriman_ppic(
     qty_pallet: int,
     qty_pecahan: int,
     qty_pcs: int,
-    catatan: str = ""
+    catatan: str = "",
+    tanggal_kirim_iso: str = ""
 ) -> dict:
-    """Menyimpan atau menambahkan target order ke tabel jadwal_pengiriman tanpa menyentuh tabel stok rak."""
+    """Menyimpan atau menambahkan target order ke tabel jadwal_pengiriman (kompatibel skema baru & kolom lama)."""
     jk = clean_str(jadwal_kirim)
     tp = clean_str(target_penerima)
     pn = clean_str(part_number).upper()
     nm = clean_str(nama_produk)
+    tgl_iso = clean_str(tanggal_kirim_iso) or _parse_ddmmyyyy_to_iso_date(jk)
     now_iso = datetime.now(timezone.utc).isoformat()
 
     res_ex = (
         supabase.table(TBL_JADWAL_PENGIRIMAN)
         .select("*")
-        .eq("jadwal_kirim", jk)
-        .eq("target_penerima", tp)
         .eq("part_number", pn)
         .execute()
     )
-    aktif_rows = [
-        r for r in (res_ex.data or [])
-        if clean_str(r.get("status")).upper() not in ["CANCELLED", "BATAL"]
-    ]
+    aktif_rows = []
+    for r in (res_ex.data or []):
+        if clean_str(r.get("status")).upper() in ["CANCELLED", "BATAL"]:
+            continue
+        r_jk = clean_str(r.get("jadwal_kirim"))
+        r_tgl = clean_str(r.get("tanggal_kirim"))
+        r_tp = clean_str(r.get("target_penerima")) or clean_str(r.get("tujuan_kirim"))
+        same_date = (r_jk == jk) or (r_tgl == tgl_iso)
+        same_dest = (r_tp == tp)
+        if same_date and same_dest:
+            aktif_rows.append(r)
 
     if aktif_rows:
         row_old = aktif_rows[0]
@@ -304,6 +342,10 @@ def upsert_jadwal_pengiriman_ppic(
         cat_new = f"{cat_old} | {clean_str(catatan)}".strip(" |") if clean_str(catatan) else cat_old
 
         supabase.table(TBL_JADWAL_PENGIRIMAN).update({
+            "jadwal_kirim": jk,
+            "tanggal_kirim": tgl_iso,
+            "target_penerima": tp,
+            "tujuan_kirim": tp,
             "nama_produk": nm or clean_str(row_old.get("nama_produk")),
             "qty_pallet": new_qp,
             "qty_pecahan": new_qd,
@@ -317,7 +359,9 @@ def upsert_jadwal_pengiriman_ppic(
     else:
         ins_payload = {
             "jadwal_kirim": jk,
+            "tanggal_kirim": tgl_iso,
             "target_penerima": tp,
+            "tujuan_kirim": tp,
             "part_number": pn,
             "nama_produk": nm,
             "qty_pallet": safe_int(qty_pallet, 0),
@@ -328,6 +372,7 @@ def upsert_jadwal_pengiriman_ppic(
             "realisasi_pcs": 0,
             "status": "PLOTTED",
             "catatan": clean_str(catatan),
+            "created_by": "Admin PPIC",
             "updated_at": now_iso,
         }
         res_ins = supabase.table(TBL_JADWAL_PENGIRIMAN).insert(ins_payload).execute()
@@ -2463,6 +2508,7 @@ with tab_plot:
 
             if st.button("✅ Simpan Jadwal Pengiriman ke Database", type="primary", use_container_width=True, disabled=not konversi_valid, key="btn_simpan_plotting"):
                 tgl_kirim_str = tgl_kirim_input.strftime("%d-%m-%Y")
+                tgl_kirim_iso = tgl_kirim_input.isoformat()
 
                 if baris_tanpa_nama:
                     st.error("⚠️ Lengkapi terlebih dahulu Nama Penerima pada tabel di Langkah 3!")
@@ -2489,7 +2535,8 @@ with tab_plot:
                                 qty_pallet=tot_target_p,
                                 qty_pecahan=tot_target_d,
                                 qty_pcs=tot_target_pcs,
-                                catatan=cat_jadwal_final
+                                catatan=cat_jadwal_final,
+                                tanggal_kirim_iso=tgl_kirim_iso
                             )
 
                             det_log = (
