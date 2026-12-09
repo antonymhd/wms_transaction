@@ -606,7 +606,7 @@ def scan_stok_approved_untuk_outbound(
        yang terdaftar di jadwal_pengiriman.approved_lots untuk customer & tanggal ini.
     2. Fallback kompatibilitas jika ada slot ter-lock manual (Jadwal Kirim == jk_target &
        Target Penerima == cust_target) berstatus APPROVED.
-    Hasil diurutkan secara Strict FIFO.
+    Hasil diurutkan dengan prioritas lokasi DEPAN (Terhalang == 0) terlebih dahulu, lalu Strict FIFO.
     """
     if not semua_data:
         return pd.DataFrame()
@@ -629,7 +629,6 @@ def scan_stok_approved_untuk_outbound(
     cust_c = core.clean_str(cust_target)
     wl_map = bangunkan_peta_whitelist_rqc(df_jadwal if df_jadwal is not None else pd.DataFrame(), jk_c, cust_c)
 
-    # Filter baris slot rak yang berhak diambil oleh customer ini
     def is_slot_eligible(row) -> bool:
         pn = row["Part Number"]
         lot = row["Lot Number"] or "-"
@@ -717,8 +716,9 @@ def scan_stok_approved_untuk_outbound(
         return pd.DataFrame()
 
     df_res = pd.DataFrame(rows_out)
+    # Prioritas utama: Posisi paling depan (Terhalang == 0), kemudian urutan FIFO (Tgl_Sort)
     df_res = df_res.sort_values(
-        by=["Tgl_Sort", "Terhalang", "Kolom", "Baris"],
+        by=["Terhalang", "Tgl_Sort", "Kolom", "Baris"],
         ascending=[True, True, True, True]
     ).reset_index(drop=True)
     return df_res
@@ -1351,7 +1351,7 @@ elif st.session_state.slide == 2:
                 ad_cap = min(ad_pool, max(0, qd_j - rd_j))
 
                 pec_t = f"+{qd_j}{sat_j}" if qd_j > 0 else ""
-                pec_a = f"+{ap_cap if False else ad_cap}{sat_j}" if ad_cap > 0 else ""
+                pec_a = f"+{ad_cap}{sat_j}" if ad_cap > 0 else ""
                 pec_r = f"+{rd_j}{sat_j}" if rd_j > 0 else ""
                 pool_note = f" *(pool RQC 150%: {ap_pool}P)*" if ap_pool > ap_cap else ""
 
@@ -1373,8 +1373,8 @@ elif st.session_state.slide == 2:
         st.error("🚫 Belum ada palet berstatus **APPROVED RQC** yang siap dikeluarkan untuk customer ini.")
     else:
         st.caption(
-            "📋 *Urutan Strict FIFO. Lot RQC dapat mencakup cadangan hingga 150%, namun sistem menerapkan "
-            "**Hard Cap** agar total pengeluaran tidak melebihi sisa permintaan customer.*"
+            "📋 *Prioritas: Lokasi paling DEPAN (Siap Ambil) → Strict FIFO. Lot RQC dapat mencakup cadangan hingga 150%, "
+            "namun sistem menerapkan **Hard Cap** agar total pengeluaran tidak melebihi sisa permintaan customer.*"
         )
 
         saved_items_map = {}
@@ -1420,7 +1420,7 @@ elif st.session_state.slide == 2:
             sisa_cap_p = cap_info["p"] if cap_info else max_p
             sisa_cap_d = cap_info["d"] if cap_info else max_d
 
-            # Alokasi default mengikuti urutan Strict FIFO hingga sisa permintaan customer terpenuhi
+            # Alokasi default mengikuti prioritas DEPAN -> Strict FIFO hingga sisa permintaan terpenuhi
             auto_p = min(max_p, sisa_cap_p)
             auto_d = min(max_d, sisa_cap_d)
             auto_chk = (auto_p > 0 or auto_d > 0)
