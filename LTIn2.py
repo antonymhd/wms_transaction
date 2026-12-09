@@ -1,11 +1,11 @@
 import streamlit as st
 import wms_core as core
 
-st.set_page_config(page_title="Inbound & WIP - Rack Navigator", layout="centered", initial_sidebar_state="collapsed")
+st.set_page_config(page_title="Inbound & WIP - Rack Navigator (Line 2)", layout="wide", initial_sidebar_state="collapsed")
 core.inject_custom_css(accent_color="#10B981", accent_border="#059669", accent_bg_rgba="rgba(16, 185, 129, 0.1)")
 
-PREFIX_APP = "INB"
-OPERATOR_INBOUND = ["Fahmi", "Adip", "Didik", "Agung"]
+PREFIX_APP = "IN2"
+OPERATOR_INBOUND_2 = ["Operator_1", "Operator_2", "Operator_3", "Operator_4"]
 df_master = core.load_master_data()
 
 keys_state = [
@@ -17,6 +17,26 @@ keys_state = [
 for key in keys_state:
     if key not in st.session_state:
         st.session_state[key] = 0 if key == 'slide' else None
+
+# Atur lebar halaman dinamis: melebar saat 2 item di Slide 6/7, ramping di tengah untuk lainnya
+is_side_by_side = (
+    st.session_state.get("mode_transaksi") == "INBOUND"
+    and st.session_state.get("slide") in (6, 7)
+    and len(st.session_state.get("in_cart") or []) >= 2
+)
+max_w_css = "1320px" if is_side_by_side else "760px"
+st.markdown(
+    f"""
+    <style>
+        .block-container {{
+            max-width: {max_w_css} !important;
+            padding-top: 1.5rem !important;
+            margin: 0 auto !important;
+        }}
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
 
 
 def pindah_slide(tujuan):
@@ -59,19 +79,51 @@ def pulihkan_draft_ke_session(draft):
     st.session_state.slide = int(draft.get("last_slide") or 6)
 
 
+def masuk_operator_tanpa_pin(nama_op):
+    st.session_state.operator = nama_op
+    core.muat_undo_firestore(PREFIX_APP, nama_op)
+    core.muat_draft_inbound(PREFIX_APP, nama_op)
+    pindah_slide(1)
+    st.rerun()
+
+
 # ==========================================================
-# SLIDE 0: LOGIN OPERATOR BERTUGAS (USERNAME + PIN/PASSWORD)
+# SLIDE 0: PILIH OPERATOR BERTUGAS (1-TAP TANPA PIN)
 # ==========================================================
 if st.session_state.slide == 0:
-    core.render_login_operator(
-        app_title="Inbound & WIP - Rack Navigator",
-        subtitle="Pilih Operator Forklift & Masukkan PIN Tugas",
-        accent_color="#10B981",
-        prefix_app=PREFIX_APP,
-        operator_list=OPERATOR_INBOUND,
-        slide_tujuan=1,
-        load_draft_type="INBOUND"
-    )
+    st.markdown("""
+        <div class="db-info-box" style="text-align: center;">
+            <div style="font-size: 18px; font-weight: bold; color: #10B981;">
+                🧭 Inbound & WIP - Rack Navigator (Line 2)
+            </div>
+            <div style="font-size: 13px; opacity: 0.8; margin-top: 4px;">
+                Pilih Operator Forklift yang Bertugas
+            </div>
+        </div>
+    """, unsafe_allow_html=True)
+
+    st.markdown('<div class="btn-center">', unsafe_allow_html=True)
+    for i in range(0, len(OPERATOR_INBOUND_2), 2):
+        cols = st.columns(2)
+        with cols[0]:
+            op1 = OPERATOR_INBOUND_2[i]
+            if st.button(f"👤 {op1}", key=f"op_{PREFIX_APP}_{op1}", use_container_width=True):
+                masuk_operator_tanpa_pin(op1)
+        if i + 1 < len(OPERATOR_INBOUND_2):
+            with cols[1]:
+                op2 = OPERATOR_INBOUND_2[i + 1]
+                if st.button(f"👤 {op2}", key=f"op_{PREFIX_APP}_{op2}", use_container_width=True):
+                    masuk_operator_tanpa_pin(op2)
+    st.markdown('</div>', unsafe_allow_html=True)
+
+    st.write("")
+    with st.expander("➕ Operator Pengganti / Lainnya"):
+        op_manual = st.text_input("Ketik Nama Operator", placeholder="Masukkan nama...")
+        if st.button("MASUK DENGAN NAMA INI", type="primary", use_container_width=True):
+            if op_manual.strip():
+                masuk_operator_tanpa_pin(op_manual.strip().title())
+            else:
+                st.warning("Nama operator tidak boleh kosong.")
     st.stop()
 
 # ==========================================================
@@ -86,11 +138,11 @@ elif st.session_state.mode_transaksi == "SUMMARY_INBOUND":
     mode_badge = "  |  <span style='color:#3B82F6;font-weight:bold;'>📊 SUMMARY INBOUND</span>"
 
 core.render_header_dan_undo(
-    app_title="Inbound & WIP - Rack Navigator",
+    app_title="Inbound & WIP - Rack Navigator (Line 2)",
     accent_color="#10B981",
     prefix_app=PREFIX_APP,
     mode_badge=mode_badge,
-    reset_keys=['mode_transaksi', 'inbound_draft', '_last_draft_sig', 'summary_shift_pilih', f'_login_selected_user_{PREFIX_APP}']
+    reset_keys=['mode_transaksi', 'inbound_draft', '_last_draft_sig', 'summary_shift_pilih']
 )
 core.render_progress_bar(st.session_state.slide, st.session_state.mode_transaksi)
 
@@ -128,12 +180,12 @@ if st.session_state.slide == 1:
             )
             c_dr1, c_dr2 = st.columns([2.6, 1.4])
             with c_dr1:
-                if st.button("➡️ LANJUTKAN DRAFT INBOUND", type="primary", use_container_width=True, key="btn_resume_draft_inb"):
+                if st.button("➡️ LANJUTKAN DRAFT INBOUND", type="primary", use_container_width=True, key="btn_resume_draft_in2"):
                     pulihkan_draft_ke_session(draft)
                     st.rerun()
             with c_dr2:
                 st.markdown('<div class="btn-compact">', unsafe_allow_html=True)
-                if st.button("🗑️ Hapus Draft", use_container_width=True, key="btn_del_draft_inb"):
+                if st.button("🗑️ Hapus Draft", use_container_width=True, key="btn_del_draft_in2"):
                     core.hapus_draft_inbound(PREFIX_APP, st.session_state.operator)
                     st.session_state.pop("_last_draft_sig", None)
                     st.rerun()
@@ -183,8 +235,8 @@ elif st.session_state.mode_transaksi == "INBOUND":
         judul_inbound="Detail Barang Masuk (Inbound)",
         default_sisi_masuk="BELAKANG",
         jenis_log="INBOUND (Remote)",
-        judul_tele="INBOUND - RACK NAVIGATOR",
-        mode_undo_label="INBOUND"
+        judul_tele="INBOUND (LINE 2) - RACK NAVIGATOR",
+        mode_undo_label="INBOUND",
     )
 
 # ==========================================================
@@ -223,7 +275,7 @@ elif st.session_state.mode_transaksi == "WIP":
                     btn_label += f"Stok: {row['Pallet']} Pallet, {row['Dus']} {row['Satuan']}  |  {akses_badge}\n"
                     btn_label += f"{prioritas_label}{catatan_label}"
 
-                    if st.button(btn_label, use_container_width=True, key=f"btn_wip_loc_{idx}"):
+                    if st.button(btn_label, use_container_width=True, key=f"btn_wip_loc_{PREFIX_APP}_{idx}"):
                         st.session_state.wip_kolom = row['Kolom']
                         st.session_state.wip_baris = row['Baris']
                         st.session_state.wip_lot = row['Lot Number']
@@ -244,7 +296,7 @@ elif st.session_state.mode_transaksi == "WIP":
             judul_ambil="Ambil WIP (Suplai Produksi)",
             label_tombol_eksekusi="🏭 KONFIRMASI AMBIL WIP",
             jenis_log="AMBIL WIP (Remote)",
-            judul_tele="AMBIL WIP - RACK NAVIGATOR",
+            judul_tele="AMBIL WIP (LINE 2) - RACK NAVIGATOR",
             mode_undo_label="AMBIL WIP",
             reset_keys={
                 'kolom': 'wip_kolom',
@@ -252,6 +304,6 @@ elif st.session_state.mode_transaksi == "WIP":
                 'lot': 'wip_lot',
                 'catatan': 'wip_catatan_rak',
                 'max_p': 'wip_max_pallet',
-                'max_d': 'wip_max_dus'
-            }
+                'max_d': 'wip_max_dus',
+            },
         )
