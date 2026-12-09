@@ -1,7 +1,7 @@
 import streamlit as st
 import wms_core as core
 
-st.set_page_config(page_title="Inbound & WIP - Rack Navigator", layout="centered", initial_sidebar_state="collapsed")
+st.set_page_config(page_title="Inbound & WIP - Rack Navigator", layout="wide", initial_sidebar_state="collapsed")
 core.inject_custom_css(accent_color="#10B981", accent_border="#059669", accent_bg_rgba="rgba(16, 185, 129, 0.1)")
 
 PREFIX_APP = "IN"
@@ -17,6 +17,26 @@ keys_state = [
 for key in keys_state:
     if key not in st.session_state:
         st.session_state[key] = 0 if key == 'slide' else None
+
+# Atur lebar halaman dinamis: melebar saat 2 item di Slide 6/7, ramping di tengah untuk lainnya
+is_side_by_side = (
+    st.session_state.get("mode_transaksi") == "INBOUND"
+    and st.session_state.get("slide") in (6, 7)
+    and len(st.session_state.get("in_cart") or []) >= 2
+)
+max_w_css = "1320px" if is_side_by_side else "760px"
+st.markdown(
+    f"""
+    <style>
+        .block-container {{
+            max-width: {max_w_css} !important;
+            padding-top: 1.5rem !important;
+            margin: 0 auto !important;
+        }}
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
 
 
 def pindah_slide(tujuan):
