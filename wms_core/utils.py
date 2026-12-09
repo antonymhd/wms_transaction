@@ -2,12 +2,15 @@
 import html
 import math
 import re
+import time
 from datetime import datetime
 import pandas as pd
 import requests
 import streamlit as st
 
 from .config import WIB_TZ
+
+_NULL_STRINGS = {"nan", "none", "<na>", "null", "nat"}
 
 
 # ==========================================================
@@ -23,7 +26,7 @@ def _parse_dt_wib(dt_val):
     if isinstance(dt_val, datetime):
         return dt_val.astimezone(WIB_TZ) if dt_val.tzinfo else dt_val.replace(tzinfo=WIB_TZ)
     s = str(dt_val).strip()
-    if not s:
+    if not s or s.lower() in _NULL_STRINGS:
         return None
     try:
         dt_parsed = datetime.fromisoformat(s.replace("Z", "+00:00"))
@@ -37,24 +40,33 @@ def _parse_dt_wib(dt_val):
 
 
 def clean_str(val) -> str:
-    if val is None or (isinstance(val, float) and pd.isna(val)):
+    if val is None or isinstance(val, bool):
+        return ""
+    if isinstance(val, float) and (pd.isna(val) or not math.isfinite(val)):
         return ""
     s = str(val).strip()
-    if s.lower() in {"nan", "none", "<na>", "null"}:
+    if s.lower() in _NULL_STRINGS:
         return ""
-    s = re.sub(r"(\s*\|\s*nan\b|\bnan\s*\|\s*)", "", s, flags=re.IGNORECASE)
-    return s.strip(" |").strip()
+    if "|" in s:
+        parts = [p.strip() for p in s.split("|") if p.strip() and p.strip().lower() not in _NULL_STRINGS]
+        return " | ".join(parts)
+    return s
 
 
 def escape_html(text) -> str:
-    return html.escape(str(text), quote=False)
+    return html.escape(str(text or ""), quote=False)
 
 
 def _safe_int_val(val, default: int = 0) -> int:
     if val is None or isinstance(val, bool):
         return int(default)
     num = pd.to_numeric(val, errors="coerce")
-    return int(default) if pd.isna(num) else int(round(float(num)))
+    if pd.isna(num):
+        return int(default)
+    f_val = float(num)
+    if not math.isfinite(f_val):
+        return int(default)
+    return int(round(f_val))
 
 
 def format_compact_number(num) -> str:
@@ -70,9 +82,9 @@ def format_compact_number(num) -> str:
 # 2. PARSER KETERANGAN SLOT, LOT FIFO & TANGGAL KIRIM
 # ==========================================================
 def parse_keterangan(ket_str) -> tuple[int, int]:
-    ket_str = str(ket_str).lower()
-    m_pec = re.search(r"pecahan:\s*(\d+)", ket_str)
-    m_ec = re.search(r"eceran:\s*(\d+)", ket_str)
+    ket_lower = clean_str(ket_str).lower()
+    m_pec = re.search(r"pecahan:\s*(\d+)", ket_lower)
+    m_ec = re.search(r"eceran:\s*(\d+)", ket_lower)
     return (int(m_pec.group(1)) if m_pec else 0, int(m_ec.group(1)) if m_ec else 0)
 
 
@@ -96,29 +108,41 @@ def format_keterangan(pecahan: int, eceran: int = 0, satuan: str = "qty") -> str
     return " | ".join(parts) if parts else "Utuh"
 
 
+def _is_valid_ddmmyy(dd: str, mm: str, yy: str) -> bool:
+    try:
+        datetime(2000 + int(yy), int(mm), int(dd))
+        return True
+    except ValueError:
+        return False
+
+
 def parse_fifo_key(lot_str) -> str:
-    s = str(lot_str).strip()
+    s = clean_str(lot_str)
     m_shift = re.search(r"([123])(\d{2})(\d{2})(\d{2})$", s)
     if m_shift:
         sh, dd, mm, yy = m_shift.groups()
-        return f"{yy}{mm}{dd}{sh}"
+        if _is_valid_ddmmyy(dd, mm, yy):
+            return f"{yy}{mm}{dd}{sh}"
     m_date = re.search(r"(\d{2})(\d{2})(\d{2})$", s)
     if m_date:
         dd, mm, yy = m_date.groups()
-        return f"{yy}{mm}{dd}0"
+        if _is_valid_ddmmyy(dd, mm, yy):
+            return f"{yy}{mm}{dd}0"
     return "9999999"
 
 
 def parse_lifo_rank(lot_str) -> int:
-    s = str(lot_str).strip()
+    s = clean_str(lot_str)
     m_shift = re.search(r"([123])(\d{2})(\d{2})(\d{2})$", s)
     if m_shift:
         sh, dd, mm, yy = m_shift.groups()
-        return int(f"{yy}{mm}{dd}{sh}")
+        if _is_valid_ddmmyy(dd, mm, yy):
+            return int(f"{yy}{mm}{dd}{sh}")
     m_date = re.search(r"(\d{2})(\d{2})(\d{2})$", s)
     if m_date:
         dd, mm, yy = m_date.groups()
-        return int(f"{yy}{mm}{dd}0")
+        if _is_valid_ddmmyy(dd, mm, yy):
+            return int(f"{yy}{mm}{dd}0")
     return 0
 
 
@@ -184,7 +208,7 @@ def parse_qc_detail_label(raw_qc_str: str) -> dict:
 # 4. KLASIFIKASI PRODUK & KONVERSI MASTER PCS <-> PALET
 # ==========================================================
 def get_satuan_kemasan(part_num) -> str:
-    p = str(part_num).strip().upper()
+    p = clean_str(part_num).upper()
     if p.endswith("C"):
         return "Sak"
     if p.endswith("A"):
@@ -193,14 +217,14 @@ def get_satuan_kemasan(part_num) -> str:
 
 
 def ekstrak_gramasi(nama_produk) -> str:
-    match = re.search(r"(\d+[.,]\d+)\s*(?:gr|GR)", str(nama_produk), re.IGNORECASE)
+    match = re.search(r"(\d+[.,]\d+)\s*(?:gr|GR)", clean_str(nama_produk), re.IGNORECASE)
     if match:
         return f"{float(match.group(1).replace(',', '.')):.2f} gr"
     return "Lainnya"
 
 
 def set_kategori(nama) -> str:
-    nama_str = str(nama).strip().upper()
+    nama_str = clean_str(nama).upper()
     for prefix in ("PREFORM", "CUP NATURAL", "CUP PRINTING", "CUP COLOR", "CAP"):
         if nama_str.startswith(prefix):
             return prefix
@@ -208,10 +232,11 @@ def set_kategori(nama) -> str:
 
 
 def format_nama_warna_bold(nama_barang) -> str:
-    parts = str(nama_barang).rsplit(",", 1)
-    if len(parts) == 2:
+    s = clean_str(nama_barang)
+    parts = s.rsplit(",", 1)
+    if len(parts) == 2 and parts[1].strip():
         return f"{parts[0]}, **{parts[1].strip()}**"
-    return str(nama_barang)
+    return s
 
 
 def get_master_konversi(df_master: pd.DataFrame, part_num: str) -> tuple[int, int]:
@@ -285,7 +310,7 @@ def hitung_konversi_mutasi_pcs(df_master, part_num, awal_p, awal_d, awal_pcs, si
 
 def hitung_ringkasan_stok_lot(records_list: list, df_master: pd.DataFrame) -> dict:
     summary = {}
-    for d in records_list:
+    for d in (records_list or []):
         pn = clean_str(d.get("Part Number")).upper()
         if not pn:
             continue
@@ -343,10 +368,28 @@ def kirim_notif_telegram(pesan_html: str) -> bool:
             payload = {"chat_id": cid, "text": pesan_html, "parse_mode": "HTML"}
             if thread_id.isdigit():
                 payload["message_thread_id"] = int(thread_id)
-            resp = requests.post(url, json=payload, timeout=8)
-            if not resp.ok:
+
+            terkirim = False
+            for attempt in range(2):
+                try:
+                    resp = requests.post(url, json=payload, timeout=8)
+                    if resp.ok:
+                        terkirim = True
+                        break
+                    if resp.status_code in {429, 500, 502, 503, 504} and attempt == 0:
+                        time.sleep(1.0)
+                        continue
+                    st.toast(f"⚠️ Telegram gagal ({resp.status_code}) [ID: {cid}]: {resp.text[:90]}", icon="⚠️")
+                    break
+                except requests.RequestException:
+                    if attempt == 0:
+                        time.sleep(0.8)
+                        continue
+                    break
+
+            if not terkirim:
                 sukses_semua = False
-                st.toast(f"⚠️ Telegram gagal ({resp.status_code}) [ID: {cid}]: {resp.text[:90]}", icon="⚠️")
+
         return sukses_semua
     except Exception as e:
         st.toast(f"⚠️ Gagal kirim Telegram: {e}", icon="⚠️")
