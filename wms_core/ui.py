@@ -237,20 +237,20 @@ def render_header_dan_undo(app_title, accent_color, prefix_app, mode_badge="", r
         st.markdown("</div>", unsafe_allow_html=True)
 
     # Sinyal audit palet bayangan khusus untuk aplikasi Outbound (LTOut / LTOut2)
-    pref_up = str(prefix_app or "").strip().upper()
-    mode_now = str(st.session_state.get("mode_transaksi") or "").strip().upper()
-    if pref_up.startswith(("OUT", "LTOUT")) or mode_now in {"OUTBOUND", "OUTBOUND_PLOT", "OUTBOUND_QC", "STAGING", "BONGKARAN"}:
-        lorong_ov = get_daftar_lorong_overcapacity(get_all_racking_data())
-        if lorong_ov:
-            ringkas_ov = ", ".join(
-                f"{x['Lokasi']} (+{x['Jumlah_Palet_Bayangan']}P)" for x in lorong_ov[:8]
-            )
-            if len(lorong_ov) > 8:
-                ringkas_ov += f", +{len(lorong_ov) - 8} rak lain"
-            st.warning(
-                f"👻 **Audit Palet Bayangan ({len(lorong_ov)} Lorong Overcapacity):** **{ringkas_ov}** — "
-                f"Terindikasi ada fisik keluar yang belum diinput Outbound. Status otomatis pulih setelah di-outbound."
-            )
+   # pref_up = str(prefix_app or "").strip().upper()
+   # mode_now = str(st.session_state.get("mode_transaksi") or "").strip().upper()
+   # if pref_up.startswith(("OUT", "LTOUT")) or mode_now in {"OUTBOUND", "OUTBOUND_PLOT", "OUTBOUND_QC", "STAGING", "BONGKARAN"}:
+   #     lorong_ov = get_daftar_lorong_overcapacity(get_all_racking_data())
+   #     if lorong_ov:
+   #         ringkas_ov = ", ".join(
+   #             f"{x['Lokasi']} (+{x['Jumlah_Palet_Bayangan']}P)" for x in lorong_ov[:8]
+   #         )
+   #         if len(lorong_ov) > 8:
+   #             ringkas_ov += f", +{len(lorong_ov) - 8} rak lain"
+   #         st.warning(
+   #             f"👻 **Audit Palet Bayangan ({len(lorong_ov)} Lorong Overcapacity):** **{ringkas_ov}** — "
+   #             f"Terindikasi ada fisik keluar yang belum diinput Outbound. Status otomatis pulih setelah di-outbound."
+   #         )
 
     if not show_undo:
         return
