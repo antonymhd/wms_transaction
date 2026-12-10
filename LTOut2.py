@@ -240,6 +240,15 @@ def parse_approval_qc_meta(app_qc_str: str) -> tuple:
     return False, "", ""
 
 
+def format_qty_label(palet: int, pecahan: int, satuan: str) -> str:
+    parts = []
+    if palet > 0 or pecahan == 0:
+        parts.append(f"{palet} Palet")
+    if pecahan > 0:
+        parts.append(f"{pecahan} {satuan}")
+    return " + ".join(parts)
+
+
 # ==========================================================
 # ADAPTER SUPABASE: JADWAL PENGIRIMAN, STOK RAK & LOG KELUAR
 # ==========================================================
@@ -540,7 +549,7 @@ def bangunkan_peta_whitelist_rqc(df_jadwal: pd.DataFrame, jk_target: str, cust_t
     - lot_pic_map: dict {lot_number: pic_name}
     - rem_p: sisa kebutuhan palet utuh (Hard Cap)
     - rem_d: sisa kebutuhan pecahan (Hard Cap)
-    - tgt_p, tgt_d, real_p, real_d, status
+    - tgt_p, tgt_d, real_p, real_d, status, nama_produk
     """
     whitelist_map = {}
     if df_jadwal.empty:
@@ -562,6 +571,7 @@ def bangunkan_peta_whitelist_rqc(df_jadwal: pd.DataFrame, jk_target: str, cust_t
             continue
         if pn not in whitelist_map:
             whitelist_map[pn] = {
+                "nama_produk": core.clean_str(jr.get("Nama Produk")) or pn,
                 "approved_lots": set(),
                 "lot_pic_map": {},
                 "tgt_p": 0,
@@ -636,7 +646,6 @@ def scan_stok_approved_untuk_outbound(
         tp_s = row["Target Penerima"]
         app_qc_s = row["Approval QC"]
 
-        # Mode RQC Venn Whitelist (stok bebas di rak)
         if jk_s == "" and tp_s == "":
             info_pn = wl_map.get(pn)
             if not info_pn:
@@ -645,7 +654,6 @@ def scan_stok_approved_untuk_outbound(
                 return False
             return lot in info_pn["approved_lots"]
 
-        # Mode legacy locked slot
         if jk_s == jk_c and tp_s == cust_c:
             is_app, _, _ = parse_approval_qc_meta(app_qc_s)
             return is_app
@@ -716,7 +724,6 @@ def scan_stok_approved_untuk_outbound(
         return pd.DataFrame()
 
     df_res = pd.DataFrame(rows_out)
-    # Prioritas utama: Posisi paling depan (Terhalang == 0), kemudian urutan FIFO (Tgl_Sort)
     df_res = df_res.sort_values(
         by=["Terhalang", "Tgl_Sort", "Kolom", "Baris"],
         ascending=[True, True, True, True]
@@ -829,7 +836,6 @@ def eksekusi_outbound_keluar_supabase(
 
         ringkasan_eks.append(copy.deepcopy(item))
 
-    # Re-index & update bayangan tiap baris terdampak pada kolom asal
     for kol in kolom_asal_unik:
         rebuilt = []
         baris_set = baris_terdampak_per_kolom[kol]
@@ -1183,7 +1189,26 @@ if st.session_state.slide == 1:
         st.info("📭 Saat ini belum ada jadwal pengiriman aktif dari PPIC / QC.")
     else:
         daftar_jadwal = sorted(list(jadwal_set), key=core.parse_tgl_kirim_sort)
-        idx_def = daftar_jadwal.index(st.session_state.out_jadwal_pilih) if st.session_state.out_jadwal_pilih in daftar_jadwal else 0
+
+        # Default otomatis mengarah ke jadwal terdekat yang masih memiliki sisa muat
+        idx_def = 0
+        if st.session_state.out_jadwal_pilih in daftar_jadwal:
+            idx_def = daftar_jadwal.index(st.session_state.out_jadwal_pilih)
+        elif not df_jadwal_ppic.empty and "Jadwal Kirim" in df_jadwal_ppic.columns:
+            for i_jk, jk_cand in enumerate(daftar_jadwal):
+                sub_cand = df_jadwal_ppic[
+                    (df_jadwal_ppic["Jadwal Kirim"] == jk_cand) &
+                    (~df_jadwal_ppic.get("Status", pd.Series("", index=df_jadwal_ppic.index)).str.upper().isin(
+                        ["CANCELLED", "BATAL", "SELESAI", "COMPLETED", "IN_STAGING"]
+                    ))
+                ]
+                if not sub_cand.empty:
+                    rem_p_cand = (sub_cand["Qty_Pallet"] - sub_cand.get("Realisasi_Pallet", 0)).clip(lower=0).sum()
+                    rem_d_cand = (sub_cand["Qty_Pecahan"] - sub_cand.get("Realisasi_Pecahan", 0)).clip(lower=0).sum()
+                    if rem_p_cand > 0 or rem_d_cand > 0:
+                        idx_def = i_jk
+                        break
+
         pilih_jadwal = st.selectbox("📆 Tanggal Jadwal Kirim:", options=daftar_jadwal, index=idx_def)
 
         df_by_jk = df_locked_rak[df_locked_rak['Jadwal Kirim'] == pilih_jadwal].copy() if not df_locked_rak.empty else pd.DataFrame()
@@ -1203,13 +1228,13 @@ if st.session_state.slide == 1:
             cust_set.update([c for c in df_j_by_jk['Target Penerima'].unique().tolist() if c])
 
         daftar_cust = sorted(list(cust_set))
-        st.markdown(f"**Daftar Pengiriman Tanggal `{pilih_jadwal}`:**")
+        active_customers = []
+        completed_customers = []
 
         for idx_c, cust_name in enumerate(daftar_cust):
             df_app_c = scan_stok_approved_untuk_outbound(semua_data, pilih_jadwal, cust_name, df_jadwal_ppic)
             wl_cust_c = bangunkan_peta_whitelist_rqc(df_jadwal_ppic, pilih_jadwal, cust_name)
 
-            # Hitung kapasitas siap keluar dengan Hard Cap sisa permintaan customer
             tot_app_p, tot_app_d = 0, 0
             if not df_app_c.empty:
                 for pn_g, grp_pn in df_app_c.groupby("Part Number"):
@@ -1224,6 +1249,7 @@ if st.session_state.slide == 1:
 
             tgt_p_sum, tgt_d_sum = 0, 0
             real_p_sum, real_d_sum = 0, 0
+            sisa_muat_p, sisa_muat_d = tot_app_p, tot_app_d
             jml_item_belum_qc = 0
 
             if not df_j_by_jk.empty and "Target Penerima" in df_j_by_jk.columns:
@@ -1233,21 +1259,61 @@ if st.session_state.slide == 1:
                     tgt_d_sum = int(sub_jc["Qty_Pecahan"].sum())
                     real_p_sum = int(sub_jc.get("Realisasi_Pallet", pd.Series(0, index=sub_jc.index)).sum())
                     real_d_sum = int(sub_jc.get("Realisasi_Pecahan", pd.Series(0, index=sub_jc.index)).sum())
+                    sisa_muat_p = int((sub_jc["Qty_Pallet"] - sub_jc.get("Realisasi_Pallet", 0)).clip(lower=0).sum())
+                    sisa_muat_d = int((sub_jc["Qty_Pecahan"] - sub_jc.get("Realisasi_Pecahan", 0)).clip(lower=0).sum())
                     jml_item_belum_qc = int(
                         (~sub_jc["Status"].str.upper().isin(["QC_APPROVED", "IN_STAGING", "COMPLETED"])).sum()
                     )
 
             siap_keluar_ada = (tot_app_p > 0 or tot_app_d > 0)
+            is_completed = (
+                (tgt_p_sum > 0 or tgt_d_sum > 0)
+                and (sisa_muat_p == 0 and sisa_muat_d == 0)
+                and not siap_keluar_ada
+            )
+
+            cust_info = {
+                "idx_c": idx_c,
+                "cust_name": cust_name,
+                "df_app_c": df_app_c,
+                "tot_app_p": tot_app_p,
+                "tot_app_d": tot_app_d,
+                "tgt_p_sum": tgt_p_sum,
+                "tgt_d_sum": tgt_d_sum,
+                "real_p_sum": real_p_sum,
+                "real_d_sum": real_d_sum,
+                "sisa_muat_p": sisa_muat_p,
+                "sisa_muat_d": sisa_muat_d,
+                "jml_item_belum_qc": jml_item_belum_qc,
+                "siap_keluar_ada": siap_keluar_ada,
+            }
+            if is_completed:
+                completed_customers.append(cust_info)
+            else:
+                active_customers.append(cust_info)
+
+        def render_kartu_customer_s1(c_inf: dict, completed_mode: bool = False):
+            cust_name = c_inf["cust_name"]
+            idx_c = c_inf["idx_c"]
+            tot_app_p = c_inf["tot_app_p"]
+            tot_app_d = c_inf["tot_app_d"]
+            real_p_sum = c_inf["real_p_sum"]
+            real_d_sum = c_inf["real_d_sum"]
+            sisa_muat_p = c_inf["sisa_muat_p"]
+            sisa_muat_d = c_inf["sisa_muat_d"]
+            jml_item_belum_qc = c_inf["jml_item_belum_qc"]
+            siap_keluar_ada = c_inf["siap_keluar_ada"]
+            jml_lokasi = len(c_inf["df_app_c"])
 
             with st.container(border=True):
-                if tgt_p_sum > 0 and real_p_sum >= tgt_p_sum and real_d_sum >= tgt_d_sum and not siap_keluar_ada:
-                    badge_html = "<span style='background:#0284C7;color:white;padding:3px 8px;border-radius:6px;font-size:12px;font-weight:bold;'>🏁 SELESAI KELUAR (COMPLETED)</span>"
+                if completed_mode:
+                    badge_html = "<span style='background:#0284C7;color:white;padding:3px 8px;border-radius:6px;font-size:12px;font-weight:bold;'>🏁 SELESAI MUAT</span>"
                 elif siap_keluar_ada and jml_item_belum_qc == 0:
-                    badge_html = "<span style='background:#10B981;color:white;padding:3px 8px;border-radius:6px;font-size:12px;font-weight:bold;'>✅ SIAP KELUAR (ALL QC APPROVED)</span>"
+                    badge_html = "<span style='background:#10B981;color:white;padding:3px 8px;border-radius:6px;font-size:12px;font-weight:bold;'>✅ SIAP MUAT (QC LENGKAP)</span>"
                 elif siap_keluar_ada and jml_item_belum_qc > 0:
-                    badge_html = f"<span style='background:#F59E0B;color:black;padding:3px 8px;border-radius:6px;font-size:12px;font-weight:bold;'>⚠️ PARSIAL ({jml_item_belum_qc} Item Menunggu QC)</span>"
+                    badge_html = f"<span style='background:#F59E0B;color:black;padding:3px 8px;border-radius:6px;font-size:12px;font-weight:bold;'>⚠️ SIAP SEBAGIAN ({jml_item_belum_qc} Item Tunggu QC)</span>"
                 else:
-                    badge_html = "<span style='background:#DC2626;color:white;padding:3px 8px;border-radius:6px;font-size:12px;font-weight:bold;'>🔒 MENUNGGU APPROVAL RQC</span>"
+                    badge_html = "<span style='background:#DC2626;color:white;padding:3px 8px;border-radius:6px;font-size:12px;font-weight:bold;'>🔒 MENUNGGU APPROVAL QC</span>"
 
                 st.markdown(
                     f"<div style='display:flex;justify-content:space-between;align-items:center;'>"
@@ -1256,25 +1322,31 @@ if st.session_state.slide == 1:
                     unsafe_allow_html=True
                 )
 
-                info_target = (
-                    f"🎯 Target PPIC: **{tgt_p_sum}P" + (f"+{tgt_d_sum}" if tgt_d_sum > 0 else "") + "**  |  "
-                    if (tgt_p_sum > 0 or tgt_d_sum > 0)
-                    else ""
-                )
-                info_keluar = (
-                    f"🏁 Sudah Keluar: **{real_p_sum}P" + (f"+{real_d_sum}" if real_d_sum > 0 else "") + "**  |  "
-                    if (real_p_sum > 0 or real_d_sum > 0)
-                    else ""
-                )
-                pec_info = f" + {tot_app_d} Pecahan" if tot_app_d > 0 else ""
-                st.caption(
-                    f"{info_target}{info_keluar}"
-                    f"📦 Siap Keluar (Hard Cap): **{tot_app_p} Palet{pec_info}** ({len(df_app_c)} Lokasi/Lot)"
-                )
+                if completed_mode:
+                    pec_r = f" + {real_d_sum} Pecahan" if real_d_sum > 0 else ""
+                    st.caption(f"🏁 Total Terkirim: **{real_p_sum} Palet{pec_r}**")
+                else:
+                    pec_sisa = f" + {sisa_muat_d} Pecahan" if sisa_muat_d > 0 else ""
+                    pec_app = f" + {tot_app_d} Pecahan" if tot_app_d > 0 else ""
+                    terkirim_txt = (
+                        f"  |  🏁 Terkirim: **{real_p_sum}P" + (f"+{real_d_sum}" if real_d_sum > 0 else "") + "**"
+                        if (real_p_sum > 0 or real_d_sum > 0)
+                        else ""
+                    )
+                    st.caption(
+                        f"📦 Sisa Muat: **{sisa_muat_p} Palet{pec_sisa}**  |  "
+                        f"✅ Siap Diambil: **{tot_app_p} Palet{pec_app}** ({jml_lokasi} Lokasi)"
+                        f"{terkirim_txt}"
+                    )
 
+                btn_lbl = (
+                    "📋 LIHAT RIWAYAT MUAT"
+                    if completed_mode
+                    else ("🚚 MULAI AMBIL BARANG ➔" if siap_keluar_ada else "🔍 CEK STATUS QC")
+                )
                 if st.button(
-                    "🚚 BUKA DAFTAR PENGELUARAN ➔" if siap_keluar_ada else "🔍 LIHAT STATUS JADWAL & QC",
-                    type="primary" if siap_keluar_ada else "secondary",
+                    btn_lbl,
+                    type="primary" if (siap_keluar_ada and not completed_mode) else "secondary",
                     use_container_width=True,
                     key=f"btn_cust_outb_{idx_c}"
                 ):
@@ -1282,6 +1354,19 @@ if st.session_state.slide == 1:
                     st.session_state.out_customer_pilih = cust_name
                     pindah_slide(2)
                     st.rerun()
+
+        if active_customers:
+            st.markdown(f"**Antrian Muat Tanggal `{pilih_jadwal}` ({len(active_customers)} Customer):**")
+            for c_inf in active_customers:
+                render_kartu_customer_s1(c_inf, completed_mode=False)
+        else:
+            st.success(f"🎉 Seluruh pengiriman tanggal `{pilih_jadwal}` sudah selesai dimuat!")
+
+        if completed_customers:
+            st.write("")
+            with st.expander(f"🏁 Sudah Selesai Muat ({len(completed_customers)} Customer)", expanded=False):
+                for c_inf in completed_customers:
+                    render_kartu_customer_s1(c_inf, completed_mode=True)
 
 # ==========================================================
 # ALUR INBOUND BONGKARAN (SLIDE 2 - 7)
@@ -1306,7 +1391,7 @@ elif is_bongkaran_mode:
         )
 
 # ==========================================================
-# SLIDE 2: DAFTAR LOKASI APPROVED RQC & KONFIRMASI OUTBOUND KELUAR
+# SLIDE 2: PICKING LIST PER ITEM + CADANGAN QC TERLIPAT
 # ==========================================================
 elif st.session_state.slide == 2:
     jk_aktif = st.session_state.out_jadwal_pilih
@@ -1316,13 +1401,13 @@ elif st.session_state.slide == 2:
         pindah_slide(1)
         st.rerun()
 
-    st.markdown("### 🚚 2. Konfirmasi Pengeluaran Barang (Outbound Keluar)")
-    st.info(f"📅 **Jadwal Kirim:** `{jk_aktif}`  \n🏢 **Target Penerima:** **{cust_aktif}**")
+    st.markdown("### 🚚 2. Picking List Pengeluaran Barang")
+    st.info(f"📅 **Jadwal Kirim:** `{jk_aktif}`  \n🏢 **Customer:** **{cust_aktif}**")
 
     wl_aktif = bangunkan_peta_whitelist_rqc(df_jadwal_ppic, jk_aktif, cust_aktif)
     df_approved = scan_stok_approved_untuk_outbound(semua_data, jk_aktif, cust_aktif, df_jadwal_ppic)
 
-    # Ringkasan Status Target PPIC vs Approved RQC vs Realisasi Keluar
+    # Ringkasan Target Jadwal & Item yang Masih Menunggu QC
     df_j_detail = pd.DataFrame()
     if not df_jadwal_ppic.empty and "Jadwal Kirim" in df_jadwal_ppic.columns and "Target Penerima" in df_jadwal_ppic.columns:
         df_j_detail = df_jadwal_ppic[
@@ -1333,7 +1418,7 @@ elif st.session_state.slide == 2:
 
     if not df_j_detail.empty:
         belum_qc_list = []
-        with st.expander("📋 Rincian Target Jadwal PPIC & Progres RQC", expanded=df_approved.empty):
+        with st.expander("📋 Rincian Target Jadwal & Status QC", expanded=df_approved.empty):
             for _, rjd in df_j_detail.iterrows():
                 nm_j = core.clean_str(rjd.get("Nama Produk", "-"))
                 pn_j = core.clean_str(rjd.get("Part Number", "-")).upper()
@@ -1353,11 +1438,10 @@ elif st.session_state.slide == 2:
                 pec_t = f"+{qd_j}{sat_j}" if qd_j > 0 else ""
                 pec_a = f"+{ad_cap}{sat_j}" if ad_cap > 0 else ""
                 pec_r = f"+{rd_j}{sat_j}" if rd_j > 0 else ""
-                pool_note = f" *(pool RQC 150%: {ap_pool}P)*" if ap_pool > ap_cap else ""
 
                 st.markdown(
                     f"- **{nm_j}** (`{pn_j}`): Target **{qp_j}P{pec_t}** | "
-                    f"Siap Keluar (Hard Cap): **{ap_cap}P{pec_a}**{pool_note} | "
+                    f"Siap Diambil: **{ap_cap}P{pec_a}** | "
                     f"Sudah Keluar: **{rp_j}P{pec_r}** — Status: `{st_j}`"
                 )
                 if (rp_j + ap_cap) < qp_j or (rd_j + ad_cap) < qd_j:
@@ -1365,17 +1449,14 @@ elif st.session_state.slide == 2:
 
         if belum_qc_list:
             st.warning(
-                "⏳ **Item berikut belum penuh di-Approve oleh PIC RQC (tunggu rilis QC sebelum dikeluarkan):**\n\n"
+                "⏳ **Item berikut belum penuh di-Approve oleh QC (tunggu rilis QC sebelum dikeluarkan):**\n\n"
                 + "\n".join(f"- {b_it}" for b_it in belum_qc_list)
             )
 
     if df_approved.empty:
-        st.error("🚫 Belum ada palet berstatus **APPROVED RQC** yang siap dikeluarkan untuk customer ini.")
+        st.error("🚫 Belum ada palet berstatus **APPROVED QC** yang siap dikeluarkan untuk customer ini.")
     else:
-        st.caption(
-            "📋 *Prioritas: Lokasi paling DEPAN (Siap Ambil) → Strict FIFO. Lot RQC dapat mencakup cadangan hingga 150%, "
-            "namun sistem menerapkan **Hard Cap** agar total pengeluaran tidak melebihi sisa permintaan customer.*"
-        )
+        st.caption("📋 *Urutan per item: Lokasi paling DEPAN (Siap Ambil) → Strict FIFO. Lot cadangan QC dilipat agar ringkas.*")
 
         saved_items_map = {}
         saved_lot_actual_map = {}
@@ -1385,23 +1466,24 @@ elif st.session_state.slide == 2:
             saved_items_map = draft_out.get("items_state", {})
             saved_lot_actual_map = draft_out.get("lot_actual_state", {})
 
-        # Pelacakan sisa kuota Hard Cap per Part Number di layar ini
-        rem_cap_by_pn = {}
-        for pn_k, info_k in wl_aktif.items():
-            rem_cap_by_pn[pn_k] = {
-                "p": info_k["rem_p"],
-                "d": info_k["rem_d"],
-                "tgt_p": info_k["tgt_p"],
-                "tgt_d": info_k["tgt_d"],
-                "real_p": info_k["real_p"],
-                "real_d": info_k["real_d"],
-            }
+        # Urutkan Part Number sesuai urutan jadwal pengiriman, lalu sisa PN di df_approved
+        pn_order = []
+        if not df_j_detail.empty:
+            for pn_seq in df_j_detail["Part Number"].tolist():
+                if pn_seq in df_approved["Part Number"].values and pn_seq not in pn_order:
+                    pn_order.append(pn_seq)
+        for pn_seq in df_approved["Part Number"].tolist():
+            if pn_seq not in pn_order:
+                pn_order.append(pn_seq)
 
         daftar_eksekusi = []
         draft_items_to_save = {}
+        lot_actual_state_to_save = {}
         over_cap_errors = []
 
-        for idx, r in df_approved.iterrows():
+        def render_lot_pick_card(lot_item: dict, is_backup_lot: bool = False):
+            idx_row = lot_item["idx"]
+            r = lot_item["row"]
             loc_str = r['Lokasi']
             pn_now = r['Part Number']
             nama_now = r['Nama Produk']
@@ -1415,94 +1497,108 @@ elif st.session_state.slide == 2:
             app_raw = core.clean_str(r.get('Approval_QC_Raw', 'APPROVED'))
             src_mode = core.clean_str(r.get('Source_Mode', 'FREE_WHITELIST'))
             row_uid = f"{loc_str}_{pn_now}_{lot_now}"
+            l_key_legacy = f"{pn_now}_{lot_now}"
 
-            cap_info = rem_cap_by_pn.get(pn_now)
-            sisa_cap_p = cap_info["p"] if cap_info else max_p
-            sisa_cap_d = cap_info["d"] if cap_info else max_d
-
-            # Alokasi default mengikuti prioritas DEPAN -> Strict FIFO hingga sisa permintaan terpenuhi
-            auto_p = min(max_p, sisa_cap_p)
-            auto_d = min(max_d, sisa_cap_d)
-            auto_chk = (auto_p > 0 or auto_d > 0)
-
+            auto_p = lot_item["auto_p"]
+            auto_d = lot_item["auto_d"]
             prev_st = saved_items_map.get(row_uid)
             if prev_st is not None:
-                def_chk = bool(prev_st.get("checked", auto_chk))
+                def_chk = bool(prev_st.get("checked", lot_item["auto_chk"]))
                 def_tp = min(max_p, int(prev_st.get("turun_p", auto_p)))
                 def_td = min(max_d, int(prev_st.get("turun_d", auto_d)))
             else:
-                def_chk = auto_chk
+                def_chk = lot_item["auto_chk"]
                 def_tp = auto_p
                 def_td = auto_d
+
+            prev_fisik = saved_lot_actual_map.get(row_uid) or saved_lot_actual_map.get(l_key_legacy) or {}
+            def_fisik_ok = bool(prev_fisik.get("is_aktual", True))
+            def_fisik_note = core.clean_str(prev_fisik.get("catatan", ""))
 
             with st.container(border=True):
                 c_top1, c_top2 = st.columns([3.2, 1.3])
                 with c_top1:
+                    akses_badge = (
+                        "<span style='color:#10B981;font-weight:bold;'>🟢 DEPAN</span>"
+                        if "DEPAN" in akses_str
+                        else f"<span style='color:#F59E0B;font-weight:bold;'>🟡 {core.escape_html(akses_str)}</span>"
+                    )
+                    backup_tag = (
+                        " <span style='background:#334155;color:#E2E8F0;padding:2px 6px;border-radius:4px;font-size:11px;'>CADANGAN</span>"
+                        if is_backup_lot
+                        else ""
+                    )
                     st.markdown(
-                        f"<div style='font-size:19px;font-weight:bold;'>#{idx+1}  📍 RAK {loc_str}  |  🏷️ <code>{lot_now}</code></div>",
+                        f"<div style='font-size:17px;font-weight:bold;'>"
+                        f"📍 RAK {core.escape_html(loc_str)}  |  🏷️ <code>{core.escape_html(lot_now)}</code>"
+                        f"{backup_tag}</div>",
+                        unsafe_allow_html=True
+                    )
+                    stok_rak_txt = format_qty_label(max_p, max_d, satuan)
+                    qc_txt = f"  |  🛡️ QC: <b>{core.escape_html(qc_pic)}</b>" if qc_pic else ""
+                    st.markdown(
+                        f"<span style='font-size:13px;'>{akses_badge}  |  Stok di Rak: <b>{stok_rak_txt}</b>{qc_txt}</span>",
                         unsafe_allow_html=True
                     )
                 with c_top2:
                     ikut_turun = st.checkbox(
                         "✅ Ambil",
                         value=def_chk,
-                        key=f"chk_take_{jk_aktif}_{cust_aktif}_{row_uid}"
+                        key=f"chk_take_{jk_aktif}_{cust_aktif}_{row_uid}_{idx_row}"
                     )
 
-                st.markdown(f"📦 {core.format_nama_warna_bold(nama_now)} (`{pn_now}`)", unsafe_allow_html=True)
-
-                if qc_pic:
-                    st.markdown(
-                        f"<span style='background:#059669;color:white;padding:3px 8px;border-radius:6px;font-size:12px;font-weight:bold;'>"
-                        f"🛡️ Approved RQC: {core.escape_html(qc_pic)}</span>",
-                        unsafe_allow_html=True
-                    )
                 if qc_syarat:
-                    st.caption(f"📋 **Info RQC:** {qc_syarat}")
-
-                akses_color = "#10B981" if "DEPAN" in akses_str else "#F59E0B"
-                cap_badge = ""
-                if cap_info:
-                    cap_badge = f"  |  🎯 **Sisa Kuota Customer:** **{sisa_cap_p}P" + (f"+{sisa_cap_d}{satuan}" if sisa_cap_d > 0 else "") + "**"
-                st.markdown(
-                    f"🚪 **Akses:** <span style='color:{akses_color};font-weight:bold;'>{akses_str}</span>  |  "
-                    f"📊 **Stok Lot di Rak:** **{max_p} Palet**" + (f" + **{max_d} {satuan}**" if max_d > 0 else "") +
-                    cap_badge,
-                    unsafe_allow_html=True
-                )
+                    st.caption(f"📋 Info QC: {qc_syarat}")
                 if r.get('Catatan'):
                     st.caption(f"🔖 Catatan Rak: {r['Catatan']}")
 
-                c_q1, c_q2 = st.columns(2)
+                c_q1, c_q2, c_q3 = st.columns([1.3, 1.3, 1.2])
                 with c_q1:
                     val_tp = st.number_input(
-                        "Palet Utuh Keluar",
+                        "Palet Utuh",
                         min_value=0,
                         max_value=max_p,
                         value=def_tp if ikut_turun else 0,
                         step=1,
                         disabled=not ikut_turun,
-                        key=f"tp_{jk_aktif}_{cust_aktif}_{row_uid}"
+                        key=f"tp_{jk_aktif}_{cust_aktif}_{row_uid}_{idx_row}"
                     )
                 with c_q2:
                     val_td = st.number_input(
-                        f"Pecahan Keluar ({satuan})",
+                        f"Pecahan ({satuan})",
                         min_value=0,
                         max_value=max_d,
                         value=def_td if ikut_turun else 0,
                         step=1,
                         disabled=not ikut_turun or max_d == 0,
-                        key=f"td_{jk_aktif}_{cust_aktif}_{row_uid}"
+                        key=f"td_{jk_aktif}_{cust_aktif}_{row_uid}_{idx_row}"
+                    )
+                with c_q3:
+                    st.write("")
+                    is_fisik_sesuai = st.checkbox(
+                        "Fisik Sesuai",
+                        value=def_fisik_ok,
+                        disabled=not ikut_turun,
+                        key=f"chk_fisik_{jk_aktif}_{cust_aktif}_{row_uid}_{idx_row}"
                     )
 
-                if cap_info and ikut_turun:
-                    cap_info["p"] = max(0, cap_info["p"] - int(val_tp))
-                    cap_info["d"] = max(0, cap_info["d"] - int(val_td))
+                cat_selisih = ""
+                if ikut_turun and not is_fisik_sesuai:
+                    cat_selisih = st.text_input(
+                        f"⚠️ Keterangan Selisih Fisik (Lot {lot_now}):",
+                        value=def_fisik_note,
+                        placeholder="Cth: Fisik di rak kurang 1 palet / kemasan penyok",
+                        key=f"note_fisik_{jk_aktif}_{cust_aktif}_{row_uid}_{idx_row}"
+                    )
 
                 draft_items_to_save[row_uid] = {
                     "checked": bool(ikut_turun),
                     "turun_p": int(val_tp),
                     "turun_d": int(val_td)
+                }
+                lot_actual_state_to_save[row_uid] = {
+                    "is_aktual": bool(is_fisik_sesuai),
+                    "catatan": cat_selisih.strip()
                 }
 
                 if ikut_turun and (val_tp > 0 or val_td > 0):
@@ -1522,119 +1618,120 @@ elif st.session_state.slide == 2:
                         'Plot_P': auto_p,
                         'Plot_D': auto_d,
                         'Turun_P': int(val_tp),
-                        'Turun_D': int(val_td)
+                        'Turun_D': int(val_td),
+                        'Stok_Aktual': bool(is_fisik_sesuai),
+                        'Catatan_Aktual': cat_selisih.strip() if not is_fisik_sesuai else ""
                     })
+                    return int(val_tp), int(val_td)
+                return 0, 0
 
-        # Validasi Hard Cap total per Part Number terhadap sisa permintaan customer
-        tot_selected_by_pn = {}
-        for it_cek in daftar_eksekusi:
-            pn_c = it_cek["Part Number"]
-            tot_selected_by_pn.setdefault(pn_c, {"p": 0, "d": 0, "nm": it_cek["Nama Produk"], "sat": it_cek["Satuan"]})
-            tot_selected_by_pn[pn_c]["p"] += it_cek["Turun_P"]
-            tot_selected_by_pn[pn_c]["d"] += it_cek["Turun_D"]
+        # Render 1 Kartu Besar per Item (Produk)
+        for item_idx, pn_now in enumerate(pn_order, start=1):
+            df_pn_rows = df_approved[df_approved["Part Number"] == pn_now]
+            if df_pn_rows.empty:
+                continue
 
-        for pn_c, sel_tot in tot_selected_by_pn.items():
-            if pn_c in wl_aktif:
-                max_allow_p = wl_aktif[pn_c]["rem_p"]
-                max_allow_d = wl_aktif[pn_c]["rem_d"]
-                if sel_tot["p"] > max_allow_p or sel_tot["d"] > max_allow_d:
+            nama_item_hdr = core.clean_str(df_pn_rows["Nama Produk"].iloc[0]) or pn_now
+            satuan_item = core.clean_str(df_pn_rows["Satuan"].iloc[0]) or "dus"
+
+            cap_info = wl_aktif.get(pn_now)
+            if cap_info:
+                sisa_target_p = cap_info["rem_p"]
+                sisa_target_d = cap_info["rem_d"]
+            else:
+                sisa_target_p = int(df_pn_rows["Pallet"].sum())
+                sisa_target_d = int(df_pn_rows["Dus"].sum())
+
+            rem_alloc_p = sisa_target_p
+            rem_alloc_d = sisa_target_d
+            primary_lots = []
+            backup_lots = []
+
+            for idx_r, r_lot in df_pn_rows.iterrows():
+                max_p_r = int(r_lot["Pallet"])
+                max_d_r = int(r_lot["Dus"])
+                auto_p_r = min(max_p_r, rem_alloc_p)
+                auto_d_r = min(max_d_r, rem_alloc_d)
+                rem_alloc_p = max(0, rem_alloc_p - auto_p_r)
+                rem_alloc_d = max(0, rem_alloc_d - auto_d_r)
+                auto_chk_r = (auto_p_r > 0 or auto_d_r > 0)
+
+                row_uid_r = f"{r_lot['Lokasi']}_{pn_now}_{r_lot['Lot Number']}"
+                prev_st_r = saved_items_map.get(row_uid_r)
+                show_in_primary = auto_chk_r or bool(prev_st_r and prev_st_r.get("checked"))
+
+                lot_entry = {
+                    "idx": idx_r,
+                    "row": r_lot,
+                    "auto_p": auto_p_r,
+                    "auto_d": auto_d_r,
+                    "auto_chk": auto_chk_r,
+                }
+                if show_in_primary:
+                    primary_lots.append(lot_entry)
+                else:
+                    backup_lots.append(lot_entry)
+
+            with st.container(border=True):
+                header_placeholder = st.empty()
+
+                tot_sel_p_item = 0
+                tot_sel_d_item = 0
+
+                for l_prim in primary_lots:
+                    sp, sd = render_lot_pick_card(l_prim, is_backup_lot=False)
+                    tot_sel_p_item += sp
+                    tot_sel_d_item += sd
+
+                if backup_lots:
+                    bak_sum_p = sum(int(x["row"]["Pallet"]) for x in backup_lots)
+                    bak_sum_d = sum(int(x["row"]["Dus"]) for x in backup_lots)
+                    bak_qty_txt = format_qty_label(bak_sum_p, bak_sum_d, satuan_item)
+                    with st.expander(
+                        f"🔄 Pakai Lot Cadangan QC (+{len(backup_lots)} Lot Backup: {bak_qty_txt})",
+                        expanded=False
+                    ):
+                        st.caption("Gunakan lot cadangan ini hanya jika lot utama di atas mengalami selisih fisik atau terhalang.")
+                        for l_bak in backup_lots:
+                            sp_b, sd_b = render_lot_pick_card(l_bak, is_backup_lot=True)
+                            tot_sel_p_item += sp_b
+                            tot_sel_d_item += sd_b
+
+                # Update indikator progres real-time di header produk
+                if tot_sel_p_item > sisa_target_p or tot_sel_d_item > sisa_target_d:
+                    prog_bg = "#DC2626"
+                    prog_fg = "white"
+                    prog_status = "MELEBIHI TARGET!"
+                elif tot_sel_p_item == sisa_target_p and tot_sel_d_item == sisa_target_d and (sisa_target_p > 0 or sisa_target_d > 0):
+                    prog_bg = "#10B981"
+                    prog_fg = "white"
+                    prog_status = "PAS ✅"
+                else:
+                    prog_bg = "#F59E0B"
+                    prog_fg = "black"
+                    prog_status = "KURANG"
+
+                pec_prog = f" + {tot_sel_d_item}/{sisa_target_d} {satuan_item}" if (sisa_target_d > 0 or tot_sel_d_item > 0) else ""
+                target_lbl = format_qty_label(sisa_target_p, sisa_target_d, satuan_item)
+
+                header_placeholder.markdown(
+                    f"<div style='display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;margin-bottom:6px;'>"
+                    f"<div><span style='font-size:18px;font-weight:bold;'>📦 {item_idx}. {core.escape_html(nama_item_hdr)}</span> "
+                    f"<code>{core.escape_html(pn_now)}</code><br>"
+                    f"<span style='font-size:13px;opacity:0.85;'>Sisa Target Muat: <b>{target_lbl}</b></span></div>"
+                    f"<span style='background:{prog_bg};color:{prog_fg};padding:4px 10px;border-radius:6px;font-size:13px;font-weight:bold;'>"
+                    f"{tot_sel_p_item}/{sisa_target_p} Palet{pec_prog} ({prog_status})</span>"
+                    f"</div>",
+                    unsafe_allow_html=True
+                )
+
+                if cap_info and (tot_sel_p_item > sisa_target_p or tot_sel_d_item > sisa_target_d):
                     over_cap_errors.append(
-                        f"**{sel_tot['nm']}** (`{pn_c}`): dipilih **{sel_tot['p']}P + {sel_tot['d']} {sel_tot['sat']}**, "
-                        f"melebihi Hard Cap sisa permintaan customer **{max_allow_p}P + {max_allow_d} {sel_tot['sat']}**."
+                        f"**{nama_item_hdr}** (`{pn_now}`): dipilih **{tot_sel_p_item}P + {tot_sel_d_item} {satuan_item}**, "
+                        f"maksimal sisa permintaan customer **{sisa_target_p}P + {sisa_target_d} {satuan_item}**."
                     )
 
-        # ==========================================================
-        # CHECKLIST VERIFIKASI STOK AKTUAL SETIAP LOT (AKHIR KONFIRMASI)
-        # ==========================================================
-        st.divider()
-        st.markdown("#### ✅ Checklist Verifikasi Stok Aktual per Lot")
-        st.caption(
-            "Pastikan kesesuaian fisik setiap lot yang dikeluarkan sebelum konfirmasi. "
-            "Hilangkan centang jika ditemukan selisih/ketidaksesuaian fisik di lapangan."
-        )
-
-        lot_actual_state_to_save = {}
-        lot_actual_status_map = {}
-
-        if not daftar_eksekusi:
-            st.info("Belum ada lot terpilih untuk diverifikasi.")
-        else:
-            lot_groups = {}
-            for item_ek in daftar_eksekusi:
-                l_key = f"{item_ek['Part Number']}_{item_ek['Lot Number']}"
-                if l_key not in lot_groups:
-                    lot_groups[l_key] = {
-                        "Part Number": item_ek["Part Number"],
-                        "Nama Produk": item_ek["Nama Produk"],
-                        "Lot Number": item_ek["Lot Number"],
-                        "Satuan": item_ek["Satuan"],
-                        "QC_PIC": item_ek.get("QC_PIC", ""),
-                        "Lokasi_List": [],
-                        "Plot_P": 0,
-                        "Plot_D": 0,
-                        "Turun_P": 0,
-                        "Turun_D": 0,
-                    }
-                lot_groups[l_key]["Lokasi_List"].append(item_ek["Lokasi"])
-                lot_groups[l_key]["Plot_P"] += item_ek["Plot_P"]
-                lot_groups[l_key]["Plot_D"] += item_ek["Plot_D"]
-                lot_groups[l_key]["Turun_P"] += item_ek["Turun_P"]
-                lot_groups[l_key]["Turun_D"] += item_ek["Turun_D"]
-
-            for l_key, lg in lot_groups.items():
-                prev_lot_st = saved_lot_actual_map.get(l_key, {})
-                auto_sesuai = (lg["Turun_P"] == lg["Plot_P"]) and (lg["Turun_D"] == lg["Plot_D"])
-                def_lot_ok = prev_lot_st.get("is_aktual", auto_sesuai)
-                def_lot_note = prev_lot_st.get("catatan", "")
-
-                pec_turun_s = f" + {lg['Turun_D']} {lg['Satuan']}" if lg["Turun_D"] > 0 else ""
-                pec_plot_s = f" + {lg['Plot_D']} {lg['Satuan']}" if lg["Plot_D"] > 0 else ""
-                lok_unik_s = ", ".join(sorted(set(lg["Lokasi_List"])))
-                tag_u_lg = f" | QC: <b>{core.escape_html(lg['QC_PIC'])}</b>" if lg["QC_PIC"] else ""
-
-                with st.container(border=True):
-                    c_ck1, c_ck2 = st.columns([2.6, 1.4])
-                    with c_ck1:
-                        st.markdown(
-                            f"🏷️ **Lot `{lg['Lot Number']}`** — {lg['Nama Produk']}  \n"
-                            f"<span style='font-size:12px;opacity:0.85;'>"
-                            f"Rak: <b>{lok_unik_s}</b> | Keluar: <b>{lg['Turun_P']}P{pec_turun_s}</b> "
-                            f"(Rencana: {lg['Plot_P']}P{pec_plot_s}){tag_u_lg}"
-                            f"</span>",
-                            unsafe_allow_html=True
-                        )
-                    with c_ck2:
-                        is_aktual = st.checkbox(
-                            "Stok Aktual",
-                            value=bool(def_lot_ok),
-                            key=f"chk_akt_lot_{jk_aktif}_{cust_aktif}_{l_key}"
-                        )
-
-                    cat_lot_akt = ""
-                    if not is_aktual:
-                        st.warning(f"⚠️ Lot `{lg['Lot Number']}` ditandai **TIDAK AKTUAL** (selisih fisik akan dilaporkan ke PPIC & Log).")
-                        cat_lot_akt = st.text_input(
-                            f"Keterangan Selisih Fisik Lot {lg['Lot Number']}:",
-                            value=def_lot_note,
-                            placeholder="Cth: Fisik di rak kurang 1 palet / kemasan rusak",
-                            key=f"note_akt_lot_{jk_aktif}_{cust_aktif}_{l_key}"
-                        )
-
-                    lot_actual_status_map[l_key] = {
-                        "is_aktual": bool(is_aktual),
-                        "catatan": cat_lot_akt.strip()
-                    }
-                    lot_actual_state_to_save[l_key] = {
-                        "is_aktual": bool(is_aktual),
-                        "catatan": cat_lot_akt.strip()
-                    }
-
-            for item_ek in daftar_eksekusi:
-                l_key = f"{item_ek['Part Number']}_{item_ek['Lot Number']}"
-                st_info = lot_actual_status_map.get(l_key, {"is_aktual": True, "catatan": ""})
-                item_ek["Stok_Aktual"] = st_info["is_aktual"]
-                item_ek["Catatan_Aktual"] = st_info["catatan"]
-
+        # Simpan draft otomatis
         draft_sig = f"{jk_aktif}|{cust_aktif}|{draft_items_to_save}|{lot_actual_state_to_save}"
         if st.session_state.get("_last_out_draft_sig") != draft_sig:
             core.simpan_draft_outbound(PREFIX_APP, st.session_state.operator, {
@@ -1653,20 +1750,20 @@ elif st.session_state.slide == 2:
 
         tot_turun_p = sum(x['Turun_P'] for x in daftar_eksekusi)
         tot_turun_d = sum(x['Turun_D'] for x in daftar_eksekusi)
-        jml_lot_tidak_aktual = sum(1 for v in lot_actual_status_map.values() if not v["is_aktual"])
+        jml_lot_tidak_aktual = sum(1 for x in daftar_eksekusi if not x.get("Stok_Aktual", True))
 
         if over_cap_errors:
             st.error(
-                "🚫 **Melebihi Batas Permintaan Customer (Hard Cap):**\n\n"
+                "🚫 **Jumlah dipilih melebihi sisa permintaan customer:**\n\n"
                 + "\n".join(f"- {e_msg}" for e_msg in over_cap_errors)
             )
         elif not daftar_eksekusi:
-            st.warning("⚠️ Centang minimal 1 lokasi dengan kuantitas > 0 untuk dikeluarkan.")
+            st.warning("⚠️ Centang minimal 1 lot dengan kuantitas > 0 untuk dikeluarkan.")
         else:
             status_akt_ringkas = (
-                "✅ Seluruh lot terverifikasi **Stok Aktual**."
+                "✅ Seluruh lot terverifikasi **Fisik Sesuai**."
                 if jml_lot_tidak_aktual == 0
-                else f"⚠️ Terdapat **{jml_lot_tidak_aktual} lot** ditandai **Tidak Aktual**."
+                else f"⚠️ Terdapat **{jml_lot_tidak_aktual} lot** ditandai **Selisih Fisik**."
             )
             st.success(
                 f"📋 **Ringkasan Siap Keluar (Outbound):** **{tot_turun_p} Palet Utuh**"
