@@ -27,20 +27,15 @@ from .utils import (
     set_kategori,
 )
 
-_RAK_SELECT_COLS = (
-    "id,kolom,baris,pallet_ke,part_number,nama_produk,lot_number,"
-    "keterangan,catatan,approval_qc,jadwal_kirim,target_penerima,status"
-)
-
 
 def _row_db_to_slot_dict(r: dict) -> dict:
-    bar_int = _safe_int_val(r.get("baris"), 0)
-    plt_int = _safe_int_val(r.get("pallet_ke"), 0)
+    bar_num = pd.to_numeric(r.get("baris", 0), errors="coerce")
+    plt_num = pd.to_numeric(r.get("pallet_ke", 0), errors="coerce")
     return {
         "id": r.get("id"),
         "Kolom": clean_str(r.get("kolom")).upper(),
-        "Baris": float(bar_int),
-        "Pallet Ke": float(plt_int),
+        "Baris": float(0 if pd.isna(bar_num) else int(bar_num)),
+        "Pallet Ke": float(0 if pd.isna(plt_num) else int(plt_num)),
         "Part Number": clean_str(r.get("part_number")).upper(),
         "Nama Produk": clean_str(r.get("nama_produk")),
         "Lot Number": clean_str(r.get("lot_number")),
@@ -63,15 +58,13 @@ def _resolve_kolom_id(doc_ref_or_kolom) -> str:
 
 def _fetch_kolom_rows(kolom_id: str) -> list:
     kol = clean_str(kolom_id).upper()
-    if not kol:
-        return []
     semua = []
     step = 1000
     start = 0
     while True:
         res = (
             supabase.table(NAMA_DATABASE)
-            .select(_RAK_SELECT_COLS)
+            .select("*")
             .eq("kolom", kol)
             .order("baris", desc=False)
             .order("pallet_ke", desc=False)
@@ -88,15 +81,13 @@ def _fetch_kolom_rows(kolom_id: str) -> list:
 
 def _sync_kolom_to_supabase(kolom_id: str, slot_dicts: list):
     kol = clean_str(kolom_id).upper()
-    if not kol:
-        return
     payload_map = {}
     now_iso = datetime.now(timezone.utc).isoformat()
 
-    for item in (slot_dicts or []):
+    for item in slot_dicts:
         pn = clean_str(item.get("Part Number")).upper()
-        bar = _safe_int_val(item.get("Baris"), 0)
-        plt_ke = _safe_int_val(item.get("Pallet Ke"), 0)
+        bar = int(float(item.get("Baris", 0) or 0))
+        plt_ke = int(float(item.get("Pallet Ke", 0) or 0))
         if not pn or bar <= 0 or plt_ke <= 0:
             continue
         payload_map[(bar, plt_ke)] = {
@@ -135,9 +126,7 @@ def _sync_kolom_to_supabase(kolom_id: str, slot_dicts: list):
         )
         batch_ex = res_ex.data or []
         for r in batch_ex:
-            b_ex = _safe_int_val(r.get("baris"), 0)
-            p_ex = _safe_int_val(r.get("pallet_ke"), 0)
-            if (b_ex, p_ex) not in payload_map and r.get("id") is not None:
+            if (int(r["baris"]), int(r["pallet_ke"])) not in payload_map:
                 existing_ids.append(r["id"])
         if len(batch_ex) < step:
             break
@@ -159,9 +148,7 @@ def _upsert_json_doc(table_name: str, doc_id: str, data_dict: dict):
 
 
 def _read_json_doc(table_name: str, doc_ids: list):
-    if not doc_ids:
-        return []
-    res = supabase.table(table_name).select("doc_id,data").in_("doc_id", doc_ids).execute()
+    res = supabase.table(table_name).select("*").in_("doc_id", doc_ids).execute()
     hasil = []
     for rec in res.data or []:
         data = rec.get("data")
@@ -183,7 +170,7 @@ def get_all_racking_data() -> list:
     while True:
         res = (
             supabase.table(NAMA_DATABASE)
-            .select(_RAK_SELECT_COLS)
+            .select("*")
             .order("kolom", desc=False)
             .order("baris", desc=False)
             .order("pallet_ke", desc=False)
@@ -207,23 +194,22 @@ def load_master_data() -> pd.DataFrame:
         if "Part Number" not in df.columns:
             df["Part Number"] = ""
 
-        df["Part Number"] = df["Part Number"].fillna("").astype(str).str.strip().str.upper()
+        df["Part Number"] = df["Part Number"].fillna("").astype(str).str.strip()
         df["Nama Barang"] = df["Nama Barang"].fillna("").astype(str).str.strip()
-        df = df[df["Nama Barang"] != ""].drop_duplicates(subset=["Part Number", "Nama Barang"]).reset_index(drop=True)
+        df = df.drop_duplicates(subset=["Part Number", "Nama Barang"]).reset_index(drop=True)
 
         df["Kategori"] = df["Nama Barang"].apply(set_kategori)
         df["Gramasi"] = df["Nama Barang"].apply(ekstrak_gramasi)
 
         def clean_num(val):
-            c = re.sub(r"[^\d]", "", str(val or ""))
+            c = re.sub(r"[^\d]", "", str(val))
             return int(c) if c else 0
 
         df["Total_Pcs_Pallet"] = df["Isi 1 Pallet (pcs)"].apply(clean_num) if "Isi 1 Pallet (pcs)" in df.columns else 0
         df["Pcs_Per_Box"] = df["Box / Pallet"].apply(clean_num) if "Box / Pallet" in df.columns else 0
         df["Pcs_Per_Sac"] = df["Sac / Pallet"].apply(clean_num) if "Sac / Pallet" in df.columns else 0
         return df
-    except Exception as e:
-        st.warning(f"⚠️ Gagal memuat Master_Produk.csv: {e}")
+    except Exception:
         return pd.DataFrame(
             columns=[
                 "Nama Barang",
@@ -238,8 +224,8 @@ def load_master_data() -> pd.DataFrame:
 
 
 def get_df_master_terfilter(df_master: pd.DataFrame) -> pd.DataFrame:
-    if df_master is None or df_master.empty:
-        return pd.DataFrame() if df_master is None else df_master
+    if df_master.empty:
+        return df_master
     if st.session_state.get("mode_transaksi") == "WIP":
         part_clean = df_master["Part Number"].astype(str).str.strip().str.upper()
         return df_master[
@@ -248,40 +234,29 @@ def get_df_master_terfilter(df_master: pd.DataFrame) -> pd.DataFrame:
     return df_master
 
 
-def _fetch_qc_approval_live() -> dict:
-    """Membaca langsung status QC terbaru dari Supabase tanpa cache (mencegah overwrite saat approval bersamaan)."""
-    res = supabase.table(DB_QC_APPROVAL).select("doc_id,data").execute()
-    lots_map = {}
-    for r in res.data or []:
-        doc_id = clean_str(r.get("doc_id"))
-        raw_data = r.get("data")
-        if isinstance(raw_data, str):
-            try:
-                raw_data = json.loads(raw_data)
-            except Exception:
-                raw_data = None
-        data_json = raw_data if isinstance(raw_data, dict) else None
-        if doc_id == "status_lot" and data_json is not None:
-            nested_lots = data_json.get("lots")
-            if isinstance(nested_lots, dict):
-                for k_lot, v_info in nested_lots.items():
-                    if isinstance(v_info, dict):
-                        lots_map[clean_str(k_lot).upper()] = v_info
-        elif doc_id and data_json is not None:
-            lots_map[doc_id.upper()] = data_json
-    return lots_map
-
-
 @st.cache_data(ttl=120)
 def get_qc_approval_map() -> dict:
     try:
-        return _fetch_qc_approval_live()
+        res = supabase.table(DB_QC_APPROVAL).select("*").execute()
+        lots_map = {}
+        for r in res.data or []:
+            doc_id = clean_str(r.get("doc_id"))
+            data_json = r.get("data") if isinstance(r.get("data"), dict) else None
+            if doc_id == "status_lot" and data_json is not None:
+                nested_lots = data_json.get("lots")
+                if isinstance(nested_lots, dict):
+                    for k_lot, v_info in nested_lots.items():
+                        if isinstance(v_info, dict):
+                            lots_map[clean_str(k_lot).upper()] = v_info
+            elif doc_id and data_json is not None:
+                lots_map[doc_id.upper()] = data_json
+        return lots_map
     except Exception:
         return {}
 
 
 def make_qc_lot_key(part_num, lot_num) -> str:
-    return f"{clean_str(part_num).upper()}_{clean_str(lot_num).upper()}"
+    return f"{str(part_num).strip().upper()}_{str(lot_num).strip().upper()}"
 
 
 def get_status_qc_lot(qc_map: dict, part_num, lot_num, fallback_col_val: str = "") -> dict:
@@ -298,7 +273,7 @@ def get_status_qc_lot(qc_map: dict, part_num, lot_num, fallback_col_val: str = "
             }
 
     key = make_qc_lot_key(part_num, lot_num)
-    info = (qc_map or {}).get(key)
+    info = qc_map.get(key)
     if info:
         return {
             "status": info.get("status", "PENDING"),
@@ -315,18 +290,14 @@ def _sync_qc_master_entry(
     qc_by: str, cat_clean: str, waktu_str: str, peruntukan_clean: str = ""
 ):
     key = make_qc_lot_key(part_clean, lot_clean)
-    try:
-        lots_dict = _fetch_qc_approval_live()
-    except Exception:
-        lots_dict = dict(get_qc_approval_map())
-
+    lots_dict = dict(get_qc_approval_map())
     if status_baru == "PENDING":
         lots_dict.pop(key, None)
     else:
         lots_dict[key] = {
             "status": status_baru,
             "part_num": part_clean,
-            "item_name": clean_str(item_name),
+            "item_name": str(item_name).strip(),
             "lot_num": lot_clean,
             "qc_by": qc_by,
             "waktu": waktu_str,
@@ -337,8 +308,8 @@ def _sync_qc_master_entry(
 
 
 def simpan_approval_qc_lot(part_num, item_name, lot_num, status_baru, qc_by, catatan_qc: str = "", peruntukan_qc: str = ""):
-    part_clean = clean_str(part_num).upper()
-    lot_clean = clean_str(lot_num).upper()
+    part_clean = str(part_num).strip().upper()
+    lot_clean = str(lot_num).strip().upper()
     cat_clean = clean_str(catatan_qc)
     peruntukan_clean = clean_str(peruntukan_qc)
     waktu_str = get_waktu_jkt().strftime("%Y-%m-%d %H:%M:%S")
@@ -422,7 +393,7 @@ def update_qc_slot_terplot(
     nama_item_found = next((clean_str(r.get("nama_produk")) for r in rows_found if clean_str(r.get("nama_produk"))), "")
 
     if rows_found:
-        ids_upd = [r["id"] for r in rows_found if r.get("id") is not None]
+        ids_upd = [r["id"] for r in rows_found]
         now_iso = datetime.now(timezone.utc).isoformat()
         for i in range(0, len(ids_upd), 500):
             (
@@ -468,7 +439,7 @@ def catat_log_mutasi(jenis, kolom, baris, produk, part_num, no_lot, pallet_utuh,
         "baris": bar_int,
         "part_number": clean_str(part_num),
         "nama_produk": clean_str(produk),
-        "lot_number": clean_str(no_lot) or "-",
+        "lot_number": str(no_lot).strip() or "-",
         "mutasi_pallet": _safe_int_val(pallet_utuh, 0),
         "mutasi_pecahan": _safe_int_val(pecahan, 0),
         "mutasi_eceran": ec_int,
@@ -504,7 +475,7 @@ def get_log_inbound_shift_hari_ini(tanggal_target, shift_num: str) -> pd.DataFra
     try:
         res = (
             supabase.table(DB_LOG_MUTASI)
-            .select("arus,jenis_transaksi,lokasi_rak,nama_produk,part_number,lot_number,mutasi_pallet,mutasi_pecahan")
+            .select("*")
             .gte("waktu_transaksi", start_utc)
             .lt("waktu_transaksi", end_utc)
             .order("waktu_transaksi", desc=False)
@@ -596,25 +567,23 @@ def hapus_draft_inbound(prefix_app: str, operator_name: str):
 
 
 def simpan_draft_outbound(prefix_app: str, operator_name: str, draft_payload: dict):
-    op_clean = clean_str(operator_name)
-    if not op_clean:
+    if not operator_name:
         return
     payload_copy = copy.deepcopy(draft_payload)
     payload_copy["saved_at"] = get_waktu_jkt().strftime("%Y-%m-%d %H:%M:%S")
     st.session_state.outbound_draft = payload_copy
     try:
-        _upsert_json_doc(DB_DRAFT_OUTBOUND, f"{prefix_app}_{op_clean}", payload_copy)
+        _upsert_json_doc(DB_DRAFT_OUTBOUND, f"{prefix_app}_{operator_name}", payload_copy)
     except Exception as e:
         st.toast(f"⚠️ Gagal simpan draft outbound: {e}", icon="⚠️")
 
 
 def muat_draft_outbound(prefix_app: str, operator_name: str):
-    op_clean = clean_str(operator_name)
-    if not op_clean:
+    if not operator_name:
         st.session_state.outbound_draft = None
         return
     try:
-        for data in _read_json_doc(DB_DRAFT_OUTBOUND, [f"{prefix_app}_{op_clean}"]):
+        for data in _read_json_doc(DB_DRAFT_OUTBOUND, [f"{prefix_app}_{operator_name}"]):
             saved_dt = _parse_dt_wib(data.get("saved_at"))
             if saved_dt is None or (get_waktu_jkt() - saved_dt) <= timedelta(hours=12):
                 st.session_state.outbound_draft = data
@@ -626,17 +595,15 @@ def muat_draft_outbound(prefix_app: str, operator_name: str):
 
 def hapus_draft_outbound(prefix_app: str, operator_name: str):
     st.session_state.outbound_draft = None
-    op_clean = clean_str(operator_name)
-    if not op_clean:
+    if not operator_name:
         return
     try:
-        supabase.table(DB_DRAFT_OUTBOUND).delete().eq("doc_id", f"{prefix_app}_{op_clean}").execute()
+        supabase.table(DB_DRAFT_OUTBOUND).delete().eq("doc_id", f"{prefix_app}_{operator_name}").execute()
     except Exception:
         pass
 
 
 def simpan_undo_firestore(prefix_app: str, operator_name: str, undo_dict: dict, action_msg: str, mode_label: str):
-    op_clean = clean_str(operator_name)
     payload = {
         "status": "DONE",
         "mode": mode_label,
@@ -645,21 +612,15 @@ def simpan_undo_firestore(prefix_app: str, operator_name: str, undo_dict: dict, 
         "created_at": get_waktu_jkt().strftime("%Y-%m-%d %H:%M:%S"),
     }
     st.session_state.undo_record = payload
-    if not op_clean:
-        return
     try:
-        _upsert_json_doc(DB_UNDO_STATE, f"{prefix_app}_{op_clean}", payload)
+        _upsert_json_doc(DB_UNDO_STATE, f"{prefix_app}_{operator_name}", payload)
     except Exception as e:
         st.toast(f"⚠️ Gagal simpan state undo: {e}", icon="⚠️")
 
 
 def muat_undo_firestore(prefix_app: str, operator_name: str):
-    op_clean = clean_str(operator_name)
-    if not op_clean:
-        st.session_state.undo_record = None
-        return
     try:
-        for data in _read_json_doc(DB_UNDO_STATE, [f"{prefix_app}_{op_clean}"]):
+        for data in _read_json_doc(DB_UNDO_STATE, [f"{prefix_app}_{operator_name}"]):
             if data.get("status") == "DONE" and data.get("created_at"):
                 created_dt = _parse_dt_wib(data["created_at"])
                 if created_dt is not None and (get_waktu_jkt() - created_dt) <= timedelta(minutes=30):
@@ -671,14 +632,11 @@ def muat_undo_firestore(prefix_app: str, operator_name: str):
 
 
 def tutup_undo_firestore(prefix_app: str, operator_name: str, new_status: str = "CLOSED"):
-    op_clean = clean_str(operator_name)
     current_data = copy.deepcopy(st.session_state.get("undo_record") or {})
     current_data["status"] = new_status
     st.session_state.undo_record = {"status": new_status} if new_status == "UNDONE" else None
-    if not op_clean:
-        return
     try:
-        _upsert_json_doc(DB_UNDO_STATE, f"{prefix_app}_{op_clean}", current_data)
+        _upsert_json_doc(DB_UNDO_STATE, f"{prefix_app}_{operator_name}", current_data)
     except Exception:
         pass
 
@@ -743,16 +701,13 @@ def simpan_jadwal_pengiriman(
 
 
 def update_realisasi_jadwal_pengiriman(jadwal_id, tambahan_pcs: int, operator: str = "") -> dict:
-    add_pcs = max(0, _safe_int_val(tambahan_pcs, 0))
-    if jadwal_id is None or add_pcs <= 0:
-        return {}
     res_cur = supabase.table(DB_JADWAL_KIRIM).select("*").eq("id", jadwal_id).limit(1).execute()
     rows = res_cur.data or []
     if not rows:
         return {}
     cur = rows[0]
     qty_target = _safe_int_val(cur.get("qty_pcs"), 0)
-    terpenuhi_baru = _safe_int_val(cur.get("terpenuhi_pcs"), 0) + add_pcs
+    terpenuhi_baru = _safe_int_val(cur.get("terpenuhi_pcs"), 0) + max(0, _safe_int_val(tambahan_pcs, 0))
     status_baru = "SELESAI" if terpenuhi_baru >= qty_target else ("PARTIAL" if terpenuhi_baru > 0 else "OPEN")
 
     upd = {
@@ -769,8 +724,6 @@ def update_realisasi_jadwal_pengiriman(jadwal_id, tambahan_pcs: int, operator: s
 
 
 def update_status_jadwal_pengiriman(jadwal_id, status_baru: str, catatan_tambahan: str = ""):
-    if jadwal_id is None:
-        return
     upd = {
         "status": clean_str(status_baru).upper(),
         "updated_at": datetime.now(timezone.utc).isoformat(),
@@ -782,7 +735,5 @@ def update_status_jadwal_pengiriman(jadwal_id, status_baru: str, catatan_tambaha
 
 
 def hapus_jadwal_pengiriman(jadwal_id):
-    if jadwal_id is None:
-        return
     supabase.table(DB_JADWAL_KIRIM).delete().eq("id", jadwal_id).execute()
     get_jadwal_pengiriman.clear()
