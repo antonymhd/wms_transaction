@@ -1,19 +1,16 @@
 # wms_core/transactions.py
-import copy
-import re
-from .config import NAMA_DATABASE, supabase
+import pandas as pd
+
 from .db_store import (
     _fetch_kolom_rows,
     _resolve_kolom_id,
     _sync_kolom_to_supabase,
-    catat_log_mutasi,
     get_all_racking_data,
-    get_jadwal_pengiriman,
     get_qc_approval_map,
     get_status_qc_lot,
+    update_realisasi_jadwal_pengiriman,
 )
 from .rules import (
-    get_max_slot,
     is_rak_ada_secara_fisik,
     is_rak_valid_untuk_produk,
     update_bayangan_baris,
@@ -21,529 +18,808 @@ from .rules import (
 from .utils import (
     _safe_int_val,
     clean_str,
-    format_keterangan,
+    get_master_konversi,
     get_satuan_kemasan,
     parse_keterangan,
+    parse_qc_detail_label,
 )
 
 
-def _norm_baris(val) -> int:
-    return _safe_int_val(val, 0)
-
-
-def _norm_pallet_ke(val) -> int:
-    return _safe_int_val(val, 0)
-
-
-def _sort_slots_baris(slots: list) -> list:
-    return sorted(slots, key=lambda x: _norm_pallet_ke(x.get("Pallet Ke")))
-
-
-def _reindex_kolom_s(kolom_s_records: list) -> list:
-    """Memastikan seluruh slot pada Kolom S (Staging) memiliki nomor urut Pallet Ke yang rapat 1..N."""
-    sorted_s = sorted(
-        kolom_s_records,
-        key=lambda x: (_norm_baris(x.get("Baris")), _norm_pallet_ke(x.get("Pallet Ke"))),
-    )
-    hasil = []
-    for idx, orig in enumerate(sorted_s, start=1):
-        item = copy.deepcopy(orig)
-        item["Kolom"] = "S"
-        item["Baris"] = 1.0
-        item["Pallet Ke"] = float(idx)
-        hasil.append(item)
-    return hasil
-
-
-def _append_pool_recipient(existing_tp: str, new_tp: str, detail_str: str = "") -> str:
-    """Menggabungkan penerima pada slot yang sama menjadi format POOL: yang rapi tanpa duplikasi."""
-    tp_lama = clean_str(existing_tp)
-    tp_baru = clean_str(new_tp)
-    if not tp_lama:
-        return tp_baru
-    if tp_lama.upper() == tp_baru.upper() and not detail_str:
-        return tp_lama
-
-    entries = []
-    if tp_lama.upper().startswith("POOL:"):
-        entries.extend([p.strip() for p in tp_lama[5:].split("|") if p.strip()])
-    else:
-        entries.append(tp_lama)
-
-    label_baru = f"{tp_baru} ({detail_str})" if detail_str else tp_baru
-    if label_baru not in entries:
-        entries.append(label_baru)
-    return f"POOL: {' | '.join(entries)}"
-
-
-def _ambil_label_qc_lot(qc_map: dict, part_num: str, lot_num: str) -> str:
-    st_qc = get_status_qc_lot(qc_map, part_num, lot_num)
-    if st_qc["status"] in {"APPROVED", "SKIPPED"}:
-        detail_parts = []
-        if clean_str(st_qc.get("peruntukan")):
-            detail_parts.append(f"Untuk: {clean_str(st_qc['peruntukan'])}")
-        if clean_str(st_qc.get("catatan")):
-            detail_parts.append(clean_str(st_qc["catatan"]))
-        suffix = f" - {' | '.join(detail_parts)}" if detail_parts else ""
-        return f"{st_qc['status']} ({st_qc.get('qc_by', '-')} | {str(st_qc.get('waktu', '-'))[5:16]}){suffix}"
-    return ""
-
-
-# ==========================================================
-# 1. TRANSAKSI INBOUND (SINGLE & MULTI-ITEM)
-# ==========================================================
-def proses_inbound_batch_transaction(
-    transaction,
-    doc_ref,
-    kolom_str: str,
-    baris_int: int,
-    sisi_masuk: str,
-    batch_list: list,
-    part_num: str,
-    nama_produk: str,
-    catatan_op: str = "",
-):
-    kol_id = _resolve_kolom_id(doc_ref or kolom_str)
-    bar_int = _norm_baris(baris_int)
-    pn_clean = clean_str(part_num).upper()
-    nama_clean = clean_str(nama_produk)
-    cat_clean = clean_str(catatan_op)
-    sisi_clean = clean_str(sisi_masuk).upper() or "DEPAN"
-
-    if kol_id != "S":
-        if not is_rak_ada_secara_fisik(kol_id, bar_int):
-            raise ValueError(f"Lokasi rak {kol_id}-{bar_int} tidak tersedia secara fisik.")
-        if not is_rak_valid_untuk_produk(kol_id, bar_int, pn_clean):
-            raise ValueError(f"Part Number {pn_clean} tidak diizinkan masuk ke zona {kol_id}-{bar_int}.")
-
-    all_kolom = _fetch_kolom_rows(kol_id)
-    if kol_id == "S":
-        baris_lama = _reindex_kolom_s(all_kolom)
-        other_rows = []
-    else:
-        baris_lama = _sort_slots_baris([r for r in all_kolom if _norm_baris(r.get("Baris")) == bar_int])
-        other_rows = [r for r in all_kolom if _norm_baris(r.get("Baris")) != bar_int]
-
-    qc_map = get_qc_approval_map()
-    satuan = get_satuan_kemasan(pn_clean)
-    palet_baru = []
-
-    for b in (batch_list or []):
-        lot_clean = clean_str(b.get("lot")).upper()
-        utuh = max(0, _safe_int_val(b.get("utuh"), 0))
-        pecahan = max(0, _safe_int_val(b.get("pecahan"), 0))
-        eceran = max(0, _safe_int_val(b.get("eceran"), 0))
-        label_qc = _ambil_label_qc_lot(qc_map, pn_clean, lot_clean)
-
-        for _ in range(utuh):
-            palet_baru.append({
-                "Kolom": kol_id,
-                "Baris": float(1 if kol_id == "S" else bar_int),
-                "Pallet Ke": 0.0,
-                "Part Number": pn_clean,
-                "Nama Produk": nama_clean,
-                "Lot Number": lot_clean,
-                "Keterangan": "Utuh",
-                "Catatan": cat_clean,
-                "Approval QC": label_qc,
-                "Jadwal Kirim": "",
-                "Target Penerima": "",
-                "Status": "Terisi",
-            })
-
-        if pecahan > 0 or eceran > 0:
-            palet_baru.append({
-                "Kolom": kol_id,
-                "Baris": float(1 if kol_id == "S" else bar_int),
-                "Pallet Ke": 0.0,
-                "Part Number": pn_clean,
-                "Nama Produk": nama_clean,
-                "Lot Number": lot_clean,
-                "Keterangan": format_keterangan(pecahan, eceran, satuan),
-                "Catatan": cat_clean,
-                "Approval QC": label_qc,
-                "Jadwal Kirim": "",
-                "Target Penerima": "",
-                "Status": "Terisi",
-            })
-
-    if not palet_baru:
-        raise ValueError("Tidak ada palet valid untuk diproses inbound.")
-
-    if kol_id == "S":
-        gabungan = _reindex_kolom_s(baris_lama + palet_baru)
-        _sync_kolom_to_supabase(kol_id, gabungan)
-    else:
-        if sisi_clean == "BELAKANG":
-            gabungan = baris_lama + palet_baru
-        else:
-            gabungan = palet_baru + baris_lama
-        updated_baris = update_bayangan_baris(gabungan, kol_id, bar_int)
-        _sync_kolom_to_supabase(kol_id, other_rows + updated_baris)
-
-    get_all_racking_data.clear()
-    return copy.deepcopy(all_kolom)
-
-
 def proses_inbound_multi_transaction(
-    transaction,
-    doc_ref,
-    kolom_str: str,
-    baris_int: int,
-    sisi_masuk: str,
-    items_list: list,
-    catatan_op: str = "",
+    transaction, doc_refs_dict, alokasi_list, lot_pilih, part_num,
+    item_name, tipe_pecahan, catatan, sisi_masuk: str = "BELAKANG", approval_qc: str = ""
 ):
-    kol_id = _resolve_kolom_id(doc_ref or kolom_str)
-    bar_int = _norm_baris(baris_int)
-    cat_clean = clean_str(catatan_op)
-    sisi_clean = clean_str(sisi_masuk).upper() or "DEPAN"
+    kolom_list = [_resolve_kolom_id(k) for k in doc_refs_dict.keys()]
+    backup_kolom = {}
+    data_per_kolom = {}
 
-    if kol_id != "S" and not is_rak_ada_secara_fisik(kol_id, bar_int):
-        raise ValueError(f"Lokasi rak {kol_id}-{bar_int} tidak tersedia secara fisik.")
+    for kol in kolom_list:
+        existing = _fetch_kolom_rows(kol)
+        backup_kolom[kol] = [d.copy() for d in existing]
+        data_per_kolom[kol] = [d.copy() for d in existing]
 
-    all_kolom = _fetch_kolom_rows(kol_id)
-    if kol_id == "S":
-        baris_lama = _reindex_kolom_s(all_kolom)
-        other_rows = []
-    else:
-        baris_lama = _sort_slots_baris([r for r in all_kolom if _norm_baris(r.get("Baris")) == bar_int])
-        other_rows = [r for r in all_kolom if _norm_baris(r.get("Baris")) != bar_int]
+    target_clean = str(item_name).strip()
 
-    qc_map = get_qc_approval_map()
-    palet_baru = []
+    for item_alok in alokasi_list:
+        k_pilih = clean_str(item_alok["Kolom"]).upper()
+        b_int = int(item_alok["Baris"])
+        b_pilih = float(b_int)
+        qty_p = int(item_alok["qty_p"])
+        qty_c = int(item_alok["qty_c"])
 
-    for it in (items_list or []):
-        pn_clean = clean_str(it.get("part_num")).upper()
-        nama_clean = clean_str(it.get("nama_produk"))
-        if not pn_clean:
+        if qty_p == 0 and qty_c == 0:
             continue
-        if kol_id != "S" and not is_rak_valid_untuk_produk(kol_id, bar_int, pn_clean):
-            raise ValueError(f"Part Number {pn_clean} tidak diizinkan masuk ke zona {kol_id}-{bar_int}.")
 
-        satuan = get_satuan_kemasan(pn_clean)
-        batches = it.get("batches") or [
-            {
-                "lot": it.get("lot"),
-                "utuh": it.get("utuh", 0),
-                "pecahan": it.get("pecahan", 0),
-                "eceran": it.get("eceran", 0),
-            }
-        ]
-        for b in batches:
-            lot_clean = clean_str(b.get("lot")).upper()
-            utuh = max(0, _safe_int_val(b.get("utuh"), 0))
-            pecahan = max(0, _safe_int_val(b.get("pecahan"), 0))
-            eceran = max(0, _safe_int_val(b.get("eceran"), 0))
-            label_qc = _ambil_label_qc_lot(qc_map, pn_clean, lot_clean)
-
-            for _ in range(utuh):
-                palet_baru.append({
-                    "Kolom": kol_id,
-                    "Baris": float(1 if kol_id == "S" else bar_int),
-                    "Pallet Ke": 0.0,
-                    "Part Number": pn_clean,
-                    "Nama Produk": nama_clean,
-                    "Lot Number": lot_clean,
-                    "Keterangan": "Utuh",
-                    "Catatan": cat_clean,
-                    "Approval QC": label_qc,
-                    "Jadwal Kirim": "",
-                    "Target Penerima": "",
-                    "Status": "Terisi",
-                })
-
-            if pecahan > 0 or eceran > 0:
-                palet_baru.append({
-                    "Kolom": kol_id,
-                    "Baris": float(1 if kol_id == "S" else bar_int),
-                    "Pallet Ke": 0.0,
-                    "Part Number": pn_clean,
-                    "Nama Produk": nama_clean,
-                    "Lot Number": lot_clean,
-                    "Keterangan": format_keterangan(pecahan, eceran, satuan),
-                    "Catatan": cat_clean,
-                    "Approval QC": label_qc,
-                    "Jadwal Kirim": "",
-                    "Target Penerima": "",
-                    "Status": "Terisi",
-                })
-
-    if not palet_baru:
-        raise ValueError("Tidak ada item palet valid pada daftar multi-inbound.")
-
-    if kol_id == "S":
-        gabungan = _reindex_kolom_s(baris_lama + palet_baru)
-        _sync_kolom_to_supabase(kol_id, gabungan)
-    else:
-        gabungan = (baris_lama + palet_baru) if sisi_clean == "BELAKANG" else (palet_baru + baris_lama)
-        updated_baris = update_bayangan_baris(gabungan, kol_id, bar_int)
-        _sync_kolom_to_supabase(kol_id, other_rows + updated_baris)
-
-    get_all_racking_data.clear()
-    return copy.deepcopy(all_kolom)
-
-
-# ==========================================================
-# 2. TRANSAKSI OUTBOUND / PENGAMBILAN STOK
-# ==========================================================
-def proses_pengambilan_stok(
-    kolom_str: str,
-    baris_int: int,
-    part_num: str,
-    nama_produk: str,
-    lot_num: str,
-    target_slot_ke: int,
-    ambil_utuh: int = 0,
-    sisa_pecahan: int = 0,
-    sisa_eceran: int = 0,
-    is_pecahan_mode: bool = False,
-    jenis_transaksi: str = "OUTBOUND",
-    keterangan_log: str = "",
-):
-    kol_id = clean_str(kolom_str).upper()
-    bar_int = _norm_baris(baris_int)
-    pn_clean = clean_str(part_num).upper()
-    lot_clean = clean_str(lot_num).upper()
-    slot_ke = _norm_pallet_ke(target_slot_ke)
-    satuan = get_satuan_kemasan(pn_clean)
-
-    all_kolom = _fetch_kolom_rows(kol_id)
-    backup_kolom = copy.deepcopy(all_kolom)
-
-    if kol_id == "S":
-        baris_slots = _reindex_kolom_s(all_kolom)
-        other_rows = []
-    else:
-        baris_slots = _sort_slots_baris([r for r in all_kolom if _norm_baris(r.get("Baris")) == bar_int])
-        other_rows = [r for r in all_kolom if _norm_baris(r.get("Baris")) != bar_int]
-
-    if is_pecahan_mode:
-        target_idx = next(
-            (i for i, s in enumerate(baris_slots) if _norm_pallet_ke(s.get("Pallet Ke")) == slot_ke),
-            -1,
-        )
-        if target_idx < 0:
-            raise ValueError(f"Slot #{slot_ke} pada {kol_id}-{bar_int} tidak ditemukan (mungkin sudah termutasi).")
-
-        slot_obj = baris_slots[target_idx]
-        if clean_str(slot_obj.get("Part Number")).upper() != pn_clean:
-            raise ValueError(f"Isi slot #{slot_ke} berubah menjadi {slot_obj.get('Part Number')}, mutasi dibatalkan.")
-
-        if _safe_int_val(sisa_pecahan, 0) <= 0 and _safe_int_val(sisa_eceran, 0) <= 0:
-            baris_slots.pop(target_idx)
-        else:
-            slot_obj["Keterangan"] = format_keterangan(sisa_pecahan, sisa_eceran, satuan)
-            slot_obj["Jadwal Kirim"] = ""
-            slot_obj["Target Penerima"] = ""
-            slot_obj["Status"] = "Terisi"
-    else:
-        qty_keluar = max(1, _safe_int_val(ambil_utuh, 1))
-        kandidat_idx = [
-            i for i, s in enumerate(baris_slots)
-            if clean_str(s.get("Part Number")).upper() == pn_clean
-            and (not lot_clean or clean_str(s.get("Lot Number")).upper() == lot_clean)
-            and "pecahan" not in clean_str(s.get("Keterangan")).lower()
-            and "eceran" not in clean_str(s.get("Keterangan")).lower()
-        ]
-        if len(kandidat_idx) < qty_keluar:
+        if not is_rak_ada_secara_fisik(k_pilih, b_int):
             raise ValueError(
-                f"Stok palet utuh {pn_clean} (Lot {lot_clean}) di {kol_id}-{bar_int} tersisa {len(kandidat_idx)} palet, "
-                f"tidak cukup untuk mengeluarkan {qty_keluar} palet."
+                f"Rak {k_pilih}-{b_int} tidak tersedia secara fisik (Baris 1-4: A-E, Baris 5-16: A-F, Baris 17-28: A-G)."
             )
-        # Prioritaskan urutan berdasarkan kedekatan ke target_slot_ke
-        kandidat_idx.sort(key=lambda i: abs(_norm_pallet_ke(baris_slots[i].get("Pallet Ke")) - slot_ke))
-        hapus_set = set(kandidat_idx[:qty_keluar])
-        baris_slots = [s for i, s in enumerate(baris_slots) if i not in hapus_set]
 
-    if kol_id == "S":
-        _sync_kolom_to_supabase(kol_id, _reindex_kolom_s(baris_slots))
-    else:
-        updated_baris = update_bayangan_baris(baris_slots, kol_id, bar_int)
-        _sync_kolom_to_supabase(kol_id, other_rows + updated_baris)
+        if not is_rak_valid_untuk_produk(k_pilih, b_int, part_num):
+            raise ValueError(
+                f"Rak {k_pilih}-{b_int} bukan zona khusus untuk {item_name} (wajib Kolom E 1-4, F 5-16, atau G 17-28)."
+            )
 
-    get_all_racking_data.clear()
+        all_col = data_per_kolom[k_pilih]
+        rak_ini = sorted(
+            [d for d in all_col if int(float(d.get("Baris", 0) or 0)) == b_int],
+            key=lambda x: pd.to_numeric(x.get("Pallet Ke", 0), errors="coerce"),
+        )
+        rak_lain = [d for d in all_col if int(float(d.get("Baris", 0) or 0)) != b_int]
+
+        existing_items = {
+            str(p.get("Nama Produk", "")).strip()
+            for p in rak_ini
+            if str(p.get("Nama Produk", "")).strip()
+        }
+        if len(existing_items) >= 2:
+            if target_clean not in existing_items:
+                raise ValueError(
+                    f"Rak {k_pilih}-{b_int} sudah terisi {len(existing_items)} jenis item lain. Tidak boleh menambah item baru berbeda!"
+                )
+            item_ujung = str((rak_ini[0] if sisi_masuk == "DEPAN" else rak_ini[-1]).get("Nama Produk", "")).strip()
+            if item_ujung != target_clean:
+                raise ValueError(
+                    f"Rak {k_pilih}-{b_int} memiliki item lain di posisi {sisi_masuk.lower()}, tidak boleh dikunci dari sisi {sisi_masuk.lower()}!"
+                )
+
+        pallets_baru = [
+            {
+                "Kolom": k_pilih,
+                "Baris": b_pilih,
+                "Nama Produk": item_name,
+                "Part Number": part_num,
+                "Lot Number": lot_pilih,
+                "Keterangan": "Utuh",
+                "Catatan": catatan,
+                "Approval QC": approval_qc,
+                "Jadwal Kirim": "",
+                "Target Penerima": "",
+                "Pallet Ke": float(i + 1),
+            }
+            for i in range(qty_p)
+        ]
+
+        if qty_c > 0:
+            pallets_baru.append(
+                {
+                    "Kolom": k_pilih,
+                    "Baris": b_pilih,
+                    "Nama Produk": item_name,
+                    "Part Number": part_num,
+                    "Lot Number": lot_pilih,
+                    "Keterangan": f"Pecahan: {qty_c} {tipe_pecahan}",
+                    "Catatan": catatan,
+                    "Approval QC": approval_qc,
+                    "Jadwal Kirim": "",
+                    "Target Penerima": "",
+                    "Pallet Ke": float(qty_p + 1),
+                }
+            )
+
+        gabungan_rak = (pallets_baru + rak_ini) if sisi_masuk == "DEPAN" else (rak_ini + pallets_baru)
+        gabungan_rak = update_bayangan_baris(gabungan_rak, k_pilih, b_int)
+
+        data_per_kolom[k_pilih] = rak_lain + gabungan_rak
+
+    for kol in kolom_list:
+        _sync_kolom_to_supabase(kol, data_per_kolom[kol])
+
     return backup_kolom
 
 
-# ==========================================================
-# 3. TURUNKAN STOK KE STAGING (KOLOM S)
-# ==========================================================
-def proses_turun_ke_staging(
-    kolom_sumber: str,
-    baris_sumber: int,
-    daftar_slot_ke: list,
-    catatan_staging: str = "",
-):
-    kol_src = clean_str(kolom_sumber).upper()
-    bar_src = _norm_baris(baris_sumber)
-    if kol_src == "S":
-        raise ValueError("Lokasi sumber sudah berada di Staging (Kolom S).")
+def proses_inbound_batch_transaction(transaction, doc_refs_dict, batch_items: list):
+    """
+    Menyimpan 1 atau lebih item inbound sekaligus dalam satu snapshot backup kolom
+    agar fitur Undo aman meskipun beberapa item masuk ke kolom yang sama.
+    """
+    kolom_set = {_resolve_kolom_id(k) for k in doc_refs_dict.keys()}
+    for b_item in batch_items:
+        for al in b_item.get("alokasi_list", []):
+            if int(al.get("qty_p", 0)) > 0 or int(al.get("qty_c", 0)) > 0:
+                kolom_set.add(clean_str(al["Kolom"]).upper())
 
-    target_set = {_norm_pallet_ke(x) for x in (daftar_slot_ke or []) if _norm_pallet_ke(x) > 0}
-    if not target_set:
-        raise ValueError("Pilih minimal 1 slot untuk diturunkan ke Staging.")
+    kolom_list = sorted(kolom_set)
+    backup_kolom = {}
+    data_per_kolom = {}
 
-    all_src = _fetch_kolom_rows(kol_src)
-    all_stg = _fetch_kolom_rows("S")
-    backup_map = {kol_src: copy.deepcopy(all_src), "S": copy.deepcopy(all_stg)}
+    for kol in kolom_list:
+        existing = _fetch_kolom_rows(kol)
+        backup_kolom[kol] = [d.copy() for d in existing]
+        data_per_kolom[kol] = [d.copy() for d in existing]
 
-    baris_src = _sort_slots_baris([r for r in all_src if _norm_baris(r.get("Baris")) == bar_src])
-    other_src = [r for r in all_src if _norm_baris(r.get("Baris")) != bar_src]
+    for b_item in batch_items:
+        alokasi_list = b_item.get("alokasi_list", [])
+        lot_pilih = b_item["lot_pilih"]
+        part_num = b_item["part_num"]
+        item_name = b_item["item_name"]
+        tipe_pecahan = b_item["tipe_pecahan"]
+        catatan = b_item.get("catatan", "")
+        sisi_masuk = b_item.get("sisi_masuk", "BELAKANG")
+        approval_qc = b_item.get("approval_qc", "")
+        target_clean = str(item_name).strip()
 
-    dipindah = []
-    sisa_src = []
-    for s in baris_src:
-        if _norm_pallet_ke(s.get("Pallet Ke")) in target_set:
-            item_stg = copy.deepcopy(s)
-            item_stg["Kolom"] = "S"
-            item_stg["Baris"] = 1.0
-            cat_lama = clean_str(item_stg.get("Catatan"))
-            cat_baru = clean_str(catatan_staging)
-            if cat_baru:
-                item_stg["Catatan"] = f"{cat_baru} | {cat_lama}" if cat_lama else cat_baru
-            dipindah.append(item_stg)
-        else:
-            sisa_src.append(s)
+        for item_alok in alokasi_list:
+            k_pilih = clean_str(item_alok["Kolom"]).upper()
+            b_int = int(item_alok["Baris"])
+            b_pilih = float(b_int)
+            qty_p = int(item_alok["qty_p"])
+            qty_c = int(item_alok["qty_c"])
 
-    if not dipindah:
-        raise ValueError("Slot yang dipilih tidak ditemukan pada lorong sumber.")
+            if qty_p == 0 and qty_c == 0:
+                continue
 
-    updated_src = update_bayangan_baris(sisa_src, kol_src, bar_src)
-    updated_stg = _reindex_kolom_s(_reindex_kolom_s(all_stg) + dipindah)
-
-    _sync_kolom_to_supabase(kol_src, other_src + updated_src)
-    _sync_kolom_to_supabase("S", updated_stg)
-    get_all_racking_data.clear()
-    return backup_map, dipindah
-
-
-# ==========================================================
-# 4. PLOTTING JADWAL KIRIM KE SLOT RAK & TURUN STAGING MULTI
-# ==========================================================
-def proses_plotting_jadwal_rak(
-    daftar_plot_slots: list,
-    jadwal_kirim: str,
-    target_penerima: str,
-    operator_name: str = "Admin PPIC",
-):
-    jk_clean = clean_str(jadwal_kirim)
-    tp_clean = clean_str(target_penerima)
-    if not daftar_plot_slots:
-        raise ValueError("Tidak ada slot yang dipilih untuk di-plotting.")
-
-    by_kolom = {}
-    for p in daftar_plot_slots:
-        kol = clean_str(p.get("Kolom")).upper()
-        by_kolom.setdefault(kol, []).append(p)
-
-    backup_map = {}
-    for kol, items in by_kolom.items():
-        all_kol = _fetch_kolom_rows(kol)
-        backup_map[kol] = copy.deepcopy(all_kol)
-
-        idx_lookup = {
-            (_norm_baris(r.get("Baris")), _norm_pallet_ke(r.get("Pallet Ke"))): i
-            for i, r in enumerate(all_kol)
-        }
-
-        for p in items:
-            bar = _norm_baris(p.get("Baris"))
-            plt_ke = _norm_pallet_ke(p.get("Pallet Ke"))
-            i_row = idx_lookup.get((bar, plt_ke))
-            if i_row is None:
-                raise ValueError(f"Slot {kol}-{bar} #{plt_ke} tidak ditemukan saat proses plotting.")
-
-            row_obj = all_kol[i_row]
-            existing_jk = clean_str(row_obj.get("Jadwal Kirim"))
-            existing_tp = clean_str(row_obj.get("Target Penerima"))
-            detail_plot = clean_str(p.get("Detail_Plot"))
-
-            if existing_jk and existing_jk != jk_clean:
+            if not is_rak_ada_secara_fisik(k_pilih, b_int):
                 raise ValueError(
-                    f"Slot {kol}-{bar} #{plt_ke} sudah ter-plot untuk jadwal berbeda ({existing_jk} - {existing_tp})."
+                    f"Rak {k_pilih}-{b_int} tidak tersedia secara fisik (Baris 1-4: A-E, Baris 5-16: A-F, Baris 17-28: A-G)."
                 )
 
-            row_obj["Jadwal Kirim"] = jk_clean
-            if existing_tp:
-                row_obj["Target Penerima"] = _append_pool_recipient(existing_tp, tp_clean, detail_plot)
-            else:
-                row_obj["Target Penerima"] = tp_clean
-            row_obj["Status"] = "Terplot"
+            if not is_rak_valid_untuk_produk(k_pilih, b_int, part_num):
+                raise ValueError(
+                    f"Rak {k_pilih}-{b_int} bukan zona khusus untuk {item_name} (wajib Kolom E 1-4, F 5-16, atau G 17-28)."
+                )
 
-        _sync_kolom_to_supabase(kol, all_kol)
+            all_col = data_per_kolom[k_pilih]
+            rak_ini = sorted(
+                [d for d in all_col if int(float(d.get("Baris", 0) or 0)) == b_int],
+                key=lambda x: pd.to_numeric(x.get("Pallet Ke", 0), errors="coerce"),
+            )
+            rak_lain = [d for d in all_col if int(float(d.get("Baris", 0) or 0)) != b_int]
 
-    get_all_racking_data.clear()
-    return backup_map
+            existing_items = {
+                str(p.get("Nama Produk", "")).strip()
+                for p in rak_ini
+                if str(p.get("Nama Produk", "")).strip()
+            }
+            if len(existing_items) >= 2:
+                if target_clean not in existing_items:
+                    raise ValueError(
+                        f"Rak {k_pilih}-{b_int} sudah terisi {len(existing_items)} jenis item lain. Tidak boleh menambah item baru berbeda!"
+                    )
+                item_ujung = str((rak_ini[0] if sisi_masuk == "DEPAN" else rak_ini[-1]).get("Nama Produk", "")).strip()
+                if item_ujung != target_clean:
+                    raise ValueError(
+                        f"Rak {k_pilih}-{b_int} memiliki item lain di posisi {sisi_masuk.lower()}, tidak boleh dikunci dari sisi {sisi_masuk.lower()}!"
+                    )
+
+            pallets_baru = [
+                {
+                    "Kolom": k_pilih,
+                    "Baris": b_pilih,
+                    "Nama Produk": item_name,
+                    "Part Number": part_num,
+                    "Lot Number": lot_pilih,
+                    "Keterangan": "Utuh",
+                    "Catatan": catatan,
+                    "Approval QC": approval_qc,
+                    "Jadwal Kirim": "",
+                    "Target Penerima": "",
+                    "Pallet Ke": float(i + 1),
+                }
+                for i in range(qty_p)
+            ]
+
+            if qty_c > 0:
+                pallets_baru.append(
+                    {
+                        "Kolom": k_pilih,
+                        "Baris": b_pilih,
+                        "Nama Produk": item_name,
+                        "Part Number": part_num,
+                        "Lot Number": lot_pilih,
+                        "Keterangan": f"Pecahan: {qty_c} {tipe_pecahan}",
+                        "Catatan": catatan,
+                        "Approval QC": approval_qc,
+                        "Jadwal Kirim": "",
+                        "Target Penerima": "",
+                        "Pallet Ke": float(qty_p + 1),
+                    }
+                )
+
+            gabungan_rak = (pallets_baru + rak_ini) if sisi_masuk == "DEPAN" else (rak_ini + pallets_baru)
+            gabungan_rak = update_bayangan_baris(gabungan_rak, k_pilih, b_int)
+
+            data_per_kolom[k_pilih] = rak_lain + gabungan_rak
+
+    for kol in kolom_list:
+        _sync_kolom_to_supabase(kol, data_per_kolom[kol])
+
+    return backup_kolom
+
+
+def proses_pengambilan_stok(
+    transaction, doc_ref, k_pilih, b_pilih, lot_pilih, part_num, item_name,
+    init_pallet, init_dus, final_pallet, final_dus, satuan_kemasan, catatan_lama
+):
+    kol = _resolve_kolom_id(doc_ref) if doc_ref is not None else clean_str(k_pilih).upper()
+    b_int = int(float(b_pilih))
+
+    all_col_data = _fetch_kolom_rows(kol)
+    if not all_col_data:
+        raise ValueError("Data Kolom tidak ditemukan di database.")
+
+    data_lama_sebelum_update = [d.copy() for d in all_col_data]
+    rak_ini = sorted(
+        [d for d in all_col_data if int(float(d.get("Baris", 0) or 0)) == b_int],
+        key=lambda x: pd.to_numeric(x.get("Pallet Ke", 0)),
+    )
+    rak_lain = [d for d in all_col_data if int(float(d.get("Baris", 0) or 0)) != b_int]
+
+    lot_records = [
+        d for d in rak_ini if str(d.get("Lot Number", "")) == lot_pilih and str(d.get("Nama Produk", "")) == item_name
+    ]
+    db_utuh = sum(
+        1
+        for d in lot_records
+        if "pecahan" not in str(d.get("Keterangan", "")).lower() and "eceran" not in str(d.get("Keterangan", "")).lower()
+    )
+    db_dus = sum(
+        parse_keterangan(d.get("Keterangan", ""))[0]
+        for d in lot_records
+        if "pecahan" in str(d.get("Keterangan", "")).lower() or "eceran" in str(d.get("Keterangan", "")).lower()
+    )
+    app_qc_lama = str(lot_records[0].get("Approval QC", "")) if lot_records else ""
+    jk_lama = clean_str(lot_records[0].get("Jadwal Kirim", "")) if lot_records else ""
+    tp_lama = clean_str(lot_records[0].get("Target Penerima", "")) if lot_records else ""
+
+    if db_utuh != init_pallet or db_dus != init_dus:
+        raise ValueError(
+            f"Stok di database baru saja berubah ({db_utuh} Pallet, {db_dus} {satuan_kemasan}). Silakan tekan 'Sinkronkan Stok'."
+        )
+
+    first_target_idx = next(
+        (
+            idx
+            for idx, d in enumerate(rak_ini)
+            if str(d.get("Lot Number", "")) == lot_pilih and str(d.get("Nama Produk", "")) == item_name
+        ),
+        len(rak_ini),
+    )
+
+    records_baru = [
+        {
+            "Kolom": kol,
+            "Baris": float(b_int),
+            "Nama Produk": item_name,
+            "Part Number": part_num,
+            "Lot Number": lot_pilih,
+            "Keterangan": "Utuh",
+            "Catatan": catatan_lama,
+            "Approval QC": app_qc_lama,
+            "Jadwal Kirim": jk_lama,
+            "Target Penerima": tp_lama,
+            "Pallet Ke": 0.0,
+        }
+        for _ in range(final_pallet)
+    ]
+
+    if final_dus > 0:
+        records_baru.append(
+            {
+                "Kolom": kol,
+                "Baris": float(b_int),
+                "Nama Produk": item_name,
+                "Part Number": part_num,
+                "Lot Number": lot_pilih,
+                "Keterangan": f"Pecahan: {final_dus} {satuan_kemasan}",
+                "Catatan": catatan_lama,
+                "Approval QC": app_qc_lama,
+                "Jadwal Kirim": jk_lama,
+                "Target Penerima": tp_lama,
+                "Pallet Ke": 0.0,
+            }
+        )
+
+    updated_rak_ini = []
+    inserted = False
+    for idx, d in enumerate(rak_ini):
+        if idx == first_target_idx and not inserted:
+            updated_rak_ini.extend(records_baru)
+            inserted = True
+        if not (str(d.get("Lot Number", "")) == lot_pilih and str(d.get("Nama Produk", "")) == item_name):
+            updated_rak_ini.append(d)
+    if not inserted:
+        updated_rak_ini.extend(records_baru)
+
+    updated_rak_ini = update_bayangan_baris(updated_rak_ini, kol, b_int)
+
+    _sync_kolom_to_supabase(kol, rak_lain + updated_rak_ini)
+    return data_lama_sebelum_update
+
+
+def proses_turun_ke_staging(
+    transaction, doc_ref_asal, doc_ref_staging,
+    k_pilih, b_pilih, lot_pilih, part_num, item_name,
+    init_pallet, init_dus, final_pallet, final_dus,
+    turun_pallet, turun_dus, satuan_kemasan,
+    catatan_rak_lama, catatan_staging
+):
+    kol = clean_str(k_pilih).upper()
+    b_int = int(float(b_pilih))
+
+    all_col_asal = _fetch_kolom_rows(kol)
+    if not all_col_asal:
+        raise ValueError(f"Data Kolom {kol} tidak ditemukan di database.")
+
+    all_col_staging = _fetch_kolom_rows("S")
+    backup_asal = [d.copy() for d in all_col_asal]
+    backup_staging = [d.copy() for d in all_col_staging]
+
+    rak_ini = sorted(
+        [d for d in all_col_asal if int(float(d.get("Baris", 0) or 0)) == b_int],
+        key=lambda x: pd.to_numeric(x.get("Pallet Ke", 0)),
+    )
+    rak_lain = [d for d in all_col_asal if int(float(d.get("Baris", 0) or 0)) != b_int]
+
+    lot_records = [
+        d for d in rak_ini if str(d.get("Lot Number", "")) == lot_pilih and str(d.get("Nama Produk", "")) == item_name
+    ]
+    db_utuh = sum(
+        1
+        for d in lot_records
+        if "pecahan" not in str(d.get("Keterangan", "")).lower() and "eceran" not in str(d.get("Keterangan", "")).lower()
+    )
+    db_dus = sum(
+        parse_keterangan(d.get("Keterangan", ""))[0]
+        for d in lot_records
+        if "pecahan" in str(d.get("Keterangan", "")).lower() or "eceran" in str(d.get("Keterangan", "")).lower()
+    )
+    app_qc_lama = str(lot_records[0].get("Approval QC", "")) if lot_records else ""
+
+    if db_utuh != init_pallet or db_dus != init_dus:
+        raise ValueError(
+            f"Stok di Rak {kol}-{b_int} baru saja berubah ({db_utuh} Pallet, {db_dus} {satuan_kemasan}). Silakan tekan 'Sinkronkan Stok'."
+        )
+
+    first_target_idx = next(
+        (
+            idx
+            for idx, d in enumerate(rak_ini)
+            if str(d.get("Lot Number", "")) == lot_pilih and str(d.get("Nama Produk", "")) == item_name
+        ),
+        len(rak_ini),
+    )
+
+    sisa_records_asal = [
+        {
+            "Kolom": kol,
+            "Baris": float(b_int),
+            "Nama Produk": item_name,
+            "Part Number": part_num,
+            "Lot Number": lot_pilih,
+            "Keterangan": "Utuh",
+            "Catatan": catatan_rak_lama,
+            "Approval QC": app_qc_lama,
+            "Jadwal Kirim": "",
+            "Target Penerima": "",
+            "Pallet Ke": 0.0,
+        }
+        for _ in range(final_pallet)
+    ]
+    if final_dus > 0:
+        sisa_records_asal.append(
+            {
+                "Kolom": kol,
+                "Baris": float(b_int),
+                "Nama Produk": item_name,
+                "Part Number": part_num,
+                "Lot Number": lot_pilih,
+                "Keterangan": f"Pecahan: {final_dus} {satuan_kemasan}",
+                "Catatan": catatan_rak_lama,
+                "Approval QC": app_qc_lama,
+                "Jadwal Kirim": "",
+                "Target Penerima": "",
+                "Pallet Ke": 0.0,
+            }
+        )
+
+    updated_rak_asal = []
+    inserted = False
+    for idx, d in enumerate(rak_ini):
+        if idx == first_target_idx and not inserted:
+            updated_rak_asal.extend(sisa_records_asal)
+            inserted = True
+        if not (str(d.get("Lot Number", "")) == lot_pilih and str(d.get("Nama Produk", "")) == item_name):
+            updated_rak_asal.append(d)
+    if not inserted:
+        updated_rak_asal.extend(sisa_records_asal)
+
+    updated_rak_asal = update_bayangan_baris(updated_rak_asal, kol, b_int)
+
+    staging_s1 = sorted(
+        [d.copy() for d in all_col_staging if int(float(d.get("Baris", 0) or 0)) == 1],
+        key=lambda x: pd.to_numeric(x.get("Pallet Ke", 0)),
+    )
+    staging_lain = [d.copy() for d in all_col_staging if int(float(d.get("Baris", 0) or 0)) != 1]
+
+    pallets_ke_staging = [
+        {
+            "Kolom": "S",
+            "Baris": 1.0,
+            "Nama Produk": item_name,
+            "Part Number": part_num,
+            "Lot Number": lot_pilih,
+            "Keterangan": "Utuh",
+            "Catatan": catatan_staging,
+            "Approval QC": app_qc_lama,
+            "Jadwal Kirim": "",
+            "Target Penerima": "",
+            "Pallet Ke": 0.0,
+        }
+        for _ in range(turun_pallet)
+    ]
+    if turun_dus > 0:
+        pallets_ke_staging.append(
+            {
+                "Kolom": "S",
+                "Baris": 1.0,
+                "Nama Produk": item_name,
+                "Part Number": part_num,
+                "Lot Number": lot_pilih,
+                "Keterangan": f"Pecahan: {turun_dus} {satuan_kemasan}",
+                "Catatan": catatan_staging,
+                "Approval QC": app_qc_lama,
+                "Jadwal Kirim": "",
+                "Target Penerima": "",
+                "Pallet Ke": 0.0,
+            }
+        )
+
+    gabungan_s1 = update_bayangan_baris(staging_s1 + pallets_ke_staging, "S", 1)
+
+    _sync_kolom_to_supabase(kol, rak_lain + updated_rak_asal)
+    _sync_kolom_to_supabase("S", staging_lain + gabungan_s1)
+
+    return {kol: backup_asal, "S": backup_staging}
 
 
 def proses_turun_plotting_ke_staging_multi(
+    transaction, doc_refs_asal_dict, doc_ref_staging,
+    item_turun_list, jadwal_kirim, target_penerima, operator_name,
+    catatan_umum: str = "", jadwal_id=None, df_master=None
+):
+    jk_target = clean_str(jadwal_kirim)
+    tp_target = clean_str(target_penerima)
+
+    kolom_asal_list = [_resolve_kolom_id(k) for k in doc_refs_asal_dict.keys()]
+    backup_dict = {}
+    work_asal = {}
+
+    for k in kolom_asal_list:
+        arr = _fetch_kolom_rows(k)
+        if not arr:
+            raise ValueError(f"Data Kolom {k} tidak ditemukan.")
+        backup_dict[k] = [d.copy() for d in arr]
+        work_asal[k] = [d.copy() for d in arr]
+
+    all_staging = _fetch_kolom_rows("S")
+    backup_dict["S"] = [d.copy() for d in all_staging]
+
+    staging_s1 = sorted(
+        [d.copy() for d in all_staging if int(float(d.get("Baris", 0) or 0)) == 1],
+        key=lambda x: pd.to_numeric(x.get("Pallet Ke", 0)),
+    )
+    staging_lain = [d.copy() for d in all_staging if int(float(d.get("Baris", 0) or 0)) != 1]
+
+    pallets_ke_staging = []
+    ringkasan_eksekusi = []
+    total_pcs_turun = 0
+
+    for it in item_turun_list:
+        k_id = clean_str(it["Kolom"]).upper()
+        b_num = int(it["Baris"])
+        pn = clean_str(it["Part Number"]).upper()
+        nama = clean_str(it["Nama Produk"])
+        lot = clean_str(it["Lot Number"])
+        satuan = clean_str(it["Satuan"])
+        turun_p = int(it["Turun_P"])
+        turun_d = int(it["Turun_D"])
+        stok_aktual_ok = bool(it.get("Stok_Aktual", True))
+        catatan_aktual = clean_str(it.get("Catatan_Aktual", ""))
+        dari_belakang = "BELAKANG" in clean_str(it.get("AksesPintu", "")).upper()
+
+        if turun_p <= 0 and turun_d <= 0:
+            continue
+
+        all_col = work_asal[k_id]
+        rak_ini = sorted(
+            [d for d in all_col if int(float(d.get("Baris", 0) or 0)) == b_num],
+            key=lambda x: pd.to_numeric(x.get("Pallet Ke", 0)),
+        )
+        rak_lain = [d for d in all_col if int(float(d.get("Baris", 0) or 0)) != b_num]
+
+        idx_kandidat = [
+            idx
+            for idx, d in enumerate(rak_ini)
+            if clean_str(d.get("Part Number")).upper() == pn
+            and clean_str(d.get("Lot Number")) == lot
+            and clean_str(d.get("Jadwal Kirim")) == jk_target
+            and clean_str(d.get("Target Penerima")) == tp_target
+        ]
+        if dari_belakang:
+            idx_kandidat = list(reversed(idx_kandidat))
+
+        for idx_s in idx_kandidat:
+            if not clean_str(rak_ini[idx_s].get("Approval QC")).upper().startswith("APPROVED"):
+                raise ValueError(f"Rak {k_id}-{b_num} (Lot {lot}) belum berstatus APPROVED QC!")
+
+        idx_hapus = set()
+        pecahan_sisa_map = {}
+        diambil_p = 0
+        diambil_d_total = 0
+        app_qc_ref = ""
+
+        for idx_s in idx_kandidat:
+            slot_d = rak_ini[idx_s]
+            if not app_qc_ref:
+                app_qc_ref = clean_str(slot_d.get("Approval QC"))
+
+            ket_s = clean_str(slot_d.get("Keterangan")).lower()
+            is_pec = "pecahan" in ket_s or "eceran" in ket_s
+
+            if not is_pec and diambil_p < turun_p:
+                idx_hapus.add(idx_s)
+                diambil_p += 1
+            elif is_pec and diambil_d_total < turun_d:
+                qty_slot_pec = parse_keterangan(ket_s)[0]
+                butuh_d = turun_d - diambil_d_total
+                if qty_slot_pec <= butuh_d:
+                    idx_hapus.add(idx_s)
+                    diambil_d_total += qty_slot_pec
+                else:
+                    sisa_pec_slot = qty_slot_pec - butuh_d
+                    pecahan_sisa_map[idx_s] = sisa_pec_slot
+                    diambil_d_total += butuh_d
+
+        if diambil_p < turun_p or diambil_d_total < turun_d:
+            raise ValueError(
+                f"Stok ter-plot di Rak {k_id}-{b_num} (Lot {lot}) berubah "
+                f"({diambil_p}P {diambil_d_total}{satuan} tersedia vs {turun_p}P {turun_d}{satuan}). Silakan Sinkronkan Stok."
+            )
+
+        updated_rak_ini = []
+        for idx_s, slot_d in enumerate(rak_ini):
+            if idx_s in idx_hapus:
+                continue
+            if idx_s in pecahan_sisa_map:
+                slot_d["Keterangan"] = f"Pecahan: {pecahan_sisa_map[idx_s]} {satuan}"
+                slot_d["Jadwal Kirim"] = ""
+                slot_d["Target Penerima"] = ""
+            elif (
+                clean_str(slot_d.get("Part Number")).upper() == pn
+                and clean_str(slot_d.get("Lot Number")) == lot
+                and clean_str(slot_d.get("Jadwal Kirim")) == jk_target
+                and clean_str(slot_d.get("Target Penerima")) == tp_target
+            ):
+                slot_d["Jadwal Kirim"] = ""
+                slot_d["Target Penerima"] = ""
+            updated_rak_ini.append(slot_d)
+
+        updated_rak_ini = update_bayangan_baris(updated_rak_ini, k_id, b_num)
+        work_asal[k_id] = rak_lain + updated_rak_ini
+
+        parsed_qc = parse_qc_detail_label(app_qc_ref)
+        qc_peruntukan = parsed_qc.get("peruntukan", "")
+        qc_syarat = parsed_qc.get("catatan", "")
+
+        cat_stg = f"Customer: {tp_target} ({jk_target}) | Dari: {k_id}-{b_num} | Op: {operator_name}"
+        if qc_peruntukan:
+            cat_stg += f" | Untuk: {qc_peruntukan}"
+        if qc_syarat:
+            cat_stg += f" | Syarat QC: {qc_syarat}"
+        if not stok_aktual_ok:
+            cat_stg += " | [STOK TIDAK AKTUAL]"
+        if catatan_aktual:
+            cat_stg += f" | Ket. Fisik: {catatan_aktual}"
+        if catatan_umum.strip():
+            cat_stg += f" | {catatan_umum.strip()}"
+
+        for _ in range(turun_p):
+            pallets_ke_staging.append(
+                {
+                    "Kolom": "S",
+                    "Baris": 1.0,
+                    "Nama Produk": nama,
+                    "Part Number": pn,
+                    "Lot Number": lot,
+                    "Keterangan": "Utuh",
+                    "Catatan": cat_stg,
+                    "Approval QC": app_qc_ref,
+                    "Jadwal Kirim": jk_target,
+                    "Target Penerima": tp_target,
+                    "Pallet Ke": 0.0,
+                }
+            )
+        if turun_d > 0:
+            pallets_ke_staging.append(
+                {
+                    "Kolom": "S",
+                    "Baris": 1.0,
+                    "Nama Produk": nama,
+                    "Part Number": pn,
+                    "Lot Number": lot,
+                    "Keterangan": f"Pecahan: {turun_d} {satuan}",
+                    "Catatan": cat_stg,
+                    "Approval QC": app_qc_ref,
+                    "Jadwal Kirim": jk_target,
+                    "Target Penerima": tp_target,
+                    "Pallet Ke": 0.0,
+                }
+            )
+
+        if df_master is not None:
+            isi_p, pcs_s = get_master_konversi(df_master, pn)
+            total_pcs_turun += (turun_p * isi_p) + (turun_d * pcs_s)
+
+        ringkasan_eksekusi.append(
+            {
+                "Kolom": k_id,
+                "Baris": b_num,
+                "Part Number": pn,
+                "Nama Produk": nama,
+                "Lot Number": lot,
+                "Satuan": satuan,
+                "Turun_P": turun_p,
+                "Turun_D": turun_d,
+                "QC_Peruntukan": qc_peruntukan,
+                "QC_Syarat": qc_syarat,
+                "Stok_Aktual": stok_aktual_ok,
+                "Catatan_Aktual": catatan_aktual,
+            }
+        )
+
+    gabungan_s1 = update_bayangan_baris(staging_s1 + pallets_ke_staging, "S", 1)
+
+    for k_id in kolom_asal_list:
+        _sync_kolom_to_supabase(k_id, work_asal[k_id])
+
+    _sync_kolom_to_supabase("S", staging_lain + gabungan_s1)
+
+    if jadwal_id is not None and total_pcs_turun > 0:
+        try:
+            update_realisasi_jadwal_pengiriman(jadwal_id, total_pcs_turun, operator_name)
+        except Exception:
+            pass
+
+    return backup_dict, ringkasan_eksekusi
+
+
+# ==========================================================
+# PLOTTING & UNPLOT JADWAL PENGIRIMAN (PPIC PADA RX_2D)
+# ==========================================================
+def proses_plotting_jadwal_rak(
+    alokasi_plot_list: list,
     jadwal_kirim: str,
     target_penerima: str,
-    part_num: str,
-    lot_num: str = "",
-    catatan_staging: str = "",
-):
-    jk_clean = clean_str(jadwal_kirim)
-    tp_clean = clean_str(target_penerima)
-    pn_clean = clean_str(part_num).upper()
-    lot_clean = clean_str(lot_num).upper()
+    qc_map: dict | None = None,
+) -> dict:
+    """
+    Menyematkan Jadwal Kirim & Target Penerima pada slot rak bebas (termasuk auto-split pecahan)
+    dan mengembalikan backup_dict per kolom untuk mendukung fitur Undo.
+    """
+    jk_target = clean_str(jadwal_kirim)
+    tp_target = clean_str(target_penerima)
+    if not jk_target or not tp_target:
+        raise ValueError("Jadwal Kirim dan Target Penerima wajib diisi.")
 
-    res_match = (
-        supabase.table(NAMA_DATABASE)
-        .select("kolom,baris,pallet_ke")
-        .neq("kolom", "S")
-        .eq("jadwal_kirim", jk_clean)
-        .eq("part_number", pn_clean)
-        .execute()
-    )
-    kolom_terlibat = sorted(list({clean_str(r.get("kolom")).upper() for r in (res_match.data or []) if clean_str(r.get("kolom"))}))
-    if not kolom_terlibat:
-        raise ValueError("Tidak ditemukan slot ter-plot pada rak utama untuk kriteria tersebut.")
-
-    all_stg = _fetch_kolom_rows("S")
-    backup_map = {"S": copy.deepcopy(all_stg)}
-    dipindah_total = []
+    qc_map = qc_map if qc_map is not None else (get_qc_approval_map() or {})
+    kolom_terlibat = sorted({clean_str(it.get("Kolom")).upper() for it in alokasi_plot_list if clean_str(it.get("Kolom"))})
+    backup_dict = {}
+    work_data = {}
 
     for kol in kolom_terlibat:
-        all_kol = _fetch_kolom_rows(kol)
-        backup_map[kol] = copy.deepcopy(all_kol)
+        rows = _fetch_kolom_rows(kol)
+        backup_dict[kol] = [d.copy() for d in rows]
+        work_data[kol] = [d.copy() for d in rows]
 
-        baris_terdampak = sorted(list({_norm_baris(r.get("Baris")) for r in all_kol}))
-        rebuilt_kol = []
-        for bar in baris_terdampak:
-            b_slots = _sort_slots_baris([r for r in all_kol if _norm_baris(r.get("Baris")) == bar])
-            sisa_b = []
-            for s in b_slots:
-                match_jk = clean_str(s.get("Jadwal Kirim")) == jk_clean
-                match_pn = clean_str(s.get("Part Number")).upper() == pn_clean
-                match_lot = (not lot_clean) or (clean_str(s.get("Lot Number")).upper() == lot_clean)
-                tp_slot = clean_str(s.get("Target Penerima"))
-                match_tp = (not tp_clean) or (tp_slot == tp_clean) or (tp_clean in tp_slot)
+    for it in alokasi_plot_list:
+        k_id = clean_str(it.get("Kolom")).upper()
+        b_num = _safe_int_val(it.get("Baris"), 0)
+        pn = clean_str(it.get("Part Number")).upper()
+        lot = clean_str(it.get("Lot Number"))
+        plot_p = _safe_int_val(it.get("Plot_P"), 0)
+        plot_d = _safe_int_val(it.get("Plot_D"), 0)
+        dari_belakang = "BELAKANG" in clean_str(it.get("AksesPintu", "")).upper()
+        satuan = get_satuan_kemasan(pn)
 
-                if match_jk and match_pn and match_lot and match_tp:
-                    item_stg = copy.deepcopy(s)
-                    item_stg["Kolom"] = "S"
-                    item_stg["Baris"] = 1.0
-                    cat_lama = clean_str(item_stg.get("Catatan"))
-                    cat_baru = clean_str(catatan_staging)
-                    if cat_baru:
-                        item_stg["Catatan"] = f"{cat_baru} | {cat_lama}" if cat_lama else cat_baru
-                    dipindah_total.append(item_stg)
+        if plot_p <= 0 and plot_d <= 0:
+            continue
+
+        all_col = work_data[k_id]
+        rak_ini = sorted(
+            [d for d in all_col if _safe_int_val(d.get("Baris"), 0) == b_num],
+            key=lambda x: _safe_int_val(x.get("Pallet Ke"), 0),
+        )
+        rak_lain = [d for d in all_col if _safe_int_val(d.get("Baris"), 0) != b_num]
+
+        idx_kandidat = [
+            idx
+            for idx, d in enumerate(rak_ini)
+            if clean_str(d.get("Part Number")).upper() == pn
+            and clean_str(d.get("Lot Number")) == lot
+            and clean_str(d.get("Jadwal Kirim")) == ""
+            and clean_str(d.get("Target Penerima")) == ""
+        ]
+        if dari_belakang:
+            idx_kandidat = list(reversed(idx_kandidat))
+
+        terplot_p = 0
+        terplot_d = 0
+        pecahan_splits = []
+
+        for idx_s in idx_kandidat:
+            slot_d = rak_ini[idx_s]
+            info_qc = get_status_qc_lot(qc_map, pn, lot, clean_str(slot_d.get("Approval QC")))
+            if info_qc.get("status") == "SKIPPED":
+                continue
+
+            ket_s = clean_str(slot_d.get("Keterangan")).lower()
+            is_pec = "pecahan" in ket_s or "eceran" in ket_s
+
+            if not is_pec and terplot_p < plot_p:
+                slot_d["Jadwal Kirim"] = jk_target
+                slot_d["Target Penerima"] = tp_target
+                terplot_p += 1
+            elif is_pec and terplot_d < plot_d:
+                qty_slot = parse_keterangan(ket_s)[0]
+                butuh_d = plot_d - terplot_d
+                if qty_slot <= butuh_d:
+                    slot_d["Jadwal Kirim"] = jk_target
+                    slot_d["Target Penerima"] = tp_target
+                    terplot_d += qty_slot
                 else:
-                    sisa_b.append(s)
+                    sisa_bebas = qty_slot - butuh_d
+                    slot_d["Keterangan"] = f"Pecahan: {butuh_d} {satuan}"
+                    slot_d["Jadwal Kirim"] = jk_target
+                    slot_d["Target Penerima"] = tp_target
 
-            rebuilt_kol.extend(update_bayangan_baris(sisa_b, kol, bar))
+                    slot_baru_bebas = slot_d.copy()
+                    slot_baru_bebas.pop("id", None)
+                    slot_baru_bebas["Keterangan"] = f"Pecahan: {sisa_bebas} {satuan}"
+                    slot_baru_bebas["Jadwal Kirim"] = ""
+                    slot_baru_bebas["Target Penerima"] = ""
+                    pecahan_splits.append((idx_s, slot_baru_bebas))
+                    terplot_d += butuh_d
 
-        _sync_kolom_to_supabase(kol, rebuilt_kol)
+        if terplot_p < plot_p or terplot_d < plot_d:
+            raise ValueError(
+                f"Stok bebas di Rak {k_id}-{b_num} (Lot {lot}) tidak mencukupi "
+                f"({terplot_p}P {terplot_d}{satuan} tersedia vs {plot_p}P {plot_d}{satuan} diminta)."
+            )
 
-    if not dipindah_total:
-        raise ValueError("Tidak ada slot cocok yang berhasil dipindahkan ke Staging.")
+        for idx_ins, new_slot in sorted(pecahan_splits, key=lambda x: x[0], reverse=True):
+            rak_ini.insert(idx_ins + 1, new_slot)
 
-    updated_stg = _reindex_kolom_s(_reindex_kolom_s(all_stg) + dipindah_total)
-    _sync_kolom_to_supabase("S", updated_stg)
-    get_all_racking_data.clear()
-    return backup_map, dipindah_total
+        rak_ini = update_bayangan_baris(rak_ini, k_id, b_num)
+        work_data[k_id] = rak_lain + rak_ini
+
+    for kol in kolom_terlibat:
+        _sync_kolom_to_supabase(kol, work_data[kol])
+
+    if kolom_terlibat:
+        get_all_racking_data.clear()
+
+    return backup_dict
 
 
 def proses_batal_plotting_jadwal(
@@ -551,54 +827,49 @@ def proses_batal_plotting_jadwal(
     target_penerima: str,
     part_num: str = "",
     lot_num: str = "",
-):
-    jk_clean = clean_str(jadwal_kirim)
-    tp_clean = clean_str(target_penerima)
-    pn_clean = clean_str(part_num).upper()
-    lot_clean = clean_str(lot_num).upper()
+) -> tuple[dict, int]:
+    """
+    Melepas plotting Jadwal Kirim & Target Penerima pada rak utama (non-Staging)
+    kembali menjadi stok bebas.
+    """
+    jk_target = clean_str(jadwal_kirim)
+    tp_target = clean_str(target_penerima)
+    pn_filter = clean_str(part_num).upper()
+    lot_filter = clean_str(lot_num)
 
-    q = supabase.table(NAMA_DATABASE).select("kolom").eq("jadwal_kirim", jk_clean)
-    if pn_clean:
-        q = q.eq("part_number", pn_clean)
-    res_k = q.execute()
-    kolom_terlibat = sorted(list({clean_str(r.get("kolom")).upper() for r in (res_k.data or []) if clean_str(r.get("kolom"))}))
+    semua_data = get_all_racking_data() or []
+    kolom_terdampak = sorted({
+        clean_str(d.get("Kolom")).upper()
+        for d in semua_data
+        if clean_str(d.get("Kolom")).upper() != "S"
+        and clean_str(d.get("Jadwal Kirim")) == jk_target
+        and clean_str(d.get("Target Penerima")) == tp_target
+        and (not pn_filter or clean_str(d.get("Part Number")).upper() == pn_filter)
+        and (not lot_filter or clean_str(d.get("Lot Number")) == lot_filter)
+    })
 
-    jumlah_dilepas = 0
-    for kol in kolom_terlibat:
-        all_kol = _fetch_kolom_rows(kol)
-        ada_ubah = False
-        for s in all_kol:
-            if clean_str(s.get("Jadwal Kirim")) != jk_clean:
-                continue
-            if pn_clean and clean_str(s.get("Part Number")).upper() != pn_clean:
-                continue
-            if lot_clean and clean_str(s.get("Lot Number")).upper() != lot_clean:
-                continue
+    backup_dict = {}
+    total_dilepas = 0
 
-            tp_slot = clean_str(s.get("Target Penerima"))
-            if tp_clean and tp_slot != tp_clean and tp_clean not in tp_slot:
-                continue
+    for kol in kolom_terdampak:
+        rows = _fetch_kolom_rows(kol)
+        backup_dict[kol] = [d.copy() for d in rows]
+        updated_rows = []
+        for r in rows:
+            item = r.copy()
+            if (
+                clean_str(item.get("Jadwal Kirim")) == jk_target
+                and clean_str(item.get("Target Penerima")) == tp_target
+                and (not pn_filter or clean_str(item.get("Part Number")).upper() == pn_filter)
+                and (not lot_filter or clean_str(item.get("Lot Number")) == lot_filter)
+            ):
+                item["Jadwal Kirim"] = ""
+                item["Target Penerima"] = ""
+                total_dilepas += 1
+            updated_rows.append(item)
+        _sync_kolom_to_supabase(kol, updated_rows)
 
-            if tp_slot.upper().startswith("POOL:") and tp_clean:
-                parts = [p.strip() for p in tp_slot[5:].split("|") if p.strip()]
-                sisa_parts = [p for p in parts if not p.startswith(tp_clean)]
-                if sisa_parts:
-                    s["Target Penerima"] = sisa_parts[0] if len(sisa_parts) == 1 else f"POOL: {' | '.join(sisa_parts)}"
-                else:
-                    s["Jadwal Kirim"] = ""
-                    s["Target Penerima"] = ""
-                    s["Status"] = "Terisi"
-            else:
-                s["Jadwal Kirim"] = ""
-                s["Target Penerima"] = ""
-                s["Status"] = "Terisi"
+    if kolom_terdampak:
+        get_all_racking_data.clear()
 
-            ada_ubah = True
-            jumlah_dilepas += 1
-
-        if ada_ubah:
-            _sync_kolom_to_supabase(kol, all_kol)
-
-    get_all_racking_data.clear()
-    get_jadwal_pengiriman.clear()
-    return jumlah_dilepas
+    return backup_dict, total_dilepas
