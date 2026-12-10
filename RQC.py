@@ -40,12 +40,35 @@ for k_st, v_st in DEFAULT_SESSION_STATE.items():
         st.session_state[k_st] = copy.deepcopy(v_st)
 
 # ==========================================================
-# 2. INIT SUPABASE, KONSTANTA TABEL & PIN 4 DIGIT PIC RQC
+# 2. INIT SUPABASE, KONSTANTA TABEL & KONFIGURASI PIC RQC (TOML)
 # ==========================================================
 TBL_STOK_RAK = 'uji_coba_rak'
 TBL_JADWAL_PENGIRIMAN = 'jadwal_pengiriman'
 TBL_LOG_MUTASI = 'log_mutasi_rak'
 KOLOM_RACKING_AG = ['A', 'B', 'C', 'D', 'E', 'F', 'G']
+
+RQC_ROLE_DEFINITIONS = {
+    "cup_natural_color": {
+        "label": "PIC Cup Natural & Cup Color",
+        "categories": ["Cup Natural", "Cup Color"],
+        "badge": "🟢 Cup Natural & 🌸 Cup Color",
+    },
+    "cup_printing": {
+        "label": "PIC Cup Printing",
+        "categories": ["Cup Printing"],
+        "badge": "🟠 Cup Printing",
+    },
+    "preform": {
+        "label": "PIC Preform",
+        "categories": ["All Preform"],
+        "badge": "🔵 All Preform",
+    },
+    "admin_qc": {
+        "label": "Supervisor / Admin QC (Semua Kategori)",
+        "categories": ["Cup Natural", "Cup Color", "Cup Printing", "All Preform"],
+        "badge": "🛡️ Semua Kategori Produk",
+    },
+}
 
 @st.cache_resource
 def init_supabase() -> Client:
@@ -63,34 +86,40 @@ def init_supabase() -> Client:
 supabase = init_supabase()
 
 def get_rqc_roles_config() -> dict:
-    """Konfigurasi 3 PIC RQC (+ Admin QC) dengan PIN 4 digit dari st.secrets atau default."""
-    sec_pins = st.secrets.get("rqc_pins", {}) if "rqc_pins" in st.secrets else {}
-    return {
-        "cup_natural_color": {
-            "label": "PIC Cup Natural & Cup Color",
-            "pin": str(sec_pins.get("cup_natural_color", "1011")).strip(),
-            "categories": ["Cup Natural", "Cup Color"],
-            "badge": "🟢 Cup Natural & 🌸 Cup Color",
-        },
-        "cup_printing": {
-            "label": "PIC Cup Printing",
-            "pin": str(sec_pins.get("cup_printing", "2202")).strip(),
-            "categories": ["Cup Printing"],
-            "badge": "🟠 Cup Printing",
-        },
-        "preform": {
-            "label": "PIC Preform",
-            "pin": str(sec_pins.get("preform", "3330")).strip(),
-            "categories": ["All Preform"],
-            "badge": "🔵 All Preform",
-        },
-        "admin_qc": {
-            "label": "Supervisor / Admin QC (Semua Kategori)",
-            "pin": str(sec_pins.get("admin_qc", "9999")).strip(),
-            "categories": ["Cup Natural", "Cup Color", "Cup Printing", "All Preform"],
-            "badge": "🛡️ Semua Kategori Produk",
-        },
-    }
+    """Membaca PIN 4 digit PIC RQC sepenuhnya dari st.secrets['rqc_pins'] (TOML Streamlit)."""
+    try:
+        sec_pins = st.secrets.get("rqc_pins", None)
+    except Exception:
+        sec_pins = None
+
+    if not sec_pins:
+        st.error(
+            "❌ Konfigurasi `[rqc_pins]` belum ditemukan di Streamlit Secrets (TOML). "
+            "Tambahkan section `[rqc_pins]` beserta PIN 4 digit untuk masing-masing PIC."
+        )
+        st.stop()
+
+    roles_cfg = {}
+    invalid_keys = []
+    for role_key, meta in RQC_ROLE_DEFINITIONS.items():
+        raw_pin = sec_pins.get(role_key, None)
+        pin_str = "" if raw_pin is None else str(raw_pin).strip()
+        if len(pin_str) != 4 or not pin_str.isdigit():
+            invalid_keys.append(role_key)
+        else:
+            roles_cfg[role_key] = {
+                **meta,
+                "pin": pin_str,
+            }
+
+    if invalid_keys:
+        st.error(
+            f"❌ Konfigurasi PIN di `[rqc_pins]` pada TOML Streamlit belum lengkap atau bukan 4 digit angka "
+            f"untuk key: `{', '.join(invalid_keys)}`."
+        )
+        st.stop()
+
+    return roles_cfg
 
 # ==========================================================
 # 3. FUNGSI SANITASI, KONVERSI & KLASIFIKASI PRODUK
@@ -702,7 +731,6 @@ def hitung_cakupan_customer(
             app_d += info["Stok Pecahan"]
             app_pcs += info["Total Pcs"]
 
-    # Evaluasi kecukupan 100% permintaan & 150% lot contingency
     if tgt_pcs > 0 and isi_p > 0:
         is_approved_enough = app_pcs >= tgt_pcs
         is_contig_150_met = app_pcs >= contig_pcs
@@ -710,7 +738,6 @@ def hitung_cakupan_customer(
         is_approved_enough = (tgt_p + tgt_d) > 0 and app_p >= tgt_p and app_d >= tgt_d
         is_contig_150_met = (tgt_p + tgt_d) > 0 and app_p >= contig_p and app_d >= contig_d
 
-    # Hitung total stok non-skip di rak untuk deteksi shortage
     non_skip_p, non_skip_d, non_skip_pcs = 0, 0, 0
     for l_obj in all_lot_fifo:
         if l_obj["Lot Number"] not in skip_lots:
@@ -1025,7 +1052,7 @@ def terapkan_aksi_venn_lot(
     return snap_rak, snap_jadwal_sebelum
 
 # ==========================================================
-# 6. GERBANG LOGIN 3 PIC RQC (PIN 4 DIGIT)
+# 6. GERBANG LOGIN 3 PIC RQC (PIN 4 DIGIT DARI TOML STREAMLIT)
 # ==========================================================
 ROLES_CONFIG = get_rqc_roles_config()
 
