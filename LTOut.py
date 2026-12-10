@@ -1,4 +1,6 @@
 # LTOut.py
+import re
+import pandas as pd
 import streamlit as st
 import wms_core as core
 
@@ -15,6 +17,7 @@ core.inject_custom_css(
 
 PREFIX_APP = "OUT"
 OPERATOR_OUTBOUND = ["Maheswara", "Amir", "Bakir", "Danny", "Joko", "Abdul"]
+KOLOM_OUTBOUND_AG = ["A", "B", "C", "D", "E", "F", "G"]
 df_master = core.load_master_data()
 
 keys_state = [
@@ -66,6 +69,42 @@ st.markdown(
 
 def pindah_slide(tujuan):
     st.session_state.slide = tujuan
+
+
+def parse_keterangan_slot(row_ket):
+    fn_core = getattr(core, "parse_keterangan_stok", None)
+    if callable(fn_core):
+        return fn_core(row_ket)
+    ket_str = core.clean_str(row_ket).lower()
+    if not ket_str or ket_str in ["nan", "none", "-", "utuh", "full"]:
+        return 1, 0, 0
+    if not any(k in ket_str for k in ["pecahan", "eceran", "dus", "sak", "pcs"]):
+        return 1, 0, 0
+
+    val_pecahan = 0
+    val_eceran = 0
+    mp = re.search(r"pecahan\s*:?\s*(\d+)", ket_str)
+    if mp:
+        val_pecahan += int(mp.group(1))
+    else:
+        mp_unit = re.search(r"(\d+)\s*(?:dus|box|sak|sac)", ket_str)
+        if mp_unit:
+            val_pecahan += int(mp_unit.group(1))
+
+    me = re.search(r"eceran\s*:?\s*(\d+)", ket_str)
+    if me:
+        val_eceran += int(me.group(1))
+    else:
+        me_unit = re.search(r"(\d+)\s*pcs", ket_str)
+        if me_unit:
+            val_eceran += int(me_unit.group(1))
+
+    if val_pecahan == 0 and val_eceran == 0 and "pecahan" in ket_str:
+        nums = re.findall(r"\d+", ket_str)
+        if nums:
+            val_pecahan += int(nums[0])
+
+    return 0, val_pecahan, val_eceran
 
 
 def pulihkan_draft_bongkaran(draft):
@@ -219,9 +258,13 @@ if st.session_state.slide == 1:
     st.markdown("### Pilih Jenis Aktivitas")
 
     st.write("")
-    if st.button("🚚 OUTBOUND LANGSUNG (Ambil Barang Keluar)\nMengeluarkan stok dari rak berdasarkan akses 2 pintu (Depan FIFO / Belakang LIFO)", type="primary", use_container_width=True):
+    if st.button("🚚 OUTBOUND LANGSUNG (Ambil Barang Keluar)\nPilih Nomor Rak (1-28) & Kolom (A-G) untuk pengeluaran barang", type="primary", use_container_width=True):
         st.session_state.mode_transaksi = "OUTBOUND"
-        st.session_state.in_cart = []
+        st.session_state.out_baris = None
+        st.session_state.out_kolom = None
+        st.session_state.out_lot = None
+        st.session_state.item = None
+        st.session_state.pilih_part = None
         pindah_slide(2)
         st.rerun()
 
@@ -237,61 +280,156 @@ if st.session_state.slide == 1:
         st.rerun()
 
 # ==========================================================
-# SLIDE 2 - 4: PEMILIHAN PRODUK (KATEGORI -> GRAMASI -> ITEM)
-# ==========================================================
-elif st.session_state.slide in [2, 3, 4]:
-    core.render_pemilihan_produk(df_master)
-
-# ==========================================================
-# CABANG A: PROSES OUTBOUND LANGSUNG (SLIDE 5 -> 6, ARUS KELUAR)
+# CABANG A: PROSES OUTBOUND LANGSUNG (RAK 1-28 -> KOLOM A-G -> ITEM -> KELUAR)
 # ==========================================================
 elif st.session_state.mode_transaksi == "OUTBOUND":
-    if st.session_state.slide == 5:
-        if st.button("🔙 GANTI ITEM"):
-            pindah_slide(4)
+    # SLIDE 2: PILIH NOMOR RAK (1-28) LALU KOLOM (A-G)
+    if st.session_state.slide == 2:
+        if st.button("🔙 KEMBALI KE MENU UTAMA"):
+            st.session_state.out_baris = None
+            st.session_state.out_kolom = None
+            pindah_slide(1)
             st.rerun()
-        st.markdown("### Lokasi Target Outbound (Akses 2 Pintu)")
-        st.info(core.format_nama_warna_bold(st.session_state.item))
 
-        with st.spinner("🔍 Memindai posisi lorong depan & belakang..."):
-            semua_data = core.get_all_racking_data()
-            df_rekap = core.cari_lokasi_stok_hibrida(semua_data, st.session_state.item)
+        st.markdown("### 📍 1. Pilih Nomor Rak (1 - 28)")
+        baris_terpilih = st.session_state.get("out_baris")
 
-            if df_rekap.empty:
-                st.error("❌ Stok untuk item ini tidak ditemukan di seluruh rak!")
-            else:
-                for idx, row in df_rekap.iterrows():
-                    sisi_akses = row.get('SisiAkses', 'DEPAN')
-                    if sisi_akses == "DEPAN":
-                        akses_badge = "✅ AKSES DEPAN (FIFO)"
-                        prioritas_label = "🌟 REKOMENDASI UTAMA" if idx == 0 else f"⭐ URUTAN {idx + 1}"
-                    elif sisi_akses == "BELAKANG":
-                        akses_badge = "✅ AKSES BELAKANG (LIFO)"
-                        prioritas_label = "🌟 REKOMENDASI UTAMA" if idx == 0 else f"⭐ URUTAN {idx + 1}"
-                    else:
-                        sisi_str = "Depan" if sisi_akses == "TERHALANG_DEPAN" else "Belakang"
-                        akses_badge = f"⚠️ TERHALANG {row.get('MinPenghalang', 0)} PALET ({sisi_str})"
-                        prioritas_label = f"🚧 PERLU LANGSIR ({row.get('InfoPenghalang', '-')})"
+        # Grid 4 kolom x 7 baris = Nomor Rak 1 s.d. 28
+        for start_num in range(1, 29, 4):
+            cols_r = st.columns(4)
+            for offset in range(4):
+                no_rak = start_num + offset
+                if no_rak <= 28:
+                    is_selected = (baris_terpilih == no_rak)
+                    lbl_rak = f"✅ Rak {no_rak}" if is_selected else f"Rak {no_rak}"
+                    with cols_r[offset]:
+                        if st.button(
+                            lbl_rak,
+                            key=f"btn_out_baris_{no_rak}",
+                            type="primary" if is_selected else "secondary",
+                            use_container_width=True,
+                        ):
+                            st.session_state.out_baris = no_rak
+                            st.session_state.out_kolom = None
+                            st.rerun()
 
-                    catatan_label = f"\n🔖 Catatan: {row['Catatan']}" if row['Catatan'] else ""
-                    btn_label = f"📍 RAK {row['Kolom']}-{row['Baris']}  |  🏷️ Lot: {row['Lot Number']}\n"
-                    btn_label += f"Stok: {row['Pallet']} Pallet, {row['Dus']} {row['Satuan']}  |  {akses_badge}\n"
-                    btn_label += f"{prioritas_label}{catatan_label}"
+        # Munculkan tombol Kolom A-G (hanya A-G saja) setelah Nomor Rak 1-28 dipilih
+        if baris_terpilih is not None:
+            st.divider()
+            st.markdown(f"### 🔤 2. Pilih Kolom untuk **Rak {baris_terpilih}** (A - G)")
 
-                    if st.button(btn_label, use_container_width=True, key=f"btn_out_loc_{PREFIX_APP}_{idx}"):
-                        st.session_state.out_kolom = row['Kolom']
-                        st.session_state.out_baris = row['Baris']
-                        st.session_state.out_lot = row['Lot Number']
-                        st.session_state.pilih_part = row['Part']
-                        st.session_state.out_catatan_rak = row['Catatan']
-                        st.session_state.out_max_pallet = row['Pallet']
-                        st.session_state.out_max_dus = row['Dus']
-                        pindah_slide(6)
+            cols_k1 = st.columns(4)
+            for idx_k in range(4):
+                kol_huruf = KOLOM_OUTBOUND_AG[idx_k]
+                with cols_k1[idx_k]:
+                    if st.button(
+                        f"Kolom {kol_huruf}",
+                        key=f"btn_out_kolom_{baris_terpilih}_{kol_huruf}",
+                        type="primary",
+                        use_container_width=True,
+                    ):
+                        st.session_state.out_kolom = kol_huruf
+                        pindah_slide(3)
                         st.rerun()
 
-    elif st.session_state.slide == 6:
-        if st.button("🔙 BATAL"):
-            pindah_slide(5)
+            cols_k2 = st.columns(4)
+            for idx_k in range(4, len(KOLOM_OUTBOUND_AG)):
+                kol_huruf = KOLOM_OUTBOUND_AG[idx_k]
+                with cols_k2[idx_k - 4]:
+                    if st.button(
+                        f"Kolom {kol_huruf}",
+                        key=f"btn_out_kolom_{baris_terpilih}_{kol_huruf}",
+                        type="primary",
+                        use_container_width=True,
+                    ):
+                        st.session_state.out_kolom = kol_huruf
+                        pindah_slide(3)
+                        st.rerun()
+
+    # SLIDE 3: PILIH ITEM & LOT DI RAK TERPILIH
+    elif st.session_state.slide == 3:
+        kol_aktif = core.clean_str(st.session_state.out_kolom).upper()
+        bar_aktif = int(st.session_state.out_baris or 0)
+
+        if st.button("🔙 GANTI NOMOR RAK / KOLOM"):
+            pindah_slide(2)
+            st.rerun()
+
+        st.markdown(f"### 📦 Stok di **Rak {kol_aktif}-{bar_aktif}**")
+
+        with st.spinner(f"🔍 Memeriksa isi Rak {kol_aktif}-{bar_aktif}..."):
+            semua_data = core.get_all_racking_data() or []
+            df_raw = pd.DataFrame(semua_data) if semua_data else pd.DataFrame()
+
+            if df_raw.empty:
+                st.error("❌ Data stok gudang kosong atau gagal dimuat.")
+            else:
+                df_raw["Kolom_C"] = df_raw["Kolom"].apply(core.clean_str).str.upper()
+                df_raw["Baris_C"] = pd.to_numeric(df_raw["Baris"], errors="coerce").fillna(0).astype(int)
+                df_raw["Part_C"] = df_raw["Part Number"].apply(core.clean_str).str.upper()
+
+                df_rak = df_raw[
+                    (df_raw["Kolom_C"] == kol_aktif)
+                    & (df_raw["Baris_C"] == bar_aktif)
+                    & (df_raw["Part_C"] != "")
+                ].copy()
+
+                if df_rak.empty:
+                    st.warning(f"📭 **Rak {kol_aktif}-{bar_aktif}** saat ini kosong (tidak ada palet tersimpan).")
+                else:
+                    df_rak["Nama_C"] = df_rak["Nama Produk"].apply(core.clean_str)
+                    df_rak["Lot_C"] = df_rak["Lot Number"].apply(lambda x: core.clean_str(x) or "-")
+
+                    daftar_lot_rak = []
+                    for (pn_g, nm_g, lot_g), grp in df_rak.groupby(["Part_C", "Nama_C", "Lot_C"], sort=False):
+                        tot_p, tot_d = 0, 0
+                        cat_set = set()
+                        for _, r in grp.iterrows():
+                            du, dp, _ = parse_keterangan_slot(r.get("Keterangan", ""))
+                            tot_p += du
+                            tot_d += dp
+                            c_txt = core.clean_str(r.get("Catatan"))
+                            if c_txt:
+                                cat_set.add(c_txt)
+
+                        if tot_p == 0 and tot_d == 0:
+                            continue
+
+                        daftar_lot_rak.append({
+                            "Part": pn_g,
+                            "Nama": nm_g or pn_g,
+                            "Lot": lot_g,
+                            "Pallet": int(tot_p),
+                            "Dus": int(tot_d),
+                            "Satuan": core.get_satuan_kemasan(pn_g),
+                            "Catatan": ", ".join(sorted(cat_set)),
+                        })
+
+                    if not daftar_lot_rak:
+                        st.warning(f"📭 Tidak ada stok siap keluar di **Rak {kol_aktif}-{bar_aktif}**.")
+                    else:
+                        for idx_it, info_it in enumerate(daftar_lot_rak):
+                            pec_str = f", {info_it['Dus']} {info_it['Satuan']}" if info_it["Dus"] > 0 else ""
+                            cat_str = f"\n🔖 Catatan: {info_it['Catatan']}" if info_it["Catatan"] else ""
+                            btn_lbl = (
+                                f"📦 {info_it['Nama']} ({info_it['Part']})\n"
+                                f"🏷️ Lot: {info_it['Lot']}  |  📊 Stok: {info_it['Pallet']} Pallet{pec_str}"
+                                f"{cat_str}"
+                            )
+                            if st.button(btn_lbl, key=f"btn_pick_rak_item_{idx_it}", use_container_width=True):
+                                st.session_state.item = info_it["Nama"]
+                                st.session_state.pilih_part = info_it["Part"]
+                                st.session_state.out_lot = info_it["Lot"]
+                                st.session_state.out_catatan_rak = info_it["Catatan"]
+                                st.session_state.out_max_pallet = info_it["Pallet"]
+                                st.session_state.out_max_dus = info_it["Dus"]
+                                pindah_slide(4)
+                                st.rerun()
+
+    # SLIDE 4: KONFIRMASI PENGELUARAN BARANG (ARUS KELUAR)
+    elif st.session_state.slide == 4:
+        if st.button("🔙 GANTI ITEM / LOT"):
+            pindah_slide(3)
             st.rerun()
         core.render_alur_pengambilan_terpadu(
             prefix_app=PREFIX_APP,
@@ -312,16 +450,19 @@ elif st.session_state.mode_transaksi == "OUTBOUND":
         )
 
 # ==========================================================
-# CABANG B: PROSES INBOUND BONGKARAN (SLIDE 5 -> 6 -> 7)
+# CABANG B: PROSES INBOUND BONGKARAN (SLIDE 2 - 4 PRODUK, 5 - 7 INBOUND)
 # ==========================================================
 elif st.session_state.mode_transaksi == "BONGKARAN":
-    core.render_alur_inbound_terpadu(
-        prefix_app=PREFIX_APP,
-        judul_inbound="Inbound Bongkaran (Plant Lain)",
-        default_sisi_masuk="BELAKANG",
-        jenis_log="INBOUND BONGKARAN (Remote)",
-        judul_tele="INBOUND BONGKARAN - RACK NAVIGATOR",
-        mode_undo_label="INBOUND BONGKARAN",
-        reset_keys=RESET_KEYS_ALL,
-        max_items=2,
-    )
+    if st.session_state.slide in [2, 3, 4]:
+        core.render_pemilihan_produk(df_master)
+    elif st.session_state.slide in [5, 6, 7]:
+        core.render_alur_inbound_terpadu(
+            prefix_app=PREFIX_APP,
+            judul_inbound="Inbound Bongkaran (Plant Lain)",
+            default_sisi_masuk="BELAKANG",
+            jenis_log="INBOUND BONGKARAN (Remote)",
+            judul_tele="INBOUND BONGKARAN - RACK NAVIGATOR",
+            mode_undo_label="INBOUND BONGKARAN",
+            reset_keys=RESET_KEYS_ALL,
+            max_items=2,
+        )
