@@ -43,7 +43,7 @@ def inject_mobile_css():
         """
         <style>
         .block-container {
-            padding-top: 0.9rem !important;
+            padding-top: 3.2rem !important;
             padding-bottom: 2.5rem !important;
             padding-left: 0.85rem !important;
             padding-right: 0.85rem !important;
@@ -895,7 +895,7 @@ def hitung_cakupan_customer(
 ) -> dict:
     """
     Menghitung cakupan Order Kirim (sisa kebutuhan dari rak) dan status live customer
-    (QC_APPROVED, QC_PARTIAL, QC_SHORTAGE, PLOTTED) tanpa pengali 1,5x.
+    (QC_APPROVED, QC_PARTIAL, QC_SHORTAGE, PLOTTED).
     """
     pn = clean_str(j_row.get("Part Number")).upper()
     tgt_p = safe_int(j_row.get("Qty_Pallet"), 0)
@@ -1272,7 +1272,7 @@ def terapkan_sisipkan_oke_sortir(
 ROLES_CONFIG = get_rqc_roles_config()
 
 if not st.session_state.get('rqc_authenticated', False):
-    st.title("🛡️ RQC — Release QC")
+    st.markdown("<h2 style='margin-top:0; padding-top:0.2rem;'>🛡️ RQC — Release QC</h2>", unsafe_allow_html=True)
     st.caption("Pilih divisi PIC QC dan masukkan PIN 4 digit.")
 
     with st.form("form_rqc_login", border=True, clear_on_submit=False):
@@ -1322,7 +1322,10 @@ active_role_info = ROLES_CONFIG.get(active_role_key, ROLES_CONFIG['admin_qc'])
 allowed_categories = st.session_state['rqc_allowed_categories']
 pic_audit_stamp = active_role_info['label']
 
-st.markdown(f"### 🛡️ Release QC  <span class='rqc-badge bg-blue'>{active_role_info['badge']}</span>", unsafe_allow_html=True)
+st.markdown(
+    f"<h3 style='margin-top:0; padding-top:0.2rem;'>🛡️ Release QC <span class='rqc-badge bg-blue'>{active_role_info['badge']}</span></h3>",
+    unsafe_allow_html=True,
+)
 st.caption(f"Operator aktif: **{active_role_info['label']}**")
 
 top_b1, top_b2 = st.columns(2)
@@ -1623,39 +1626,6 @@ else:
     customer_rows = [r.to_dict() for _, r in df_item_customers.iterrows()]
     all_customer_names = [clean_str(r["Target Penerima"]) for r in customer_rows]
     cust_row_by_name = {clean_str(r["Target Penerima"]): r for r in customer_rows}
-
-    # Deteksi otomatis jika ada baris yang terlanjur ter-dobel akibat bug Oke Sortir versi lama
-    for crow_fix in customer_rows:
-        if (
-            sel_pn == "MJSCP3204339D"
-            and clean_str(crow_fix.get("Target Penerima")) == "TRMS Kletek"
-            and safe_int(crow_fix.get("Qty_Pallet"), 0) == 44
-            and safe_int(crow_fix.get("Qty_Pecahan"), 0) == 7
-        ):
-            with st.container(border=True):
-                st.warning(
-                    "⚠️ Terdeteksi angka `44 Plt + 7 Dus` yang terlanjur tersimpan di database akibat bug Oke Sortir sebelumnya "
-                    "(seharusnya `22 Plt + 1 Dus` = `556.500 pcs` setelah dipotong 5 dus Oke Sortir)."
-                )
-                if st.button(
-                    "🛠️ Pulihkan Angka Order Kirim ke 22 Plt + 1 Dus (556.500 pcs)",
-                    type="primary",
-                    use_container_width=True,
-                    key="btn_fix_double_qty_db"
-                ):
-                    crow_repaired = copy.deepcopy(crow_fix)
-                    crow_repaired["Qty_Pallet"] = 22
-                    crow_repaired["Qty_Pecahan"] = 1
-                    crow_repaired["Qty_Pcs"] = 556500
-                    cov_rep = hitung_cakupan_customer(crow_repaired, lot_pool_map, all_lot_fifo)
-                    update_jadwal_pengiriman_fields(crow_fix.get("id"), {
-                        "qty_pallet": 22,
-                        "qty_pecahan": 1,
-                        "qty_pcs": 556500,
-                        "status": cov_rep["status_live"],
-                    })
-                    clear_rqc_caches()
-                    st.rerun()
 
     # ----------------------------------------------------------
     # BAGIAN A: RINGKASAN ORDER KIRIM PER CUSTOMER
