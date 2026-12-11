@@ -11,6 +11,7 @@ df_master = core.load_master_data()
 
 keys_state = [
     'slide', 'mode_transaksi', 'kategori', 'gramasi', 'item', 'pilih_part', 'in_cart',
+    'in_jenis_inbound', 'in_palet_campur',
     'in_lot', 'in_qty_p', 'in_qty_c', 'in_tipe_c', 'in_sisi_masuk', 'in_rak_skip', 'alokasi_terpilih',
     'wip_kolom', 'wip_baris', 'wip_lot', 'wip_catatan_rak', 'wip_max_pallet', 'wip_max_dus',
     'operator', 'undo_record', 'inbound_draft'
@@ -21,7 +22,7 @@ for key in keys_state:
 
 # Atur lebar halaman dinamis: melebar saat 2 item di Slide 6/7, ramping di tengah untuk lainnya
 is_side_by_side = (
-    st.session_state.get("mode_transaksi") == "INBOUND"
+    st.session_state.get("mode_transaksi") in ("INBOUND", "BONGKARAN")
     and st.session_state.get("slide") in (6, 7)
     and len(st.session_state.get("in_cart") or []) >= 2
 )
@@ -54,11 +55,13 @@ def pulihkan_draft_ke_session(draft):
                 "gramasi": draft.get("gramasi") or "",
                 "item": draft.get("item") or "",
                 "pilih_part": draft.get("pilih_part") or "",
+                "jenis_inbound": draft.get("jenis_inbound") or "REGULER",
                 "in_lot": draft.get("in_lot") or "",
                 "in_qty_p": int(draft.get("in_qty_p") or 0),
                 "in_qty_c": int(draft.get("in_qty_c") or 0),
                 "in_tipe_c": draft.get("in_tipe_c") or "Dus",
                 "in_sisi_masuk": draft.get("in_sisi_masuk") or "BELAKANG",
+                "palet_campur": draft.get("palet_campur"),
                 "in_rak_skip": draft.get("in_rak_skip") or [],
                 "alokasi_terpilih": draft.get("alokasi_terpilih") or [],
             }
@@ -69,7 +72,9 @@ def pulihkan_draft_ke_session(draft):
     st.session_state.gramasi = first.get("gramasi") or ""
     st.session_state.item = first.get("item") or ""
     st.session_state.pilih_part = first.get("pilih_part") or ""
+    st.session_state.in_jenis_inbound = first.get("jenis_inbound") or "REGULER"
     st.session_state.in_lot = first.get("in_lot") or ""
+    st.session_state.in_palet_campur = first.get("palet_campur")
     st.session_state.in_qty_p = int(first.get("in_qty_p") or 0)
     st.session_state.in_qty_c = int(first.get("in_qty_c") or 0)
     st.session_state.in_tipe_c = first.get("in_tipe_c") or "Dus"
@@ -111,7 +116,10 @@ core.render_header_dan_undo(
     accent_color="#10B981",
     prefix_app=PREFIX_APP,
     mode_badge=mode_badge,
-    reset_keys=['mode_transaksi', 'inbound_draft', '_last_draft_sig', 'summary_shift_pilih']
+    reset_keys=[
+        'mode_transaksi', 'inbound_draft', '_last_draft_sig',
+        'summary_shift_pilih', 'in_jenis_inbound', 'in_palet_campur'
+    ]
 )
 core.render_progress_bar(st.session_state.slide, st.session_state.mode_transaksi)
 
@@ -136,10 +144,12 @@ if st.session_state.slide == 1:
             alok_d = it_d.get("alokasi_terpilih") or []
             rak_d = ", ".join(f"{a['Kolom']}-{a['Baris']}" for a in alok_d) or "-"
             pec_d = f" + {it_d.get('in_qty_c', 0)} {it_d.get('in_tipe_c', '')}" if int(it_d.get("in_qty_c") or 0) > 0 else ""
+            pc_d = it_d.get("palet_campur")
+            camp_d = f" + 1 Palet Campur ({pc_d['lot_number']})" if isinstance(pc_d, dict) and pc_d.get("lot_number") else ""
             prefix_d = f"{idx_d}. " if len(cart_list) > 1 else ""
             baris_info_draft.append(
                 f"📦 **{prefix_d}{it_d.get('item')}** | Lot: `{it_d.get('in_lot')}`\n"
-                f"📊 Total: **{it_d.get('in_qty_p', 0)} Pallet{pec_d}** ➔ Rak **{rak_d}**"
+                f"📊 Total: **{it_d.get('in_qty_p', 0)} Pallet{pec_d}{camp_d}** ➔ Rak **{rak_d}**"
             )
 
         with st.container(border=True):
@@ -167,6 +177,8 @@ if st.session_state.slide == 1:
     if st.button("📥 INBOUND (Simpan Barang Masuk ke Rak)\nMemasukkan palet baru hasil produksi / datang ke dalam rak", type="primary", use_container_width=True):
         st.session_state.mode_transaksi = "INBOUND"
         st.session_state.in_cart = []
+        st.session_state.in_jenis_inbound = None
+        st.session_state.in_palet_campur = None
         pindah_slide(2)
         st.rerun()
 
@@ -206,6 +218,8 @@ elif st.session_state.mode_transaksi == "INBOUND":
         jenis_log="INBOUND (Remote)",
         judul_tele="INBOUND (LINE 2) - RACK NAVIGATOR",
         mode_undo_label="INBOUND",
+        reset_keys=['in_jenis_inbound', 'in_palet_campur'],
+        df_master=df_master,
     )
 
 # ==========================================================
@@ -239,10 +253,20 @@ elif st.session_state.mode_transaksi == "WIP":
                         akses_badge = f"⚠️ TERHALANG {row.get('MinPenghalang', 0)} PALET ({sisi_str})"
                         prioritas_label = f"🚧 PERLU LANGSIR ({row.get('InfoPenghalang', '-')})"
 
-                    catatan_label = f"\n🔖 Catatan: {row['Catatan']}" if row['Catatan'] else ""
+                    catatan_raw = row.get('Catatan') or ""
+                    satuan_row = row.get('Satuan', '')
+                    komp_cmp = core.parse_tag_campur_2_lot(catatan_raw) if hasattr(core, "parse_tag_campur_2_lot") else []
+                    catatan_bersih = core.strip_tag_campur_2_lot(catatan_raw) if hasattr(core, "strip_tag_campur_2_lot") else catatan_raw
+                    campur_label = (
+                        f"\n🔀 Palet Campur: {' + '.join(f'{l} ({q} {satuan_row})' for l, q in komp_cmp)}"
+                        if len(komp_cmp) >= 2
+                        else ""
+                    )
+                    catatan_label = f"\n🔖 Catatan: {catatan_bersih}" if catatan_bersih else ""
+
                     btn_label = f"📍 RAK {row['Kolom']}-{row['Baris']}  |  🏷️ Lot: {row['Lot Number']}\n"
-                    btn_label += f"Stok: {row['Pallet']} Pallet, {row['Dus']} {row['Satuan']}  |  {akses_badge}\n"
-                    btn_label += f"{prioritas_label}{catatan_label}"
+                    btn_label += f"Stok: {row['Pallet']} Pallet, {row['Dus']} {satuan_row}  |  {akses_badge}\n"
+                    btn_label += f"{prioritas_label}{campur_label}{catatan_label}"
 
                     if st.button(btn_label, use_container_width=True, key=f"btn_wip_loc_{PREFIX_APP}_{idx}"):
                         st.session_state.wip_kolom = row['Kolom']
