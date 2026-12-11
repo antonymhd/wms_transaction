@@ -463,7 +463,7 @@ with st.container(border=True):
             'Shift': st.column_config.SelectboxColumn("Shift", options=["I", "II", "III", "-"], required=True),
             'Production Lot': st.column_config.TextColumn("Production Lot", disabled=True),
             'Delivery Quantity': st.column_config.TextColumn("Delivery Quantity", disabled=True),
-            'Water Content %': st.column_config.TextColumn("Water Content % (Isi QC)", placeholder="Cth: 0.12%")
+            'Water Content %': st.column_config.TextColumn("Water Content % (Isi QC)")
         },
         key=f"editor_coa_{sel_meta['Tanggal Kirim']}_{sel_meta['Customer / Tujuan']}_{sel_meta['Part Number']}"
     )
