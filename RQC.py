@@ -1315,7 +1315,7 @@ if not st.session_state.get('rqc_authenticated', False):
     st.title("🛡️ RQC — Release QC")
     st.caption("Pilih divisi PIC QC dan masukkan PIN 4 digit.")
 
-    with st.container(border=True):
+    with st.form("form_rqc_login", border=True, clear_on_submit=False):
         role_keys = list(ROLES_CONFIG.keys())
         pilih_role_key = st.selectbox(
             "Divisi PIC RQC:",
@@ -1326,27 +1326,33 @@ if not st.session_state.get('rqc_authenticated', False):
         pin_input = st.text_input(
             "PIN 4 Digit:",
             type="password",
-            max_chars=4,
+            max_chars=6,
             placeholder="••••",
             key="login_rqc_pin"
         )
+        btn_rqc_login = st.form_submit_button(
+            "🔓 Masuk",
+            type="primary",
+            use_container_width=True
+        )
 
-        if st.button("🔓 Masuk", type="primary", use_container_width=True, key="btn_rqc_login"):
-            expected_pin = ROLES_CONFIG[pilih_role_key]["pin"]
-            if len(clean_str(pin_input)) != 4 or not clean_str(pin_input).isdigit():
-                st.error("❌ PIN harus 4 digit angka.")
-            elif hmac.compare_digest(clean_str(pin_input), expected_pin):
-                role_obj = ROLES_CONFIG[pilih_role_key]
-                st.session_state['rqc_authenticated'] = True
-                st.session_state['rqc_role_key'] = pilih_role_key
-                st.session_state['rqc_role_label'] = role_obj['label']
-                st.session_state['rqc_allowed_categories'] = role_obj['categories']
-                st.session_state['rqc_slide'] = 1
-                st.rerun()
-            else:
-                st.error("❌ PIN salah! Akses ditolak.")
+    if btn_rqc_login:
+        pin_clean = clean_str(pin_input)
+        expected_pin = ROLES_CONFIG[pilih_role_key]["pin"]
+        if len(pin_clean) != 4 or not pin_clean.isdigit():
+            st.error("❌ PIN harus 4 digit angka.")
+        elif hmac.compare_digest(pin_clean, expected_pin):
+            role_obj = ROLES_CONFIG[pilih_role_key]
+            st.session_state['rqc_authenticated'] = True
+            st.session_state['rqc_role_key'] = pilih_role_key
+            st.session_state['rqc_role_label'] = role_obj['label']
+            st.session_state['rqc_allowed_categories'] = role_obj['categories']
+            st.session_state['rqc_slide'] = 1
+            st.session_state['action_status'] = None
+            st.rerun()
+        else:
+            st.error("❌ PIN salah! Akses ditolak.")
     st.stop()
-
 # ==========================================================
 # 7. TOP NAVIGATION BAR (SATU JEMPOL) & BANNER UNDO
 # ==========================================================
