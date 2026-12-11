@@ -272,11 +272,22 @@ def parse_json_list(val) -> list:
 
 
 def extract_oke_sortir_tags(catatan_str: str) -> list:
-    """Membaca daftar sisipan Oke Sortir dari tag `[OKE SORTIR: ...]` pada kolom catatan."""
+    """
+    Membaca sisipan barang Luar Rak dari tag `[OKE SORTIR: X dus/sak | Lot: Y]` di kolom catatan
+    (sekarang diisi PPIC lewat rx_2d) dan mengembalikan label ringkas untuk ditampilkan saja.
+    """
     s = clean_str(catatan_str)
     if not s:
         return []
-    return re.findall(r'\[OKE SORTIR:[^\]]+\]', s, flags=re.IGNORECASE)
+    labels = []
+    for m in re.finditer(
+        r'\[OKE SORTIR:\s*(\d+)\s*([A-Za-z]+)(?:\s*\|\s*Lot:\s*([^\]]+))?\]',
+        s,
+        flags=re.IGNORECASE,
+    ):
+        lot_v = clean_str(m.group(3)) or "-"
+        labels.append(f"{safe_int(m.group(1), 0)} {clean_str(m.group(2)).lower()} (Lot {lot_v})")
+    return labels
 
 
 def parse_tag_campur_2_lot(catatan_str: str) -> list:
@@ -769,7 +780,7 @@ def catat_log_mutasi(
 
 
 # ==========================================================
-# 5. ENGINE STRICT FIFO, DIAGRAM VENN & SISIPKAN OKE SORTIR
+# 5. ENGINE STRICT FIFO & DIAGRAM VENN
 # ==========================================================
 def agregasi_stok_bebas_per_lot(df_rak: pd.DataFrame, pn: str) -> list:
     """Mengelompokkan semua stok bebas di Kolom A-G per Lot Number secara Strict FIFO."""
@@ -1145,127 +1156,6 @@ def terapkan_aksi_venn_lot(
     return snap_rak, snap_jadwal_sebelum
 
 
-def hitung_pemotongan_oke_sortir(pn: str, crow: dict, qty_dus_sortir: int) -> dict:
-    """
-    Menghitung konversi pengurangan Order Kirim dari rak saat QC menyisipkan stok dari Area Oke Sortir.
-    Kolom Qty_Pcs pada tabel jadwal_pengiriman menyimpan total pcs keseluruhan,
-    bukan sisa eceran di luar palet/dus.
-    """
-    isi_p, pcs_s = get_master_konversi(pn)
-    tgt_p = safe_int(crow.get("Qty_Pallet"), 0)
-    tgt_d = safe_int(crow.get("Qty_Pecahan"), 0)
-    tgt_pcs_col = safe_int(crow.get("Qty_Pcs"), 0)
-
-    if isi_p > 0 and pcs_s > 0:
-        if tgt_p > 0 or tgt_d > 0:
-            order_pcs = (tgt_p * isi_p) + (tgt_d * pcs_s)
-        else:
-            order_pcs = tgt_pcs_col
-
-        sortir_pcs = qty_dus_sortir * pcs_s
-        if sortir_pcs > order_pcs:
-            return {
-                "valid": False,
-                "error": f"Jumlah Oke Sortir ({sortir_pcs:,} pcs) melebihi sisa Order Kirim ({order_pcs:,} pcs)!",
-            }
-        sisa_pcs = order_pcs - sortir_pcs
-        sisa_p = sisa_pcs // isi_p
-        rem = sisa_pcs % isi_p
-        sisa_d = rem // pcs_s
-        return {
-            "valid": True,
-            "sisa_p": int(sisa_p),
-            "sisa_d": int(sisa_d),
-            "sisa_pcs": int(sisa_pcs),
-            "sortir_pcs": int(sortir_pcs),
-        }
-
-    if isi_p > 0:
-        return {
-            "valid": False,
-            "error": f"Item {pn} tidak memiliki rasio Dus/Sak per palet di Master_Produk.csv.",
-        }
-
-    if qty_dus_sortir > tgt_d:
-        return {"valid": False, "error": f"Jumlah Oke Sortir ({qty_dus_sortir}) melebihi sisa Order Kirim ({tgt_d})!"}
-
-    return {
-        "valid": True,
-        "sisa_p": tgt_p,
-        "sisa_d": tgt_d - qty_dus_sortir,
-        "sisa_pcs": max(0, tgt_pcs_col),
-        "sortir_pcs": 0,
-    }
-
-
-def terapkan_sisipkan_oke_sortir(
-    jk: str,
-    pn: str,
-    nm_produk: str,
-    target_crow: dict,
-    lot_sortir: str,
-    qty_dus_sortir: int,
-    pic_stamp: str,
-    all_lot_fifo: list,
-    lot_pool_map: dict,
-) -> list:
-    """
-    Memotong `qty_pallet`, `qty_pecahan`, `qty_pcs` pada baris customer di `jadwal_pengiriman`
-    dan menyematkan tag `[OKE SORTIR: X dus/sak | Lot: Y]` di kolom `catatan` agar dibaca `LTOut2`.
-    """
-    snap_jadwal = [copy.deepcopy(target_crow)]
-    calc = hitung_pemotongan_oke_sortir(pn, target_crow, qty_dus_sortir)
-    if not calc["valid"]:
-        raise ValueError(calc["error"])
-
-    sat_lbl = get_satuan_kemasan(pn)
-    lot_clean = clean_str(lot_sortir)
-    tag_baru = f"[OKE SORTIR: {qty_dus_sortir} {sat_lbl} | Lot: {lot_clean}]"
-    cat_lama = clean_str(target_crow.get("Catatan"))
-    cat_baru = f"{cat_lama} | {tag_baru}".strip(" |")
-
-    crow_updated = copy.deepcopy(target_crow)
-    crow_updated["Qty_Pallet"] = calc["sisa_p"]
-    crow_updated["Qty_Pecahan"] = calc["sisa_d"]
-    crow_updated["Qty_Pcs"] = calc["sisa_pcs"]
-    crow_updated["Catatan"] = cat_baru
-
-    cov_baru = hitung_cakupan_customer(crow_updated, lot_pool_map, all_lot_fifo)
-    new_status = cov_baru["status_live"]
-
-    j_id = target_crow.get("id")
-    update_jadwal_pengiriman_fields(j_id, {
-        "qty_pallet": calc["sisa_p"],
-        "qty_pecahan": calc["sisa_d"],
-        "qty_pcs": calc["sisa_pcs"],
-        "catatan": cat_baru,
-        "status": new_status,
-    })
-
-    tp_name = clean_str(target_crow.get("Target Penerima"))
-    det_log = (
-        f"Customer: {tp_name} ({jk}) | Sisipkan {qty_dus_sortir} {sat_lbl} (Lot: {lot_clean}) -> "
-        f"Sisa Order Rak: {format_qty_ringkas(calc['sisa_p'], calc['sisa_d'], sat_lbl, calc['sisa_pcs'])}"
-    )
-    catat_log_mutasi(
-        "SISIPKAN OKE SORTIR (QC)",
-        "OKE-SORTIR",
-        "0",
-        nm_produk,
-        pn,
-        lot_clean,
-        0,
-        qty_dus_sortir,
-        0,
-        keterangan=det_log,
-        tujuan_kategori=f"OKE SORTIR: {tp_name}",
-        detail_sistem=det_log,
-        total_pcs=calc["sortir_pcs"],
-        operator_name=pic_stamp,
-    )
-    return snap_jadwal
-
-
 # ==========================================================
 # 6. GERBANG LOGIN 3 PIC RQC (PIN 4 DIGIT DARI TOML STREAMLIT)
 # ==========================================================
@@ -1572,7 +1462,7 @@ if st.session_state['rqc_slide'] == 1:
                 sortir_tags = extract_oke_sortir_tags(r['Catatan'])
                 sortir_html = ""
                 if sortir_tags:
-                    sortir_html = f"<br><span class='rqc-sortir-tag'>✨ {' • '.join(sortir_tags)}</span>"
+                    sortir_html = f"<br><span class='rqc-sortir-tag'>📦 Luar Rak (PPIC): {' • '.join(sortir_tags)}</span>"
                 lot_info = f" • Lot: <code>{r['Approved_Lots']}</code>" if r['Approved_Lots'] != "-" else ""
                 cust_lines_html.append(
                     f"<div class='rqc-cust-row {row_cls}'>"
@@ -1595,7 +1485,7 @@ if st.session_state['rqc_slide'] == 1:
                 st.rerun()
 
 # ==========================================================
-# SLIDE 2: PEMERIKSAAN LOT STRICT FIFO, OKE SORTIR & VENN CUSTOMER
+# SLIDE 2: PEMERIKSAAN LOT STRICT FIFO & VENN CUSTOMER
 # ==========================================================
 else:
     sel_jk = st.session_state.get('selected_jk', '')
@@ -1643,7 +1533,7 @@ else:
             skip_lots_txt = ", ".join(sorted(cov_c["skipped_lot_names"])) if cov_c["skipped_lot_names"] else ""
 
             sortir_tags = extract_oke_sortir_tags(crow.get("Catatan"))
-            sortir_badge = f"<br><span class='rqc-sortir-tag'>✨ {' • '.join(sortir_tags)}</span>" if sortir_tags else ""
+            sortir_badge = f"<br><span class='rqc-sortir-tag'>📦 Luar Rak (PPIC): {' • '.join(sortir_tags)}</span>" if sortir_tags else ""
             skip_line = f"<br>Skip Lot: <code>{skip_lots_txt}</code>" if skip_lots_txt else ""
 
             cust_cards_html.append(
@@ -1657,103 +1547,7 @@ else:
         st.markdown("".join(cust_cards_html), unsafe_allow_html=True)
 
     # ----------------------------------------------------------
-    # BAGIAN B: SISIPKAN STOK OKE SORTIR (POTONG ORDER DARI RAK)
-    # ----------------------------------------------------------
-    chk_sortir = st.checkbox(
-        "☑️ Sisipkan Stok Oke Sortir (Kurangi Tarikan dari Rak)",
-        value=False,
-        key=f"chk_oke_sortir_{sel_jk}_{sel_pn}"
-    )
-
-    if chk_sortir:
-        with st.container(border=True):
-            st.markdown("**✨ Input Stok Lulus Area Oke Sortir**")
-            st.caption(
-                f"Item: **{nm_item}** (`{sel_pn}`) — jumlah yang diinput otomatis memotong **Order Kirim** "
-                f"customer dari rak utama dan menandai jadwal untuk `LTOut2`."
-            )
-
-            if len(all_customer_names) == 1:
-                pilih_cust_sortir = all_customer_names[0]
-                st.info(f"Customer Tujuan: **{pilih_cust_sortir}**")
-            elif len(all_customer_names) <= 6:
-                pilih_cust_sortir = mobile_pills_single(
-                    "Pilih Customer Tujuan:",
-                    options=all_customer_names,
-                    default=all_customer_names[0],
-                    key=f"pill_sortir_cust_{sel_jk}_{sel_pn}"
-                )
-            else:
-                pilih_cust_sortir = st.selectbox(
-                    "Pilih Customer Tujuan:",
-                    options=all_customer_names,
-                    key=f"sel_sortir_cust_{sel_jk}_{sel_pn}"
-                )
-
-            lot_oke_sortir = st.text_input(
-                "No. Lot Oke Sortir (Wajib diisi):",
-                placeholder="Contoh: 1051226",
-                key=f"in_lot_sortir_{sel_jk}_{sel_pn}"
-            )
-
-            qty_dus_sortir = st.number_input(
-                f"Jumlah dari Oke Sortir ({sat_item.title()}):",
-                min_value=1,
-                step=1,
-                value=1,
-                key=f"in_qty_sortir_{sel_jk}_{sel_pn}"
-            )
-
-            if pilih_cust_sortir and pilih_cust_sortir in cust_row_by_name:
-                target_crow_prev = cust_row_by_name[pilih_cust_sortir]
-                calc_prev = hitung_pemotongan_oke_sortir(sel_pn, target_crow_prev, safe_int(qty_dus_sortir, 1))
-                if calc_prev["valid"]:
-                    st.caption(
-                        f"📉 Sisa Order Kirim dari Rak untuk **{pilih_cust_sortir}** setelah dipotong: "
-                        f"**{format_qty_ringkas(calc_prev['sisa_p'], calc_prev['sisa_d'], sat_item, calc_prev['sisa_pcs'])}**"
-                    )
-                else:
-                    st.warning(f"⚠️ {calc_prev['error']}")
-
-            if st.button(
-                "➕ Submit Sisipkan Oke Sortir",
-                type="primary",
-                use_container_width=True,
-                key=f"btn_submit_sortir_{sel_jk}_{sel_pn}"
-            ):
-                if not pilih_cust_sortir or pilih_cust_sortir not in cust_row_by_name:
-                    st.error("⚠️ Pilih customer tujuan terlebih dahulu.")
-                elif not clean_str(lot_oke_sortir):
-                    st.error("⚠️ No. Lot Oke Sortir wajib diisi agar detail barang tercatat!")
-                else:
-                    try:
-                        snap_j_sortir = terapkan_sisipkan_oke_sortir(
-                            jk=sel_jk,
-                            pn=sel_pn,
-                            nm_produk=nm_item,
-                            target_crow=cust_row_by_name[pilih_cust_sortir],
-                            lot_sortir=lot_oke_sortir,
-                            qty_dus_sortir=safe_int(qty_dus_sortir, 1),
-                            pic_stamp=pic_audit_stamp,
-                            all_lot_fifo=all_lot_fifo,
-                            lot_pool_map=lot_pool_map,
-                        )
-                        clear_rqc_caches()
-                        st.session_state.update({
-                            'undo_rak_dict': {},
-                            'undo_jadwal_rows': snap_j_sortir,
-                            'action_msg': (
-                                f"Sisipkan Oke Sortir {safe_int(qty_dus_sortir, 1)} {sat_item} "
-                                f"(Lot {clean_str(lot_oke_sortir)}) untuk {pilih_cust_sortir}."
-                            ),
-                            'action_status': 'DONE',
-                        })
-                        st.rerun()
-                    except Exception as e:
-                        st.error(f"❌ Gagal menyisipkan Oke Sortir: {e}")
-
-    # ----------------------------------------------------------
-    # BAGIAN C: SEMUA LOT BEBAS DI RAK (URUTAN STRICT FIFO)
+    # BAGIAN B: SEMUA LOT BEBAS DI RAK (URUTAN STRICT FIFO)
     # ----------------------------------------------------------
     free_total_p = sum(x["Stok Palet"] for x in all_lot_fifo)
     free_total_d = sum(x["Stok Pecahan"] for x in all_lot_fifo)
