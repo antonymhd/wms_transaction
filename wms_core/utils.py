@@ -2,12 +2,14 @@
 import html
 import math
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 import pandas as pd
 import requests
 import streamlit as st
 
 from .config import WIB_TZ
+
+TAG_CAMPUR_2_LOT_RE = re.compile(r"\[CAMPUR\s*2\s*LOT\s*:\s*([^\]]+)\]", re.IGNORECASE)
 
 
 # ==========================================================
@@ -96,8 +98,21 @@ def format_keterangan(pecahan: int, eceran: int = 0, satuan: str = "qty") -> str
     return " | ".join(parts) if parts else "Utuh"
 
 
-def parse_fifo_key(lot_str) -> str:
-    s = str(lot_str).strip()
+def split_lot_numbers(lot_str) -> list[str]:
+    """Memecah string Lot tunggal maupun gabungan (contoh: '1A3101226 + 1A1111226') menjadi list bersih."""
+    s = clean_str(lot_str)
+    if not s or s == "-":
+        return []
+    hasil = []
+    for part in s.split("+"):
+        p_clean = part.strip()
+        if p_clean and p_clean not in hasil:
+            hasil.append(p_clean)
+    return hasil
+
+
+def _parse_single_lot_key(single_lot: str) -> str:
+    s = str(single_lot or "").strip()
     m_shift = re.search(r"([123])(\d{2})(\d{2})(\d{2})$", s)
     if m_shift:
         sh, dd, mm, yy = m_shift.groups()
@@ -109,17 +124,184 @@ def parse_fifo_key(lot_str) -> str:
     return "9999999"
 
 
+def parse_fifo_key(lot_str) -> str:
+    """Mengambil kunci urutan FIFO paling tua dari seluruh Lot penyusun palet (mendukung gabungan '+')."""
+    parts = split_lot_numbers(lot_str)
+    if not parts:
+        return "9999999"
+    keys = [_parse_single_lot_key(p) for p in parts]
+    return min(keys) if keys else "9999999"
+
+
 def parse_lifo_rank(lot_str) -> int:
-    s = str(lot_str).strip()
-    m_shift = re.search(r"([123])(\d{2})(\d{2})(\d{2})$", s)
-    if m_shift:
-        sh, dd, mm, yy = m_shift.groups()
-        return int(f"{yy}{mm}{dd}{sh}")
-    m_date = re.search(r"(\d{2})(\d{2})(\d{2})$", s)
-    if m_date:
-        dd, mm, yy = m_date.groups()
-        return int(f"{yy}{mm}{dd}0")
-    return 0
+    """Mengambil peringkat LIFO paling baru dari seluruh Lot penyusun palet (mendukung gabungan '+')."""
+    parts = split_lot_numbers(lot_str)
+    if not parts:
+        return 0
+    ranks = []
+    for p in parts:
+        key = _parse_single_lot_key(p)
+        if key != "9999999" and key.isdigit():
+            ranks.append(int(key))
+    return max(ranks) if ranks else 0
+
+
+def parse_lot_date(lot_str) -> tuple[datetime, int]:
+    """
+    Mengembalikan (datetime_produksi, shift_int) dari Lot paling tua di dalam palet.
+    Jika format tanggal tidak terbaca, mengembalikan (datetime(2099, 12, 31), 9).
+    """
+    fifo_key = parse_fifo_key(lot_str)
+    if len(fifo_key) == 7 and fifo_key != "9999999" and fifo_key.isdigit():
+        yy = int(fifo_key[0:2])
+        mm = int(fifo_key[2:4])
+        dd = int(fifo_key[4:6])
+        sh = int(fifo_key[6:7])
+        try:
+            return datetime(2000 + yy, mm, dd), sh
+        except ValueError:
+            pass
+    return datetime(2099, 12, 31), 9
+
+
+def tebak_lot_shift_sebelumnya(lot_sekarang: str) -> str:
+    """
+    Menebak nomor Lot shift sebelumnya dari 7 karakter terakhir [Shift][DDMMYY]:
+    - Shift 2 atau 3 -> shift dikurangi 1 pada tanggal yang sama.
+    - Shift 1 -> menjadi shift 3 pada tanggal kalender sebelumnya (lintas bulan/tahun).
+    """
+    s = clean_str(lot_sekarang).upper()
+    m = re.match(r"^(.*?)([123])(\d{2})(\d{2})(\d{2})$", s)
+    if not m:
+        return ""
+    prefix, sh_str, dd_str, mm_str, yy_str = m.groups()
+    sh = int(sh_str)
+    try:
+        tgl = datetime(2000 + int(yy_str), int(mm_str), int(dd_str))
+    except ValueError:
+        return ""
+
+    if sh in (2, 3):
+        prev_sh = sh - 1
+        prev_tgl = tgl
+    else:
+        prev_sh = 3
+        prev_tgl = tgl - timedelta(days=1)
+
+    return f"{prefix}{prev_sh}{prev_tgl.strftime('%d%m%y')}"
+
+
+def format_tag_campur_2_lot(lot_lama: str, qty_lama: int, lot_baru: str, qty_baru: int) -> str:
+    return (
+        f"[CAMPUR 2 LOT: {clean_str(lot_lama)}={_safe_int_val(qty_lama)} "
+        f"| {clean_str(lot_baru)}={_safe_int_val(qty_baru)}]"
+    )
+
+
+def parse_tag_campur_2_lot(catatan_str) -> list[tuple[str, int]]:
+    """Membaca rincian [(lot_lama, qty_lama), (lot_baru, qty_baru)] dari tag [CAMPUR 2 LOT: ...]."""
+    s = str(catatan_str or "")
+    m = TAG_CAMPUR_2_LOT_RE.search(s)
+    if not m:
+        return []
+    hasil = []
+    for seg in m.group(1).split("|"):
+        seg = seg.strip()
+        if "=" in seg:
+            lot_part, qty_part = seg.rsplit("=", 1)
+            lot_clean = clean_str(lot_part)
+            qty_val = _safe_int_val(qty_part, 0)
+            if lot_clean:
+                hasil.append((lot_clean, qty_val))
+    return hasil
+
+
+def strip_tag_campur_2_lot(catatan_str) -> str:
+    """Menghapus tag [CAMPUR 2 LOT: ...] dari catatan sambil mempertahankan catatan lainnya."""
+    s = TAG_CAMPUR_2_LOT_RE.sub("", str(catatan_str or ""))
+    s = re.sub(r"\s*\|\s*", " | ", s).strip(" |")
+    return s
+
+
+def potong_stok_palet_campur(
+    lot_str: str,
+    catatan_str: str,
+    qty_ambil: int,
+    satuan: str = "Dus",
+    eceran_sisa: int = 0,
+    kapasitas_palet: int = 0,
+) -> dict:
+    """
+    Memotong porsi Lot Shift Sebelumnya terlebih dahulu pada palet gabungan 2 lot.
+    Jika porsi Lot lama habis dan tinggal Lot baru, lot_number otomatis berubah menjadi
+    LOT_BARU tunggal dan tag [CAMPUR 2 LOT: ...] dibersihkan.
+    """
+    komposisi = parse_tag_campur_2_lot(catatan_str)
+    cat_dasar = strip_tag_campur_2_lot(catatan_str)
+
+    if len(komposisi) < 2:
+        return {
+            "is_campur": False,
+            "depleted": False,
+            "lot_number": clean_str(lot_str),
+            "catatan": clean_str(catatan_str),
+            "keterangan": "",
+            "sisa_total_unit": 0,
+            "komposisi_sisa": komposisi,
+        }
+
+    (lot_lama, qty_lama), (lot_baru, qty_baru) = komposisi[0], komposisi[1]
+    sisa_ambil = max(0, _safe_int_val(qty_ambil, 0))
+
+    potong_lama = min(qty_lama, sisa_ambil)
+    qty_lama_sisa = qty_lama - potong_lama
+    sisa_ambil -= potong_lama
+
+    potong_baru = min(qty_baru, sisa_ambil)
+    qty_baru_sisa = qty_baru - potong_baru
+
+    sisa_total = qty_lama_sisa + qty_baru_sisa
+    ec_sisa = max(0, _safe_int_val(eceran_sisa, 0))
+
+    if sisa_total <= 0 and ec_sisa <= 0:
+        return {
+            "is_campur": True,
+            "depleted": True,
+            "lot_number": "",
+            "catatan": cat_dasar,
+            "keterangan": "",
+            "sisa_total_unit": 0,
+            "komposisi_sisa": [],
+        }
+
+    if qty_lama_sisa > 0 and qty_baru_sisa > 0:
+        lot_final = f"{lot_lama} + {lot_baru}"
+        tag_baru = format_tag_campur_2_lot(lot_lama, qty_lama_sisa, lot_baru, qty_baru_sisa)
+        cat_final = f"{tag_baru} | {cat_dasar}".strip(" |") if cat_dasar else tag_baru
+        komp_sisa = [(lot_lama, qty_lama_sisa), (lot_baru, qty_baru_sisa)]
+    elif qty_baru_sisa > 0:
+        lot_final = lot_baru
+        cat_final = cat_dasar
+        komp_sisa = [(lot_baru, qty_baru_sisa)]
+    else:
+        lot_final = lot_lama
+        cat_final = cat_dasar
+        komp_sisa = [(lot_lama, qty_lama_sisa)]
+
+    if kapasitas_palet > 0 and sisa_total >= kapasitas_palet and ec_sisa == 0:
+        ket_final = "Utuh"
+    else:
+        ket_final = format_keterangan(sisa_total, ec_sisa, satuan=satuan)
+
+    return {
+        "is_campur": True,
+        "depleted": False,
+        "lot_number": lot_final,
+        "catatan": cat_final,
+        "keterangan": ket_final,
+        "sisa_total_unit": sisa_total,
+        "komposisi_sisa": komp_sisa,
+    }
 
 
 def parse_tgl_kirim_sort(tgl_str) -> datetime:
@@ -189,6 +371,8 @@ def get_satuan_kemasan(part_num) -> str:
         return "Sak"
     if p.endswith("A"):
         return "Nictainer"
+    if p.endswith(("B", "D", "G")):
+        return "Dus"
     return "Dus"
 
 
@@ -224,12 +408,43 @@ def get_master_konversi(df_master: pd.DataFrame, part_num: str) -> tuple[int, in
         return 0, 0
 
     m_row = sub.iloc[0]
-    isi_pallet = _safe_int_val(m_row.get("Total_Pcs_Pallet", m_row.get("Isi 1 Pallet (pcs)", 0)), 0)
+    isi_pallet = _safe_int_val(
+        m_row.get(
+            "Total_Pcs_Pallet",
+            m_row.get("Isi 1 Pallet (pcs)", m_row.get("Isi 1 Pallet (Pcs)", 0)),
+        ),
+        0,
+    )
     if pn.endswith("C"):
-        pcs_per_satuan = _safe_int_val(m_row.get("Pcs_Per_Sac", m_row.get("Sac / Pallet", 0)), 0)
+        pcs_per_satuan = _safe_int_val(
+            m_row.get(
+                "Pcs_Per_Sac",
+                m_row.get("Box atau Sac / Pallet", m_row.get("Sac / Pallet", 0)),
+            ),
+            0,
+        )
     else:
-        pcs_per_satuan = _safe_int_val(m_row.get("Pcs_Per_Box", m_row.get("Box / Pallet", 0)), 0)
+        pcs_per_satuan = _safe_int_val(
+            m_row.get(
+                "Pcs_Per_Box",
+                m_row.get("Box atau Sac / Pallet", m_row.get("Box / Pallet", 0)),
+            ),
+            0,
+        )
     return isi_pallet, pcs_per_satuan
+
+
+def get_kapasitas_palet_master(df_master: pd.DataFrame, part_num: str) -> tuple[int, int, int]:
+    """
+    Menghitung jumlah maksimal dus/sak dalam 1 palet utuh dari Master_Produk.csv:
+    rumus: Isi 1 Pallet (pcs) // Box atau Sac / Pallet.
+    Mengembalikan (kapasitas_unit_per_palet, isi_1_pallet_pcs, pcs_per_box_atau_sac).
+    """
+    isi_pallet, pcs_per_satuan = get_master_konversi(df_master, part_num)
+    if isi_pallet > 0 and pcs_per_satuan > 0:
+        kapasitas_unit = isi_pallet // pcs_per_satuan
+        return int(kapasitas_unit), int(isi_pallet), int(pcs_per_satuan)
+    return 0, int(isi_pallet), int(pcs_per_satuan)
 
 
 def hitung_kebutuhan_palet_dus(kebutuhan_pcs: int, isi_pallet: int, pcs_per_satuan: int) -> dict:
