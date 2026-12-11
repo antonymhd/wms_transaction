@@ -102,7 +102,7 @@ def get_max_slot(kolom_id: str, baris_num: int, records_baris: list, extra_part:
     if str(extra_part).strip():
         valid_parts.append(str(extra_part).strip().upper())
 
-    is_all_box = bool(valid_parts) and all(pn.endswith(("D", "G")) for pn in valid_parts)
+    is_all_box = bool(valid_parts) and all(pn.endswith(("B", "D", "G")) for pn in valid_parts)
     return max_dus if is_all_box else max_sac
 
 
