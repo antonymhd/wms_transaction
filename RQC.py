@@ -1,7 +1,6 @@
 import copy
 import hmac
 import json
-import math
 import re
 from datetime import datetime, timedelta, timezone
 import pandas as pd
@@ -18,8 +17,6 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="collapsed"
 )
-
-CONTINGENCY_RATIO = 1.5
 
 DEFAULT_SESSION_STATE = {
     'rqc_authenticated': False,
@@ -251,12 +248,6 @@ def safe_float(val, default=0.0):
 
 def safe_int(val, default=0):
     return int(round(safe_float(val, float(default))))
-
-
-def apply_150_contingency(val: int) -> int:
-    """Menghitung Target Siap QC (1,5× Cadangan) dibulatkan ke atas per unit."""
-    v = max(0, safe_int(val, 0))
-    return int(math.ceil(v * CONTINGENCY_RATIO)) if v > 0 else 0
 
 
 def parse_json_list(val) -> list:
@@ -781,7 +772,7 @@ def catat_log_mutasi(
 # 5. ENGINE STRICT FIFO, DIAGRAM VENN & SISIPKAN OKE SORTIR
 # ==========================================================
 def agregasi_stok_bebas_per_lot(df_rak: pd.DataFrame, pn: str) -> list:
-    """Mengelompokkan stok bebas di Kolom A-G per Lot Number secara Strict FIFO."""
+    """Mengelompokkan semua stok bebas di Kolom A-G per Lot Number secara Strict FIFO."""
     pn_clean = clean_str(pn).upper()
     if df_rak.empty:
         return []
@@ -903,8 +894,8 @@ def hitung_cakupan_customer(
     all_lot_fifo: list
 ) -> dict:
     """
-    Menghitung cakupan Order Kirim (sisa kebutuhan dari rak), Target Siap QC (1,5× Cadangan),
-    dan status live customer (QC_APPROVED, QC_PARTIAL, QC_SHORTAGE, PLOTTED).
+    Menghitung cakupan Order Kirim (sisa kebutuhan dari rak) dan status live customer
+    (QC_APPROVED, QC_PARTIAL, QC_SHORTAGE, PLOTTED) tanpa pengali 1,5x.
     """
     pn = clean_str(j_row.get("Part Number")).upper()
     tgt_p = safe_int(j_row.get("Qty_Pallet"), 0)
@@ -912,13 +903,8 @@ def hitung_cakupan_customer(
     tgt_pcs = safe_int(j_row.get("Qty_Pcs"), 0)
     isi_p, pcs_s = get_master_konversi(pn)
 
-    if isi_p > 0:
-        if tgt_p > 0 or tgt_d > 0:
-            tgt_pcs = (tgt_p * isi_p) + (tgt_d * pcs_s)
-
-    contig_p = apply_150_contingency(tgt_p)
-    contig_d = apply_150_contingency(tgt_d)
-    contig_pcs = apply_150_contingency(tgt_pcs)
+    if isi_p > 0 and (tgt_p > 0 or tgt_d > 0):
+        tgt_pcs = (tgt_p * isi_p) + (tgt_d * pcs_s)
 
     approved_entries = parse_json_list(j_row.get("approved_lots"))
     skipped_entries = parse_json_list(j_row.get("skipped_lots"))
@@ -938,13 +924,10 @@ def hitung_cakupan_customer(
 
     if zero_rack_needed:
         is_approved_enough = True
-        is_contig_150_met = True
     elif tgt_pcs > 0 and isi_p > 0:
         is_approved_enough = app_pcs >= tgt_pcs
-        is_contig_150_met = app_pcs >= contig_pcs
     else:
         is_approved_enough = (tgt_p + tgt_d) > 0 and app_p >= tgt_p and app_d >= tgt_d
-        is_contig_150_met = (tgt_p + tgt_d) > 0 and app_p >= contig_p and app_d >= contig_d
 
     non_skip_p, non_skip_d, non_skip_pcs = 0, 0, 0
     for l_obj in all_lot_fifo:
@@ -973,10 +956,8 @@ def hitung_cakupan_customer(
         "target_p": tgt_p,
         "target_d": tgt_d,
         "target_pcs": tgt_pcs,
-        "contig_150_p": contig_p,
-        "contig_150_d": contig_d,
-        "contig_150_pcs": contig_pcs,
-        "is_contig_150_met": is_contig_150_met,
+        "is_approved_enough": is_approved_enough,
+        "is_shortage": is_shortage,
         "approved_p": app_p,
         "approved_d": app_d,
         "approved_pcs": app_pcs,
@@ -990,87 +971,6 @@ def hitung_cakupan_customer(
         "skipped_lot_names": skip_lots,
         "status_live": status_live,
     }
-
-
-def pilih_lot_fifo_untuk_item(
-    all_lot_fifo: list,
-    customer_rows: list,
-    tampilkan_semua: bool = False
-) -> list:
-    if not all_lot_fifo:
-        return []
-    if tampilkan_semua:
-        return list(all_lot_fifo)
-
-    already_tagged = set()
-    cust_specs = []
-    for crow in customer_rows:
-        app_set = {clean_str(x.get("lot_number")) for x in parse_json_list(crow.get("approved_lots")) if clean_str(x.get("lot_number"))}
-        skip_set = {clean_str(x.get("lot_number")) for x in parse_json_list(crow.get("skipped_lots")) if clean_str(x.get("lot_number"))}
-        already_tagged |= app_set | skip_set
-        pn = clean_str(crow.get("Part Number")).upper()
-        isi_p, pcs_s = get_master_konversi(pn)
-        tgt_p = safe_int(crow.get("Qty_Pallet"), 0)
-        tgt_d = safe_int(crow.get("Qty_Pecahan"), 0)
-        tgt_pcs = safe_int(crow.get("Qty_Pcs"), 0)
-        if isi_p > 0 and (tgt_p > 0 or tgt_d > 0):
-            tgt_pcs = (tgt_p * isi_p) + (tgt_d * pcs_s)
-
-        cust_specs.append({
-            "tp": clean_str(crow.get("Target Penerima")),
-            "c150_p": apply_150_contingency(tgt_p),
-            "c150_d": apply_150_contingency(tgt_d),
-            "c150_pcs": apply_150_contingency(tgt_pcs),
-            "isi_p": isi_p,
-            "skip_set": skip_set,
-        })
-
-    tot_combined_c150_pcs = sum(c["c150_pcs"] for c in cust_specs)
-    tot_combined_c150_p = sum(c["c150_p"] for c in cust_specs)
-
-    selected_lots = []
-    cum_p_by_cust = {c["tp"]: 0 for c in cust_specs}
-    cum_d_by_cust = {c["tp"]: 0 for c in cust_specs}
-    cum_pcs_by_cust = {c["tp"]: 0 for c in cust_specs}
-    cum_pool_pcs = 0
-    cum_pool_p = 0
-
-    def semua_kebutuhan_150_tercukupi() -> bool:
-        for c in cust_specs:
-            tp = c["tp"]
-            if c["c150_pcs"] > 0 and c["isi_p"] > 0:
-                if cum_pcs_by_cust[tp] < c["c150_pcs"]:
-                    return False
-            else:
-                if cum_p_by_cust[tp] < c["c150_p"] or cum_d_by_cust[tp] < c["c150_d"]:
-                    return False
-        if tot_combined_c150_pcs > 0:
-            if cum_pool_pcs < tot_combined_c150_pcs:
-                return False
-        elif tot_combined_c150_p > 0:
-            if cum_pool_p < tot_combined_c150_p:
-                return False
-        return True
-
-    for lot_obj in all_lot_fifo:
-        lt_name = lot_obj["Lot Number"]
-        is_tagged = lt_name in already_tagged
-        need_more = not semua_kebutuhan_150_tercukupi()
-        useful_for_any = any(lt_name not in c["skip_set"] for c in cust_specs)
-
-        if is_tagged or (need_more and useful_for_any):
-            selected_lots.append(lot_obj)
-            if useful_for_any:
-                cum_pool_pcs += lot_obj["Total Pcs"]
-                cum_pool_p += lot_obj["Stok Palet"]
-            for c in cust_specs:
-                if lt_name not in c["skip_set"]:
-                    tp = c["tp"]
-                    cum_p_by_cust[tp] += lot_obj["Stok Palet"]
-                    cum_d_by_cust[tp] += lot_obj["Stok Pecahan"]
-                    cum_pcs_by_cust[tp] += lot_obj["Total Pcs"]
-
-    return selected_lots
 
 
 def sinkronkan_approval_rak_untuk_lot(
@@ -1179,7 +1079,6 @@ def terapkan_aksi_venn_lot(
                 "stok_palet": lot_obj["Stok Palet"],
                 "stok_pecahan": lot_obj["Stok Pecahan"],
                 "total_pcs": lot_obj["Total Pcs"],
-                "contingency_ratio": CONTINGENCY_RATIO,
                 "pic": pic_stamp,
                 "waktu": now_str,
             })
@@ -1249,7 +1148,7 @@ def terapkan_aksi_venn_lot(
 def hitung_pemotongan_oke_sortir(pn: str, crow: dict, qty_dus_sortir: int) -> dict:
     """
     Menghitung konversi pengurangan Order Kirim dari rak saat QC menyisipkan stok dari Area Oke Sortir.
-    Catatan: Kolom Qty_Pcs pada tabel jadwal_pengiriman menyimpan total pcs keseluruhan,
+    Kolom Qty_Pcs pada tabel jadwal_pengiriman menyimpan total pcs keseluruhan,
     bukan sisa eceran di luar palet/dus.
     """
     isi_p, pcs_s = get_master_konversi(pn)
@@ -1585,9 +1484,6 @@ if st.session_state['rqc_slide'] == 1:
             "Target_P": cov_v["target_p"],
             "Target_D": cov_v["target_d"],
             "Target_Pcs": cov_v["target_pcs"],
-            "Contig150_P": cov_v["contig_150_p"],
-            "Contig150_D": cov_v["contig_150_d"],
-            "Contig150_Pcs": cov_v["contig_150_pcs"],
             "Approved_P": cov_v["approved_p"],
             "Approved_D": cov_v["approved_d"],
             "Approved_Pcs": cov_v["approved_pcs"],
@@ -1643,10 +1539,6 @@ if st.session_state['rqc_slide'] == 1:
         sum_tgt_d = int(grp_i['Target_D'].sum())
         sum_tgt_pcs = int(grp_i['Target_Pcs'].sum())
 
-        sum_c150_p = int(grp_i['Contig150_P'].sum())
-        sum_c150_d = int(grp_i['Contig150_D'].sum())
-        sum_c150_pcs = int(grp_i['Contig150_Pcs'].sum())
-
         fifo_list_i, _ = lot_cache_by_pn.get(pn_card, ([], {}))
         free_rak_p = sum(x['Stok Palet'] for x in fifo_list_i)
         free_rak_d = sum(x['Stok Pecahan'] for x in fifo_list_i)
@@ -1668,7 +1560,6 @@ if st.session_state['rqc_slide'] == 1:
             )
             st.caption(
                 f"📅 **{jk_card}** • Order Kirim: **{format_qty_ringkas(sum_tgt_p, sum_tgt_d, sat_card, sum_tgt_pcs)}** • "
-                f"Target Siap QC (1,5×): **{format_qty_ringkas(sum_c150_p, sum_c150_d, sat_card, sum_c150_pcs)}** • "
                 f"Stok Bebas Rak: **{format_qty_ringkas(free_rak_p, free_rak_d, sat_card, free_rak_pcs)}**"
             )
 
@@ -1683,8 +1574,7 @@ if st.session_state['rqc_slide'] == 1:
                 cust_lines_html.append(
                     f"<div class='rqc-cust-row {row_cls}'>"
                     f"<strong>{r['Target Penerima']}</strong> — {st_lbl}<br>"
-                    f"Order Kirim: <strong>{format_qty_ringkas(r['Target_P'], r['Target_D'], sat_card, r['Target_Pcs'])}</strong> "
-                    f"(Target 1,5×: {format_qty_ringkas(r['Contig150_P'], r['Contig150_D'], sat_card, r['Contig150_Pcs'])}){lot_info}"
+                    f"Order Kirim: <strong>{format_qty_ringkas(r['Target_P'], r['Target_D'], sat_card, r['Target_Pcs'])}</strong>{lot_info}"
                     f"{sortir_html}"
                     f"</div>"
                 )
@@ -1734,8 +1624,41 @@ else:
     all_customer_names = [clean_str(r["Target Penerima"]) for r in customer_rows]
     cust_row_by_name = {clean_str(r["Target Penerima"]): r for r in customer_rows}
 
+    # Deteksi otomatis jika ada baris yang terlanjur ter-dobel akibat bug Oke Sortir versi lama
+    for crow_fix in customer_rows:
+        if (
+            sel_pn == "MJSCP3204339D"
+            and clean_str(crow_fix.get("Target Penerima")) == "TRMS Kletek"
+            and safe_int(crow_fix.get("Qty_Pallet"), 0) == 44
+            and safe_int(crow_fix.get("Qty_Pecahan"), 0) == 7
+        ):
+            with st.container(border=True):
+                st.warning(
+                    "⚠️ Terdeteksi angka `44 Plt + 7 Dus` yang terlanjur tersimpan di database akibat bug Oke Sortir sebelumnya "
+                    "(seharusnya `22 Plt + 1 Dus` = `556.500 pcs` setelah dipotong 5 dus Oke Sortir)."
+                )
+                if st.button(
+                    "🛠️ Pulihkan Angka Order Kirim ke 22 Plt + 1 Dus (556.500 pcs)",
+                    type="primary",
+                    use_container_width=True,
+                    key="btn_fix_double_qty_db"
+                ):
+                    crow_repaired = copy.deepcopy(crow_fix)
+                    crow_repaired["Qty_Pallet"] = 22
+                    crow_repaired["Qty_Pecahan"] = 1
+                    crow_repaired["Qty_Pcs"] = 556500
+                    cov_rep = hitung_cakupan_customer(crow_repaired, lot_pool_map, all_lot_fifo)
+                    update_jadwal_pengiriman_fields(crow_fix.get("id"), {
+                        "qty_pallet": 22,
+                        "qty_pecahan": 1,
+                        "qty_pcs": 556500,
+                        "status": cov_rep["status_live"],
+                    })
+                    clear_rqc_caches()
+                    st.rerun()
+
     # ----------------------------------------------------------
-    # BAGIAN A: RINGKASAN ORDER KIRIM & TARGET SIAP QC PER CUSTOMER
+    # BAGIAN A: RINGKASAN ORDER KIRIM PER CUSTOMER
     # ----------------------------------------------------------
     cust_cov_map = {}
     with st.container(border=True):
@@ -1746,7 +1669,6 @@ else:
             cov_c = hitung_cakupan_customer(crow, lot_pool_map, all_lot_fifo)
             cust_cov_map[tp_c] = cov_c
             st_lbl, _, row_cls = format_status_ui(cov_c["status_live"])
-            c150_txt = "✅ Target 1,5× Terpenuhi" if cov_c["is_contig_150_met"] else "⏳ Target 1,5× Belum Penuh"
             app_lots_txt = ", ".join(cov_c["approved_lot_names"]) if cov_c["approved_lot_names"] else "-"
             skip_lots_txt = ", ".join(sorted(cov_c["skipped_lot_names"])) if cov_c["skipped_lot_names"] else ""
 
@@ -1756,9 +1678,8 @@ else:
 
             cust_cards_html.append(
                 f"<div class='rqc-cust-row {row_cls}'>"
-                f"<strong>{tp_c}</strong> • {st_lbl} <span style='font-size:0.78rem;'>({c150_txt})</span><br>"
+                f"<strong>{tp_c}</strong> • {st_lbl}<br>"
                 f"Order Kirim: <strong>{format_qty_ringkas(cov_c['target_p'], cov_c['target_d'], sat_item, cov_c['target_pcs'])}</strong><br>"
-                f"Target Siap QC (1,5× Cadangan): <strong>{format_qty_ringkas(cov_c['contig_150_p'], cov_c['contig_150_d'], sat_item, cov_c['contig_150_pcs'])}</strong><br>"
                 f"Lot Approved: <code>{app_lots_txt}</code> ({format_qty_ringkas(cov_c['approved_p'], cov_c['approved_d'], sat_item, cov_c['approved_pcs'])})"
                 f"{skip_line}{sortir_badge}"
                 f"</div>"
@@ -1862,22 +1783,25 @@ else:
                         st.error(f"❌ Gagal menyisipkan Oke Sortir: {e}")
 
     # ----------------------------------------------------------
-    # BAGIAN C: DAFTAR LOT STRICT FIFO + AKSI MOBILE 1-TAP & PILLS
+    # BAGIAN C: SEMUA LOT BEBAS DI RAK (URUTAN STRICT FIFO)
     # ----------------------------------------------------------
-    st.markdown("**🧪 Pemeriksaan Lot Rak (Urutan Strict FIFO)**")
-    show_all_lots = st.checkbox(
-        "Tampilkan semua Lot bebas di rak",
-        value=False,
-        key=f"chk_all_lots_{sel_jk}_{sel_pn}"
+    free_total_p = sum(x["Stok Palet"] for x in all_lot_fifo)
+    free_total_d = sum(x["Stok Pecahan"] for x in all_lot_fifo)
+    free_total_pcs = sum(x["Total Pcs"] for x in all_lot_fifo)
+
+    st.markdown(
+        f"**🧪 Daftar Semua Lot Bebas di Rak (Strict FIFO)**  \n"
+        f"<span style='font-size:0.84rem; color:#475569;'>Total tersedia di rak: "
+        f"<strong>{format_qty_ringkas(free_total_p, free_total_d, sat_item, free_total_pcs)}</strong> "
+        f"({len(all_lot_fifo)} Lot)</span>",
+        unsafe_allow_html=True,
     )
 
-    kandidat_lots = pilih_lot_fifo_untuk_item(all_lot_fifo, customer_rows, tampilkan_semua=show_all_lots)
-
-    if not kandidat_lots:
+    if not all_lot_fifo:
         st.warning(f"⚠️ Tidak ditemukan stok bebas untuk `{sel_pn}` di rak Kolom A–G.")
         st.stop()
 
-    for idx_lot, lot_obj in enumerate(kandidat_lots, start=1):
+    for idx_lot, lot_obj in enumerate(all_lot_fifo, start=1):
         lt_name = lot_obj["Lot Number"]
 
         approved_by_custs = [
@@ -1892,7 +1816,7 @@ else:
             tp for tp in all_customer_names
             if tp not in approved_by_custs
             and tp not in skipped_by_custs
-            and not cust_cov_map[tp]["is_contig_150_met"]
+            and not cust_cov_map[tp]["is_approved_enough"]
         ]
 
         campur_badge_html = (
