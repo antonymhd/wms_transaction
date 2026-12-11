@@ -25,6 +25,7 @@ from .utils import (
     get_waktu_jkt,
     parse_qc_detail_label,
     set_kategori,
+    split_lot_numbers,
 )
 
 
@@ -205,9 +206,22 @@ def load_master_data() -> pd.DataFrame:
             c = re.sub(r"[^\d]", "", str(val))
             return int(c) if c else 0
 
-        df["Total_Pcs_Pallet"] = df["Isi 1 Pallet (pcs)"].apply(clean_num) if "Isi 1 Pallet (pcs)" in df.columns else 0
-        df["Pcs_Per_Box"] = df["Box / Pallet"].apply(clean_num) if "Box / Pallet" in df.columns else 0
-        df["Pcs_Per_Sac"] = df["Sac / Pallet"].apply(clean_num) if "Sac / Pallet" in df.columns else 0
+        col_isi = next(
+            (c for c in ("Isi 1 Pallet (pcs)", "Isi 1 Pallet (Pcs)", "Total_Pcs_Pallet") if c in df.columns),
+            None,
+        )
+        col_box = next(
+            (c for c in ("Box / Pallet", "Box atau Sac / Pallet", "Pcs_Per_Box") if c in df.columns),
+            None,
+        )
+        col_sac = next(
+            (c for c in ("Sac / Pallet", "Box atau Sac / Pallet", "Pcs_Per_Sac") if c in df.columns),
+            None,
+        )
+
+        df["Total_Pcs_Pallet"] = df[col_isi].apply(clean_num) if col_isi else 0
+        df["Pcs_Per_Box"] = df[col_box].apply(clean_num) if col_box else 0
+        df["Pcs_Per_Sac"] = df[col_sac].apply(clean_num) if col_sac else 0
         return df
     except Exception:
         return pd.DataFrame(
@@ -259,6 +273,53 @@ def make_qc_lot_key(part_num, lot_num) -> str:
     return f"{str(part_num).strip().upper()}_{str(lot_num).strip().upper()}"
 
 
+def _evaluasi_qc_gabungan(qc_map: dict, part_num: str, sub_lots: list[str]) -> dict:
+    """Mengevaluasi status QC gabungan untuk palet 2 lot (LOT_LAMA + LOT_BARU)."""
+    infos = []
+    for sl in sub_lots:
+        key = make_qc_lot_key(part_num, sl)
+        info = qc_map.get(key) or {"status": "PENDING", "qc_by": "-", "waktu": "-", "peruntukan": "", "catatan": ""}
+        infos.append((sl, info))
+
+    statuses = [clean_str(inf.get("status")).upper() or "PENDING" for _, inf in infos]
+    if any(st_val == "SKIPPED" for st_val in statuses):
+        skip_items = [(sl, inf) for sl, inf in infos if (clean_str(inf.get("status")).upper() == "SKIPPED")]
+        first_sl, first_inf = skip_items[0]
+        cat_gab = " | ".join(
+            f"{sl}: {clean_str(inf.get('catatan'))}"
+            for sl, inf in skip_items
+            if clean_str(inf.get("catatan"))
+        )
+        per_gab = " | ".join(
+            dict.fromkeys(clean_str(inf.get("peruntukan")) for _, inf in skip_items if clean_str(inf.get("peruntukan")))
+        )
+        return {
+            "status": "SKIPPED",
+            "qc_by": first_inf.get("qc_by", "-"),
+            "waktu": first_inf.get("waktu", "-"),
+            "peruntukan": per_gab,
+            "catatan": cat_gab or f"Lot {first_sl} SKIPPED",
+        }
+
+    if all(st_val == "APPROVED" for st_val in statuses):
+        last_inf = infos[-1][1]
+        per_gab = " | ".join(
+            dict.fromkeys(clean_str(inf.get("peruntukan")) for _, inf in infos if clean_str(inf.get("peruntukan")))
+        )
+        cat_gab = " | ".join(
+            dict.fromkeys(clean_str(inf.get("catatan")) for _, inf in infos if clean_str(inf.get("catatan")))
+        )
+        return {
+            "status": "APPROVED",
+            "qc_by": last_inf.get("qc_by", "-"),
+            "waktu": last_inf.get("waktu", "-"),
+            "peruntukan": per_gab,
+            "catatan": cat_gab,
+        }
+
+    return {"status": "PENDING", "qc_by": "-", "waktu": "-", "peruntukan": "", "catatan": ""}
+
+
 def get_status_qc_lot(qc_map: dict, part_num, lot_num, fallback_col_val: str = "") -> dict:
     fb = clean_str(fallback_col_val)
     if fb:
@@ -272,6 +333,10 @@ def get_status_qc_lot(qc_map: dict, part_num, lot_num, fallback_col_val: str = "
                 "catatan": parsed["catatan"],
             }
 
+    sub_lots = split_lot_numbers(lot_num)
+    if len(sub_lots) > 1:
+        return _evaluasi_qc_gabungan(qc_map, part_num, sub_lots)
+
     key = make_qc_lot_key(part_num, lot_num)
     info = qc_map.get(key)
     if info:
@@ -283,6 +348,18 @@ def get_status_qc_lot(qc_map: dict, part_num, lot_num, fallback_col_val: str = "
             "catatan": info.get("catatan", ""),
         }
     return {"status": "PENDING", "qc_by": "-", "waktu": "-", "peruntukan": "", "catatan": ""}
+
+
+def _build_qc_rak_label(status_baru: str, qc_by: str, waktu_str: str, peruntukan_clean: str, cat_clean: str) -> str:
+    if status_baru == "PENDING":
+        return ""
+    detail_parts = []
+    if peruntukan_clean:
+        detail_parts.append(f"Untuk: {peruntukan_clean}")
+    if cat_clean:
+        detail_parts.append(cat_clean)
+    detail_suffix = f" - {' | '.join(detail_parts)}" if detail_parts else ""
+    return f"{status_baru} ({qc_by} | {waktu_str[5:16]}){detail_suffix}"
 
 
 def _sync_qc_master_entry(
@@ -305,6 +382,7 @@ def _sync_qc_master_entry(
             "catatan": cat_clean,
         }
     _upsert_json_doc(DB_QC_APPROVAL, "status_lot", {"lots": lots_dict, "updated_at": waktu_str})
+    return lots_dict
 
 
 def simpan_approval_qc_lot(part_num, item_name, lot_num, status_baru, qc_by, catatan_qc: str = "", peruntukan_qc: str = ""):
@@ -314,39 +392,65 @@ def simpan_approval_qc_lot(part_num, item_name, lot_num, status_baru, qc_by, cat
     peruntukan_clean = clean_str(peruntukan_qc)
     waktu_str = get_waktu_jkt().strftime("%Y-%m-%d %H:%M:%S")
 
-    if status_baru == "PENDING":
-        label_kolom_rak = ""
-    else:
-        detail_parts = []
-        if peruntukan_clean:
-            detail_parts.append(f"Untuk: {peruntukan_clean}")
-        if cat_clean:
-            detail_parts.append(cat_clean)
-        detail_suffix = f" - {' | '.join(detail_parts)}" if detail_parts else ""
-        label_kolom_rak = f"{status_baru} ({qc_by} | {waktu_str[5:16]}){detail_suffix}"
+    label_kolom_rak = _build_qc_rak_label(status_baru, qc_by, waktu_str, peruntukan_clean, cat_clean)
+    lots_dict_terbaru = _sync_qc_master_entry(
+        part_clean, item_name, lot_clean, status_baru, qc_by, cat_clean, waktu_str, peruntukan_clean
+    )
 
-    _sync_qc_master_entry(part_clean, item_name, lot_clean, status_baru, qc_by, cat_clean, waktu_str, peruntukan_clean)
-
+    now_iso = datetime.now(timezone.utc).isoformat()
     res_match = (
         supabase.table(NAMA_DATABASE)
-        .select("kolom")
+        .select("id,kolom,lot_number")
         .eq("part_number", part_clean)
-        .ilike("lot_number", lot_clean)
+        .ilike("lot_number", f"%{lot_clean}%")
         .execute()
     )
-    kolom_terupdate = sorted(
-        list({clean_str(r.get("kolom")).upper() for r in (res_match.data or []) if clean_str(r.get("kolom"))})
-    )
 
-    if kolom_terupdate:
+    kolom_set = set()
+    exact_ids = []
+    mixed_updates = {}
+
+    for r in (res_match.data or []):
+        row_lot_raw = clean_str(r.get("lot_number"))
+        sub_lots = [sl.upper() for sl in split_lot_numbers(row_lot_raw)]
+        if lot_clean not in sub_lots:
+            continue
+
+        kol_r = clean_str(r.get("kolom")).upper()
+        if kol_r:
+            kolom_set.add(kol_r)
+
+        if len(sub_lots) == 1:
+            exact_ids.append(r["id"])
+        else:
+            eval_gab = _evaluasi_qc_gabungan(lots_dict_terbaru, part_clean, sub_lots)
+            lbl_gab = _build_qc_rak_label(
+                eval_gab["status"],
+                eval_gab.get("qc_by", qc_by),
+                waktu_str,
+                eval_gab.get("peruntukan", ""),
+                eval_gab.get("catatan", ""),
+            )
+            mixed_updates.setdefault(lbl_gab, []).append(r["id"])
+
+    for i in range(0, len(exact_ids), 500):
         (
             supabase.table(NAMA_DATABASE)
-            .update({"approval_qc": label_kolom_rak, "updated_at": datetime.now(timezone.utc).isoformat()})
-            .eq("part_number", part_clean)
-            .ilike("lot_number", lot_clean)
+            .update({"approval_qc": label_kolom_rak, "updated_at": now_iso})
+            .in_("id", exact_ids[i:i + 500])
             .execute()
         )
 
+    for lbl_gab, ids_gab in mixed_updates.items():
+        for i in range(0, len(ids_gab), 500):
+            (
+                supabase.table(NAMA_DATABASE)
+                .update({"approval_qc": lbl_gab, "updated_at": now_iso})
+                .in_("id", ids_gab[i:i + 500])
+                .execute()
+            )
+
+    kolom_terupdate = sorted(list(kolom_set))
     get_qc_approval_map.clear()
     get_all_racking_data.clear()
     return kolom_terupdate, label_kolom_rak
@@ -360,6 +464,7 @@ def update_qc_slot_terplot(
     tp_target = clean_str(target_penerima)
     pn_target = clean_str(part_num).upper()
     lot_target = clean_str(lot_num)
+    lot_target_up = lot_target.upper()
     cat_clean = clean_str(catatan_qc)
     peruntukan_clean = clean_str(peruntukan_qc)
     waktu_str = get_waktu_jkt().strftime("%Y-%m-%d %H:%M:%S")
@@ -367,28 +472,23 @@ def update_qc_slot_terplot(
     if status_qc == "SKIPPED" and not cat_clean:
         raise ValueError("Alasan SKIP dari QC wajib diisi!")
 
-    if status_qc in {"APPROVED", "SKIPPED"}:
-        detail_parts = []
-        if peruntukan_clean:
-            detail_parts.append(f"Untuk: {peruntukan_clean}")
-        if cat_clean:
-            detail_parts.append(cat_clean)
-        detail_suffix = f" - {' | '.join(detail_parts)}" if detail_parts else ""
-        label_qc = f"{status_qc} ({operator_qc} | {waktu_str[5:16]}){detail_suffix}"
-    else:
-        label_qc = ""
+    label_qc = _build_qc_rak_label(status_qc, operator_qc, waktu_str, peruntukan_clean, cat_clean)
 
     res_slots = (
         supabase.table(NAMA_DATABASE)
-        .select("id,kolom,nama_produk")
+        .select("id,kolom,nama_produk,lot_number")
         .neq("kolom", "S")
         .eq("jadwal_kirim", jk_target)
         .eq("target_penerima", tp_target)
         .eq("part_number", pn_target)
-        .eq("lot_number", lot_target)
+        .ilike("lot_number", f"%{lot_target}%")
         .execute()
     )
-    rows_found = res_slots.data or []
+    rows_found = [
+        r for r in (res_slots.data or [])
+        if lot_target_up == clean_str(r.get("lot_number")).upper()
+        or lot_target_up in [sl.upper() for sl in split_lot_numbers(r.get("lot_number"))]
+    ]
     kolom_terdampak = sorted(list({clean_str(r.get("kolom")).upper() for r in rows_found if clean_str(r.get("kolom"))}))
     nama_item_found = next((clean_str(r.get("nama_produk")) for r in rows_found if clean_str(r.get("nama_produk"))), "")
 
@@ -404,7 +504,10 @@ def update_qc_slot_terplot(
             )
 
     try:
-        _sync_qc_master_entry(pn_target, nama_item_found, lot_target.upper(), status_qc, operator_qc, cat_clean, waktu_str, peruntukan_clean)
+        for sl in (split_lot_numbers(lot_target) or [lot_target]):
+            _sync_qc_master_entry(
+                pn_target, nama_item_found, sl.upper(), status_qc, operator_qc, cat_clean, waktu_str, peruntukan_clean
+            )
     except Exception:
         pass
 
