@@ -285,17 +285,18 @@ elif st.session_state.mode_transaksi == "WIP":
                         prioritas_label = f"🚧 PERLU LANGSIR ({row.get('InfoPenghalang', '-')})"
 
                     catatan_raw = row.get('Catatan') or ""
+                    satuan_row = row.get('Satuan', '')
                     komp_cmp = core.parse_tag_campur_2_lot(catatan_raw) if hasattr(core, "parse_tag_campur_2_lot") else []
                     catatan_bersih = core.strip_tag_campur_2_lot(catatan_raw) if hasattr(core, "strip_tag_campur_2_lot") else catatan_raw
                     campur_label = (
-                        f"\n🔀 Palet Campur: {' + '.join(f'{l} ({q} {row[\"Satuan\"]})' for l, q in komp_cmp)}"
+                        f"\n🔀 Palet Campur: {' + '.join(f'{l} ({q} {satuan_row})' for l, q in komp_cmp)}"
                         if len(komp_cmp) >= 2
                         else ""
                     )
                     catatan_label = f"\n🔖 Catatan: {catatan_bersih}" if catatan_bersih else ""
 
                     btn_label = f"📍 RAK {row['Kolom']}-{row['Baris']}  |  🏷️ Lot: {row['Lot Number']}\n"
-                    btn_label += f"Stok: {row['Pallet']} Pallet, {row['Dus']} {row['Satuan']}  |  {akses_badge}\n"
+                    btn_label += f"Stok: {row['Pallet']} Pallet, {row['Dus']} {satuan_row}  |  {akses_badge}\n"
                     btn_label += f"{prioritas_label}{campur_label}{catatan_label}"
 
                     if st.button(btn_label, use_container_width=True, key=f"btn_wip_loc_{idx}"):
