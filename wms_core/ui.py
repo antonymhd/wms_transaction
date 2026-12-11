@@ -39,11 +39,16 @@ from .transactions import (
 )
 from .utils import (
     _parse_dt_wib,
+    clean_str,
     escape_html,
     format_nama_warna_bold,
+    format_tag_campur_2_lot,
+    get_master_konversi,
     get_satuan_kemasan,
     get_waktu_jkt,
     kirim_notif_telegram,
+    parse_tag_campur_2_lot,
+    strip_tag_campur_2_lot,
 )
 
 
@@ -66,6 +71,40 @@ def hitung_lot_terkunci_wib(now_dt=None):
         return shift_kerja, "1", now_jkt.date()
     tgl_mulai = (now_jkt.date() - timedelta(days=1)) if now_jkt.hour < 6 else now_jkt.date()
     return shift_kerja, "2", tgl_mulai
+
+
+def _hitung_shift_sebelumnya(shift_skrg: str, tgl_skrg):
+    s = str(shift_skrg or "1").strip()
+    if s == "2":
+        return "1", tgl_skrg
+    if s == "3":
+        return "2", tgl_skrg
+    return "3", tgl_skrg - timedelta(days=1)
+
+
+def _get_kapasitas_palet_satuan(part_num: str, df_master=None) -> int:
+    df_m = df_master if (df_master is not None and not df_master.empty) else st.session_state.get("_cached_df_master")
+    if df_m is None or (hasattr(df_m, "empty") and df_m.empty):
+        try:
+            from . import db_store as _dbs
+
+            for fn_name in ("load_master_data", "get_df_master"):
+                fn_obj = getattr(_dbs, fn_name, None)
+                if callable(fn_obj):
+                    df_m = fn_obj()
+                    if df_m is not None and not df_m.empty:
+                        st.session_state["_cached_df_master"] = df_m
+                        break
+        except Exception:
+            df_m = None
+
+    if df_m is None or (hasattr(df_m, "empty") and df_m.empty):
+        return 0
+
+    isi_p, pcs_s = get_master_konversi(df_m, part_num)
+    if isi_p > 0 and pcs_s > 0:
+        return max(1, isi_p // pcs_s)
+    return 0
 
 
 def inject_custom_css(accent_color: str = "#10B981", accent_border: str = "#059669", accent_bg_rgba: str = "rgba(16, 185, 129, 0.1)"):
@@ -227,6 +266,8 @@ def render_header_dan_undo(app_title, accent_color, prefix_app, mode_badge="", r
                 st.session_state.in_cart = []
             if "in_jenis_inbound" in st.session_state:
                 st.session_state.in_jenis_inbound = None
+            if "in_palet_campur" in st.session_state:
+                st.session_state.in_palet_campur = None
             if "mode_transaksi" in st.session_state:
                 st.session_state.mode_transaksi = None
             if reset_keys:
@@ -235,22 +276,6 @@ def render_header_dan_undo(app_title, accent_color, prefix_app, mode_badge="", r
             st.session_state.slide = 0
             st.rerun()
         st.markdown("</div>", unsafe_allow_html=True)
-
-    # Sinyal audit palet bayangan khusus untuk aplikasi Outbound (LTOut / LTOut2)
-   # pref_up = str(prefix_app or "").strip().upper()
-   # mode_now = str(st.session_state.get("mode_transaksi") or "").strip().upper()
-   # if pref_up.startswith(("OUT", "LTOUT")) or mode_now in {"OUTBOUND", "OUTBOUND_PLOT", "OUTBOUND_QC", "STAGING", "BONGKARAN"}:
-   #     lorong_ov = get_daftar_lorong_overcapacity(get_all_racking_data())
-   #     if lorong_ov:
-   #         ringkas_ov = ", ".join(
-   #             f"{x['Lokasi']} (+{x['Jumlah_Palet_Bayangan']}P)" for x in lorong_ov[:8]
-   #         )
-   #         if len(lorong_ov) > 8:
-   #             ringkas_ov += f", +{len(lorong_ov) - 8} rak lain"
-   #         st.warning(
-   #             f"👻 **Audit Palet Bayangan ({len(lorong_ov)} Lorong Overcapacity):** **{ringkas_ov}** — "
-   #             f"Terindikasi ada fisik keluar yang belum diinput Outbound. Status otomatis pulih setelah di-outbound."
-   #         )
 
     if not show_undo:
         return
@@ -430,6 +455,9 @@ def render_login_operator(
 
 
 def render_pemilihan_produk(df_master: pd.DataFrame, allow_back_to_slide1: bool = True, back_label: str = "🔙 GANTI AKSI"):
+    if df_master is not None and not df_master.empty:
+        st.session_state["_cached_df_master"] = df_master
+
     mode_now = str(st.session_state.get("mode_transaksi") or "").strip().upper()
     if mode_now == "BONGKARAN":
         df_aktif = df_master.copy() if df_master is not None else pd.DataFrame()
@@ -446,10 +474,11 @@ def render_pemilihan_produk(df_master: pd.DataFrame, allow_back_to_slide1: bool 
     if sedang_item_2:
         it1 = in_cart[0]
         pec1 = f" + {it1['in_qty_c']} {it1['in_tipe_c']}" if int(it1.get("in_qty_c") or 0) > 0 else ""
+        camp1 = " + 1 Palet Campur" if it1.get("palet_campur") else ""
         with st.container(border=True):
             st.markdown(
                 f"🛒 **Item ke-1 Tersimpan:** {format_nama_warna_bold(it1['item'])}  \n"
-                f"🏷️ Lot: `{it1['in_lot']}`  |  📊 Qty: **{it1['in_qty_p']} Pallet{pec1}** ({it1['in_sisi_masuk']})"
+                f"🏷️ Lot: `{it1['in_lot']}`  |  📊 Qty: **{it1['in_qty_p']} Pallet{pec1}{camp1}** ({it1['in_sisi_masuk']})"
             )
             if st.button(
                 "⏭️ BATAL TAMBAH ITEM KE-2 (Lanjut Rekomendasi 1 Item)",
@@ -463,6 +492,7 @@ def render_pemilihan_produk(df_master: pd.DataFrame, allow_back_to_slide1: bool 
         if not sedang_item_2 and allow_back_to_slide1 and st.button(back_label):
             st.session_state.mode_transaksi = None
             st.session_state.in_jenis_inbound = None
+            st.session_state.in_palet_campur = None
             st.session_state.in_cart = []
             st.session_state.slide = 1
             st.rerun()
@@ -562,13 +592,14 @@ def _bangun_payload_draft_inbound(in_cart: list, last_slide: int) -> dict:
         gabung_alok.extend(it.get("alokasi_terpilih") or [])
     ringkas_item = " + ".join(it["item"] for it in in_cart)
     ringkas_lot = " / ".join(it["in_lot"] for it in in_cart)
+    tot_p_draft = sum(int(it.get("in_qty_p") or 0) + (1 if it.get("palet_campur") else 0) for it in in_cart)
     return {
         "kategori": first.get("kategori") or "",
         "gramasi": first.get("gramasi") or "",
         "item": ringkas_item,
         "pilih_part": first.get("pilih_part") or "",
         "in_lot": ringkas_lot,
-        "in_qty_p": sum(int(it.get("in_qty_p") or 0) for it in in_cart),
+        "in_qty_p": tot_p_draft,
         "in_qty_c": sum(int(it.get("in_qty_c") or 0) for it in in_cart),
         "in_tipe_c": first.get("in_tipe_c") or "Dus",
         "in_sisi_masuk": first.get("in_sisi_masuk") or "BELAKANG",
@@ -635,7 +666,8 @@ def _parse_lot_bongkaran_awal(lot_str: str, default_date):
 def render_alur_inbound_terpadu(
     prefix_app, judul_inbound, default_sisi_masuk: str = "BELAKANG",
     jenis_log: str = "INBOUND (Remote)", judul_tele: str = "INBOUND - RACK NAVIGATOR",
-    mode_undo_label: str = "INBOUND", reset_keys=None, max_items: int = 2
+    mode_undo_label: str = "INBOUND", reset_keys=None, max_items: int = 2,
+    df_master=None,
 ):
     if st.session_state.get("in_cart") is None:
         st.session_state.in_cart = []
@@ -664,20 +696,23 @@ def render_alur_inbound_terpadu(
         if len(in_cart) >= 1:
             it1 = in_cart[0]
             pec1 = f" + {it1['in_qty_c']} {it1['in_tipe_c']}" if int(it1.get("in_qty_c") or 0) > 0 else ""
+            camp1 = " + 1 Palet Campur" if it1.get("palet_campur") else ""
             meta1 = _meta_jenis_inbound(it1.get("jenis_inbound"), jenis_log)
             tag1 = f" | {meta1['label']}" if meta1["kode"] != "REGULER" else ""
             st.success(
                 f"🛒 **Item ke-1:** {it1['item']}{tag1} | Lot: `{it1['in_lot']}` | "
-                f"**{it1['in_qty_p']} Pallet{pec1}** ({it1['in_sisi_masuk']})"
+                f"**{it1['in_qty_p']} Pallet{pec1}{camp1}** ({it1['in_sisi_masuk']})"
             )
 
         badge_ke = f" (Item ke-{item_ke} dari {max_items})" if max_items > 1 else ""
         st.markdown(f"### {judul_inbound}{badge_ke}")
         st.info(format_nama_warna_bold(st.session_state.item))
-        if str(st.session_state.pilih_part).strip().upper() in PART_KHUSUS_TOP_TIER:
+        part_aktif_s5 = str(st.session_state.pilih_part).strip().upper()
+        if part_aktif_s5 in PART_KHUSUS_TOP_TIER:
             st.caption("🏗️ *Item Zona Khusus: Utama di Rak F5–F16, cadangan di E1–E4 & G17–G28.*")
 
-        satuan_otomatis = get_satuan_kemasan(st.session_state.pilih_part)
+        satuan_otomatis = get_satuan_kemasan(part_aktif_s5)
+        kap_palet_satuan = _get_kapasitas_palet_satuan(part_aktif_s5, df_master=df_master)
         opsi_sisi = [
             "BELAKANG (Normal - Lanjut Antrean Belakang)",
             "DEPAN (Push-Back - Dorong Stok Lama ke Dalam)",
@@ -686,6 +721,9 @@ def render_alur_inbound_terpadu(
         idx_default_sisi = 1 if sisi_pref == "DEPAN" else 0
         now_jkt = get_waktu_jkt()
         shift_kerja_wib, shift_lot_terkunci, tgl_lot_terkunci = hitung_lot_terkunci_wib(now_jkt)
+
+        palet_campur_obj = None
+        campur_valid = True
 
         with st.container(border=True):
             if is_bongkaran_flow:
@@ -849,20 +887,143 @@ def render_alur_inbound_terpadu(
                         unsafe_allow_html=True,
                     )
 
+                    # Opsi 1 Palet Gabungan 2 Lot (Pergantian Shift)
+                    pc_prev = st.session_state.get("in_palet_campur")
+                    ada_campur = st.checkbox(
+                        "🔀 Ada 1 Palet Gabungan 2 Lot (Sisa Shift Sebelumnya + Shift Sekarang)",
+                        value=bool(pc_prev),
+                        key=f"chk_campur_{prefix_app}_{item_ke}",
+                        help="Centang jika 1 palet pertama merupakan gabungan pecahan sisa shift sebelumnya dengan produksi shift ini.",
+                    )
+                    if ada_campur:
+                        shift_prev_def, tgl_prev_def = _hitung_shift_sebelumnya(sel_shift, sel_tgl)
+                        idx_m_prev = opsi_mesin.index(sel_mesin)
+                        idx_g_prev = opsi_grup.index(sel_grup)
+                        idx_s_prev = opsi_shift.index(shift_prev_def)
+                        qty_lama_def = 1
+                        qty_baru_def = max(1, kap_palet_satuan - 1) if kap_palet_satuan > 1 else 1
+
+                        if isinstance(pc_prev, dict):
+                            lot_l_saved = clean_str(pc_prev.get("lot_lama")).upper()
+                            if len(lot_l_saved) == 9:
+                                if lot_l_saved[0] in opsi_mesin:
+                                    idx_m_prev = opsi_mesin.index(lot_l_saved[0])
+                                if lot_l_saved[1] in opsi_grup:
+                                    idx_g_prev = opsi_grup.index(lot_l_saved[1])
+                                if lot_l_saved[2] in opsi_shift:
+                                    idx_s_prev = opsi_shift.index(lot_l_saved[2])
+                                try:
+                                    tgl_prev_def = datetime.strptime(lot_l_saved[3:], "%d%m%y").date()
+                                except Exception:
+                                    pass
+                            if int(pc_prev.get("qty_lama") or 0) > 0:
+                                qty_lama_def = int(pc_prev["qty_lama"])
+                            if int(pc_prev.get("qty_baru") or 0) > 0:
+                                qty_baru_def = int(pc_prev["qty_baru"])
+
+                        with st.container(border=True):
+                            st.markdown("**🔀 Susun Komposisi 1 Palet Campur (Ditempatkan Paling Depan):**")
+                            cp1, cp2, cp3, cp4 = st.columns([1, 1, 1, 1.8])
+                            with cp1:
+                                prev_m = st.selectbox("Mesin Lama", opsi_mesin, index=idx_m_prev, key=f"cm_m_{prefix_app}_{item_ke}")
+                            with cp2:
+                                prev_g = st.selectbox("Grup Lama", opsi_grup, index=idx_g_prev, key=f"cm_g_{prefix_app}_{item_ke}")
+                            with cp3:
+                                prev_s = st.selectbox("Shift Lama", opsi_shift, index=idx_s_prev, key=f"cm_s_{prefix_app}_{item_ke}")
+                            with cp4:
+                                prev_d = st.date_input(
+                                    "Tanggal Lama",
+                                    value=tgl_prev_def,
+                                    format="DD/MM/YYYY",
+                                    key=f"cm_d_{prefix_app}_{item_ke}",
+                                )
+                            lot_lama_str = f"{prev_m}{prev_g}{prev_s}{prev_d.strftime('%d%m%y')}"
+
+                            max_unit_campur = max(1, kap_palet_satuan - 1) if kap_palet_satuan > 1 else 999
+                            cq1, cq2 = st.columns(2)
+                            with cq1:
+                                qty_campur_lama = st.number_input(
+                                    f"Isi Lot Lama `{lot_lama_str}` ({satuan_otomatis})",
+                                    min_value=1,
+                                    max_value=max_unit_campur,
+                                    step=1,
+                                    value=min(qty_lama_def, max_unit_campur),
+                                    key=f"cm_ql_{prefix_app}_{item_ke}",
+                                )
+                            with cq2:
+                                default_qb = (
+                                    max(1, kap_palet_satuan - int(qty_campur_lama))
+                                    if kap_palet_satuan > 1
+                                    else qty_baru_def
+                                )
+                                qty_campur_baru = st.number_input(
+                                    f"Isi Lot Sekarang `{in_lot}` ({satuan_otomatis})",
+                                    min_value=1,
+                                    max_value=999,
+                                    step=1,
+                                    value=default_qb,
+                                    key=f"cm_qb_{prefix_app}_{item_ke}_{qty_campur_lama}",
+                                )
+
+                            tot_isi_campur = int(qty_campur_lama) + int(qty_campur_baru)
+                            lot_gab_str = f"{lot_lama_str} + {in_lot}"
+                            tag_campur_str = format_tag_campur_2_lot(
+                                lot_lama_str, int(qty_campur_lama), in_lot, int(qty_campur_baru)
+                            )
+                            ket_campur_str = (
+                                f"Pecahan: {tot_isi_campur} {satuan_otomatis}"
+                                if (kap_palet_satuan > 1 and tot_isi_campur < kap_palet_satuan)
+                                else "Utuh"
+                            )
+                            std_info = f" (Standar 1 palet: {kap_palet_satuan} {satuan_otomatis})" if kap_palet_satuan > 1 else ""
+
+                            if lot_lama_str == in_lot:
+                                campur_valid = False
+                                st.error("⚠️ Nomor Lot Lama dan Lot Sekarang identik! Jika lot sama, matikan opsi palet campur.")
+                            else:
+                                st.info(
+                                    f"📦 **Palet Campur:** `{lot_gab_str}` — Total **{tot_isi_campur} {satuan_otomatis}** "
+                                    f"({qty_campur_lama} + {qty_campur_baru}){std_info}"
+                                )
+                                palet_campur_obj = {
+                                    "lot_lama": lot_lama_str,
+                                    "lot_baru": in_lot,
+                                    "qty_lama": int(qty_campur_lama),
+                                    "qty_baru": int(qty_campur_baru),
+                                    "lot_number": lot_gab_str,
+                                    "keterangan": ket_campur_str,
+                                    "catatan": tag_campur_str,
+                                }
+
         with st.container(border=True):
             c_q1, c_q2 = st.columns(2)
+            default_p_val = (
+                st.session_state.get("in_qty_p")
+                if st.session_state.get("in_qty_p") is not None
+                else (0 if palet_campur_obj else 1)
+            )
+            lbl_p_input = (
+                "Pallet Utuh MURNI (Lot Shift Sekarang)"
+                if palet_campur_obj
+                else "Berapa Pallet Utuh?"
+            )
+            lbl_c_input = (
+                f"Pecahan Akhir Jadwal ({satuan_otomatis})"
+                if palet_campur_obj
+                else f"Qty Pecahan ({satuan_otomatis})"
+            )
             with c_q1:
                 in_qty_p = st.number_input(
-                    "Berapa Pallet Utuh?",
+                    lbl_p_input,
                     min_value=0,
-                    value=st.session_state.get("in_qty_p") if st.session_state.get("in_qty_p") is not None else 1,
+                    value=int(default_p_val),
                     key=f"in_qty_p_{prefix_app}_{item_ke}",
                 )
             with c_q2:
                 in_qty_c = st.number_input(
-                    f"Qty Pecahan ({satuan_otomatis})",
+                    lbl_c_input,
                     min_value=0,
-                    value=st.session_state.get("in_qty_c") if st.session_state.get("in_qty_c") is not None else 0,
+                    value=int(st.session_state.get("in_qty_c") or 0),
                     key=f"in_qty_c_{prefix_app}_{item_ke}",
                 )
             sisi_pilihan = st.radio(
@@ -879,7 +1040,7 @@ def render_alur_inbound_terpadu(
                 "kategori": st.session_state.get("kategori") or "",
                 "gramasi": st.session_state.get("gramasi") or "",
                 "item": st.session_state.item,
-                "pilih_part": str(st.session_state.pilih_part).strip().upper(),
+                "pilih_part": part_aktif_s5,
                 "jenis_inbound": jenis_kode_aktif,
                 "mode_fifo_retur": is_mode_retur_fifo,
                 "in_lot": lot_final,
@@ -887,6 +1048,7 @@ def render_alur_inbound_terpadu(
                 "in_qty_c": int(in_qty_c),
                 "in_tipe_c": satuan_otomatis,
                 "in_sisi_masuk": sisi_val,
+                "palet_campur": palet_campur_obj,
                 "in_rak_skip": [],
                 "alokasi_terpilih": [],
             }
@@ -898,12 +1060,14 @@ def render_alur_inbound_terpadu(
                 if st.button("➕ SIMPAN & TAMBAH ITEM KE-2", use_container_width=True, key=f"btn_add_item2_{prefix_app}"):
                     if not in_lot.strip():
                         st.error("⚠️ Nomor Lot wajib diisi!")
-                    elif in_qty_p == 0 and in_qty_c == 0:
+                    elif not campur_valid:
+                        st.error("⚠️ Perbaiki komposisi Lot pada Palet Campur!")
+                    elif in_qty_p == 0 and in_qty_c == 0 and not palet_campur_obj:
                         st.error("⚠️ Masukkan minimal 1 kuantitas!")
                     else:
                         st.session_state.in_cart = in_cart + [_rakit_entry_item_sekarang()]
                         for k_rst in [
-                            "item", "pilih_part", "in_lot",
+                            "item", "pilih_part", "in_lot", "in_palet_campur",
                             "in_qty_p", "in_qty_c", "in_tipe_c", "in_rak_skip", "alokasi_terpilih",
                         ]:
                             st.session_state[k_rst] = None
@@ -915,13 +1079,16 @@ def render_alur_inbound_terpadu(
                 if st.button("🔍 HITUNG ALOKASI (1 ITEM)", type="primary", use_container_width=True, key=f"btn_calc_1_{prefix_app}"):
                     if not in_lot.strip():
                         st.error("⚠️ Nomor Lot wajib diisi!")
-                    elif in_qty_p == 0 and in_qty_c == 0:
+                    elif not campur_valid:
+                        st.error("⚠️ Perbaiki komposisi Lot pada Palet Campur!")
+                    elif in_qty_p == 0 and in_qty_c == 0 and not palet_campur_obj:
                         st.error("⚠️ Masukkan minimal 1 kuantitas!")
                     else:
                         entry_now = _rakit_entry_item_sekarang()
                         st.session_state.in_cart = [entry_now]
                         st.session_state.in_jenis_inbound = entry_now["jenis_inbound"]
                         st.session_state.in_lot = entry_now["in_lot"]
+                        st.session_state.in_palet_campur = entry_now["palet_campur"]
                         st.session_state.in_qty_p = entry_now["in_qty_p"]
                         st.session_state.in_qty_c = entry_now["in_qty_c"]
                         st.session_state.in_tipe_c = entry_now["in_tipe_c"]
@@ -934,13 +1101,16 @@ def render_alur_inbound_terpadu(
             if st.button(lbl_calc, type="primary", use_container_width=True, key=f"btn_calc_final_{prefix_app}"):
                 if not in_lot.strip():
                     st.error("⚠️ Nomor Lot wajib diisi!")
-                elif in_qty_p == 0 and in_qty_c == 0:
+                elif not campur_valid:
+                    st.error("⚠️ Perbaiki komposisi Lot pada Palet Campur!")
+                elif in_qty_p == 0 and in_qty_c == 0 and not palet_campur_obj:
                     st.error("⚠️ Masukkan minimal 1 kuantitas!")
                 else:
                     entry_now = _rakit_entry_item_sekarang()
                     st.session_state.in_cart = in_cart + [entry_now]
                     st.session_state.in_jenis_inbound = entry_now["jenis_inbound"]
                     st.session_state.in_lot = entry_now["in_lot"]
+                    st.session_state.in_palet_campur = entry_now["palet_campur"]
                     st.session_state.in_qty_p = entry_now["in_qty_p"]
                     st.session_state.in_qty_c = entry_now["in_qty_c"]
                     st.session_state.in_tipe_c = entry_now["in_tipe_c"]
@@ -968,6 +1138,7 @@ def render_alur_inbound_terpadu(
                     "in_qty_c": int(st.session_state.in_qty_c or 0),
                     "in_tipe_c": st.session_state.in_tipe_c or "Dus",
                     "in_sisi_masuk": st.session_state.get("in_sisi_masuk", default_sisi_masuk),
+                    "palet_campur": st.session_state.get("in_palet_campur"),
                     "in_rak_skip": st.session_state.get("in_rak_skip") or [],
                     "alokasi_terpilih": st.session_state.get("alokasi_terpilih") or [],
                 }
@@ -984,6 +1155,7 @@ def render_alur_inbound_terpadu(
                 st.session_state.pilih_part = last_it["pilih_part"]
                 st.session_state.in_jenis_inbound = last_it.get("jenis_inbound") or ("BONGKARAN" if is_bongkaran_flow else "REGULER")
                 st.session_state.in_lot = last_it["in_lot"]
+                st.session_state.in_palet_campur = last_it.get("palet_campur")
                 st.session_state.in_qty_p = last_it["in_qty_p"]
                 st.session_state.in_qty_c = last_it["in_qty_c"]
                 st.session_state.in_tipe_c = last_it["in_tipe_c"]
@@ -1010,10 +1182,11 @@ def render_alur_inbound_terpadu(
                     sisi_color = "#3B82F6" if sisi_masuk == "DEPAN" else "#10B981"
                     part_aktif = str(it_data["pilih_part"]).strip().upper()
                     lot_aktif = str(it_data["in_lot"]).strip()
+                    pc_it = it_data.get("palet_campur")
                     qty_p_in = int(it_data["in_qty_p"] or 0)
                     qty_c_in = int(it_data["in_qty_c"] or 0)
                     satuan_c = it_data["in_tipe_c"]
-                    total_slot_butuh = qty_p_in + (1 if qty_c_in > 0 else 0)
+                    total_slot_butuh = (1 if pc_it else 0) + qty_p_in + (1 if qty_c_in > 0 else 0)
                     rak_skip_list = list(it_data.get("in_rak_skip") or [])
                     meta_it = _meta_jenis_inbound(it_data.get("jenis_inbound"), jenis_log)
                     is_retur_fifo = bool(it_data.get("mode_fifo_retur")) or meta_it["mode_fifo_retur"]
@@ -1023,12 +1196,13 @@ def render_alur_inbound_terpadu(
                         st.markdown(f"#### 📦 Item ke-{idx_it + 1} ({sisi_kartu})")
 
                     teks_pec_hdr = f" + {qty_c_in} {satuan_c}" if qty_c_in > 0 else ""
+                    teks_camp_hdr = f" + 1 Palet Campur ({pc_it['lot_number']})" if pc_it else ""
                     badge_jenis_hdr = f"  |  {meta_it['badge_html']}" if meta_it["badge_html"] else ""
                     with st.container(border=True):
                         st.markdown(f"📦 {format_nama_warna_bold(it_data['item'])}")
                         st.markdown(
                             f"<div style='font-size:13px; opacity:0.9;'>Lot: <strong>{escape_html(lot_aktif)}</strong>  |  "
-                            f"Total: <strong>{qty_p_in} Pallet{teks_pec_hdr}</strong>  |  "
+                            f"Total: <strong>{qty_p_in} Pallet{teks_pec_hdr}{teks_camp_hdr}</strong>  |  "
                             f"Masuk: <span style='color:{sisi_color}; font-weight:bold;'>{sisi_label.upper()}</span>"
                             f"{badge_jenis_hdr}</div>",
                             unsafe_allow_html=True,
@@ -1041,10 +1215,11 @@ def render_alur_inbound_terpadu(
                         for i_alok, al in enumerate(rencana_alokasi, 1):
                             loc_str = f"{al['Kolom']}-{al['Baris']}"
                             teks_pec = f" + {al['qty_c']} {satuan_c}" if al["qty_c"] > 0 else ""
+                            teks_cmp = "1 Palet Campur + " if al.get("palet_campur") else ""
                             with st.container(border=True):
                                 if len(in_cart) > 1:
                                     st.markdown(f"<div style='font-size:20px; font-weight:bold;'>{i_alok}. 📍 RAK {loc_str}</div>", unsafe_allow_html=True)
-                                    st.markdown(f"➡️ **Isi dari {sisi_label} ± {al['qty_p']} Pallet{teks_pec}** *(Pilihan Manual)*")
+                                    st.markdown(f"➡️ **Isi dari {sisi_label} ± {teks_cmp}{al['qty_p']} Pallet{teks_pec}** *(Pilihan Manual)*")
                                     st.markdown('<div class="btn-compact">', unsafe_allow_html=True)
                                     if st.button("↩️ Otomatis", key=f"btn_reset_man_{prefix_app}_{idx_it}", use_container_width=True):
                                         it_data.pop("_manual_override", None)
@@ -1055,7 +1230,7 @@ def render_alur_inbound_terpadu(
                                     c_info, c_rst_man = st.columns([3.3, 1.3])
                                     with c_info:
                                         st.markdown(f"<div style='font-size:20px; font-weight:bold;'>{i_alok}. 📍 RAK {loc_str}</div>", unsafe_allow_html=True)
-                                        st.markdown(f"➡️ **Isi dari {sisi_label} ± {al['qty_p']} Pallet{teks_pec}** *(Pilihan Manual)*")
+                                        st.markdown(f"➡️ **Isi dari {sisi_label} ± {teks_cmp}{al['qty_p']} Pallet{teks_pec}** *(Pilihan Manual)*")
                                     with c_rst_man:
                                         st.markdown('<div class="btn-compact">', unsafe_allow_html=True)
                                         if st.button("↩️ Otomatis", key=f"btn_reset_man_{prefix_app}_{idx_it}", use_container_width=True):
@@ -1099,47 +1274,61 @@ def render_alur_inbound_terpadu(
                                     f"Pilih lorong manual di bawah jika aktual lapangan muat."
                                 )
                             else:
+                                has_campur_sisa = bool(pc_it)
                                 sisa_utuh, sisa_pecahan = qty_p_in, qty_c_in
                                 for _, row in df_kandidat.iterrows():
-                                    if sisa_utuh == 0 and sisa_pecahan == 0:
+                                    if not has_campur_sisa and sisa_utuh == 0 and sisa_pecahan == 0:
                                         break
                                     kap = int(row["SisaSlot"])
-                                    ambil_p = min(sisa_utuh, kap)
-                                    sisa_utuh -= ambil_p
-                                    kap_sisa = kap - ambil_p
+                                    ambil_campur = 1 if (has_campur_sisa and kap >= 1) else 0
+                                    if ambil_campur:
+                                        has_campur_sisa = False
+                                    kap_sisa = kap - ambil_campur
 
-                                    ambil_c = sisa_pecahan if (sisa_utuh == 0 and sisa_pecahan > 0 and kap_sisa >= 1) else 0
+                                    ambil_p = min(sisa_utuh, kap_sisa)
+                                    sisa_utuh -= ambil_p
+                                    kap_sisa -= ambil_p
+
+                                    ambil_c = (
+                                        sisa_pecahan
+                                        if (not has_campur_sisa and sisa_utuh == 0 and sisa_pecahan > 0 and kap_sisa >= 1)
+                                        else 0
+                                    )
                                     if ambil_c > 0:
                                         sisa_pecahan = 0
 
-                                    if ambil_p > 0 or ambil_c > 0:
-                                        rencana_alokasi.append(
-                                            {
-                                                "Kolom": row["Kolom"],
-                                                "Baris": int(row["Baris"]),
-                                                "qty_p": ambil_p,
-                                                "qty_c": ambil_c,
-                                                "Status": row["Status"],
-                                                "IsiEksisting": row["IsiEksisting"],
-                                                "SisaSlot": int(row["SisaSlot"]),
-                                            }
-                                        )
+                                    if ambil_campur > 0 or ambil_p > 0 or ambil_c > 0:
+                                        alok_item = {
+                                            "Kolom": row["Kolom"],
+                                            "Baris": int(row["Baris"]),
+                                            "qty_p": ambil_p,
+                                            "qty_c": ambil_c,
+                                            "Status": row["Status"],
+                                            "IsiEksisting": row["IsiEksisting"],
+                                            "SisaSlot": int(row["SisaSlot"]),
+                                        }
+                                        if ambil_campur > 0 and pc_it:
+                                            alok_item["palet_campur"] = pc_it.copy()
+                                        rencana_alokasi.append(alok_item)
 
                                 for i_alok, al in enumerate(rencana_alokasi, 1):
                                     loc_str = f"{al['Kolom']}-{al['Baris']}"
                                     teks_pec = f" + {al['qty_c']} {satuan_c}" if al["qty_c"] > 0 else ""
-                                    slot_dipakai = al["qty_p"] + (1 if al["qty_c"] > 0 else 0)
+                                    teks_cmp = "1 Palet Campur + " if al.get("palet_campur") else ""
+                                    slot_dipakai = (1 if al.get("palet_campur") else 0) + al["qty_p"] + (1 if al["qty_c"] > 0 else 0)
                                     sisa_setelah = al["SisaSlot"] - slot_dipakai
                                     instruksi_baris = (
-                                        f"Isi dari {sisi_label} sampai penuh ± {al['qty_p']} Pallet{teks_pec}"
+                                        f"Isi dari {sisi_label} sampai penuh ± {teks_cmp}{al['qty_p']} Pallet{teks_pec}"
                                         if sisa_setelah == 0
-                                        else f"Isi dari {sisi_label} ± {al['qty_p']} Pallet{teks_pec}"
+                                        else f"Isi dari {sisi_label} ± {teks_cmp}{al['qty_p']} Pallet{teks_pec}"
                                     )
 
                                     with st.container(border=True):
                                         if len(in_cart) > 1:
                                             st.markdown(f"<div style='font-size:20px; font-weight:bold;'>{i_alok}. 📍 RAK {loc_str}</div>", unsafe_allow_html=True)
                                             st.markdown(f"➡️ **{instruksi_baris}**")
+                                            if al.get("palet_campur"):
+                                                st.caption(f"🔀 Urutan depan: Palet Campur `{al['palet_campur']['lot_number']}`")
                                             st.caption(f"Kondisi rak: {al['IsiEksisting']}")
                                             st.markdown('<div class="btn-compact">', unsafe_allow_html=True)
                                             if st.button("🚫 Lewati Rak Ini", key=f"skip_{prefix_app}_{idx_it}_{loc_str}_{i_alok}", use_container_width=True):
@@ -1151,6 +1340,8 @@ def render_alur_inbound_terpadu(
                                             with c_info:
                                                 st.markdown(f"<div style='font-size:20px; font-weight:bold;'>{i_alok}. 📍 RAK {loc_str}</div>", unsafe_allow_html=True)
                                                 st.markdown(f"➡️ **{instruksi_baris}**")
+                                                if al.get("palet_campur"):
+                                                    st.caption(f"🔀 Urutan depan: Palet Campur `{al['palet_campur']['lot_number']}`")
                                                 st.caption(f"Kondisi rak: {al['IsiEksisting']}")
                                             with c_skip:
                                                 st.markdown('<div class="btn-compact">', unsafe_allow_html=True)
@@ -1170,7 +1361,6 @@ def render_alur_inbound_terpadu(
                                     st.rerun()
                                 st.markdown("</div>", unsafe_allow_html=True)
 
-                        # Opsi pilih lorong manual hanya muncul jika rekomendasi otomatis tidak menemukan rak / semua penuh
                         if not rencana_alokasi:
                             with st.expander(f"👻 Pilih Lorong Manual / Paksa Masuk{' (Item ' + str(idx_it + 1) + ')' if len(in_cart) > 1 else ''}"):
                                 st.caption("Gunakan jika palet masuk ke lorong tertentu yang di sistem terlihat penuh (1A–28G).")
@@ -1185,15 +1375,16 @@ def render_alur_inbound_terpadu(
                                     man_kolom = st.selectbox("Kolom", options=kol_valid, key=f"man_k_{prefix_app}_{idx_it}_{man_baris}")
 
                                 if st.button(f"➡️ PAKAI RAK {man_kolom}-{man_baris}", use_container_width=True, key=f"btn_man_{prefix_app}_{idx_it}"):
-                                    it_data["alokasi_terpilih"] = [
-                                        {
-                                            "Kolom": man_kolom,
-                                            "Baris": int(man_baris),
-                                            "qty_p": qty_p_in,
-                                            "qty_c": qty_c_in,
-                                            "Status": "👻 Manual / Palet Bayangan",
-                                        }
-                                    ]
+                                    man_entry = {
+                                        "Kolom": man_kolom,
+                                        "Baris": int(man_baris),
+                                        "qty_p": qty_p_in,
+                                        "qty_c": qty_c_in,
+                                        "Status": "👻 Manual / Palet Bayangan",
+                                    }
+                                    if pc_it:
+                                        man_entry["palet_campur"] = pc_it.copy()
+                                    it_data["alokasi_terpilih"] = [man_entry]
                                     it_data["_manual_override"] = True
                                     if len(in_cart) == 1:
                                         it_data.pop("_manual_override", None)
@@ -1205,8 +1396,20 @@ def render_alur_inbound_terpadu(
 
                 # Simulasi slot item ini ke memori sebelum menghitung rekomendasi item berikutnya
                 for al_sim in rencana_alokasi:
-                    jml_sim = int(al_sim["qty_p"]) + (1 if int(al_sim["qty_c"]) > 0 else 0)
                     plt_ke_sim = 0.0 if sisi_masuk == "DEPAN" else 999.0
+                    if al_sim.get("palet_campur"):
+                        simulasi_data.append(
+                            {
+                                "Kolom": al_sim["Kolom"],
+                                "Baris": float(al_sim["Baris"]),
+                                "Pallet Ke": plt_ke_sim,
+                                "Nama Produk": it_data["item"],
+                                "Part Number": part_aktif,
+                                "Lot Number": al_sim["palet_campur"]["lot_number"],
+                                "Keterangan": al_sim["palet_campur"].get("keterangan", "Utuh"),
+                            }
+                        )
+                    jml_sim = int(al_sim["qty_p"]) + (1 if int(al_sim["qty_c"]) > 0 else 0)
                     for _ in range(jml_sim):
                         simulasi_data.append(
                             {
@@ -1226,8 +1429,8 @@ def render_alur_inbound_terpadu(
                 st.session_state.alokasi_terpilih = rencana_per_item[0]
 
                 draft_sig = "S6|" + "|".join(
-                    f"{it.get('jenis_inbound', 'REGULER')}:{it['item']}:{it['in_lot']}:{it['in_qty_p']}:{it['in_qty_c']}:"
-                    + ",".join(f"{x['Kolom']}-{x['Baris']}:{x['qty_p']}:{x['qty_c']}" for x in (it.get("alokasi_terpilih") or []))
+                    f"{it.get('jenis_inbound', 'REGULER')}:{it['item']}:{it['in_lot']}:{it['in_qty_p']}:{it['in_qty_c']}:{bool(it.get('palet_campur'))}:"
+                    + ",".join(f"{x['Kolom']}-{x['Baris']}:{x['qty_p']}:{x['qty_c']}:{bool(x.get('palet_campur'))}" for x in (it.get("alokasi_terpilih") or []))
                     for it in in_cart
                 )
                 if st.session_state.get("_last_draft_sig") != draft_sig:
@@ -1269,6 +1472,7 @@ def render_alur_inbound_terpadu(
                     "in_qty_c": int(st.session_state.in_qty_c or 0),
                     "in_tipe_c": st.session_state.in_tipe_c or "Dus",
                     "in_sisi_masuk": st.session_state.get("in_sisi_masuk", default_sisi_masuk),
+                    "palet_campur": st.session_state.get("in_palet_campur"),
                     "in_rak_skip": st.session_state.get("in_rak_skip") or [],
                     "alokasi_terpilih": st.session_state.get("alokasi_terpilih") or [],
                 }
@@ -1290,6 +1494,7 @@ def render_alur_inbound_terpadu(
                 sisi_str = "DEPAN (Push-Back)" if sisi_masuk == "DEPAN" else "BELAKANG (Normal)"
                 target_p_awal = int(it_data["in_qty_p"] or 0)
                 target_c_awal = int(it_data["in_qty_c"] or 0)
+                pc_it = it_data.get("palet_campur")
                 satuan_c = it_data["in_tipe_c"]
                 part_aktif = str(it_data["pilih_part"]).strip().upper()
                 in_is_sac = part_aktif.endswith("C")
@@ -1306,7 +1511,11 @@ def render_alur_inbound_terpadu(
                     st.markdown(format_nama_warna_bold(it_data["item"]))
                     st.markdown(f"**Lot:** `{lot_aktif}`  |  **Pintu:** {sisi_str}{badge_jenis_s7}")
                     teks_pec_target = f", {target_c_awal} {satuan_c}" if target_c_awal > 0 else ""
-                    st.caption(f"Rencana Awal: {target_p_awal} Pallet Utuh{teks_pec_target} *(Ubah angka di bawah jika aktual lapangan berbeda)*")
+                    teks_camp_target = f" + 1 Palet Campur (`{pc_it['lot_number']}`)" if pc_it else ""
+                    st.caption(
+                        f"Rencana Awal: {target_p_awal} Pallet Utuh{teks_pec_target}{teks_camp_target} "
+                        f"*(Ubah angka di bawah jika aktual lapangan berbeda)*"
+                    )
 
                 alokasi_aktual = []
                 indeks_hapus = None
@@ -1333,19 +1542,37 @@ def render_alur_inbound_terpadu(
                                     indeks_hapus = idx_a
                                 st.markdown("</div>", unsafe_allow_html=True)
 
+                        pc_alok = al.get("palet_campur")
+                        pc_aktif_alok = None
+                        if pc_alok:
+                            ikut_campur = st.checkbox(
+                                f"🔀 1 Palet Campur ({pc_alok['lot_number']} — {pc_alok['qty_lama']}+{pc_alok['qty_baru']} {satuan_c})",
+                                value=True,
+                                key=f"akt_cmp_{prefix_app}_{idx_it}_{k_str}_{b_int}_{idx_a}",
+                            )
+                            if ikut_campur:
+                                pc_aktif_alok = pc_alok
+
                         c_in1, c_in2 = st.columns(2)
                         with c_in1:
                             val_p = st.number_input(
-                                "Pallet Utuh Aktual", min_value=0, max_value=99, step=1,
-                                value=int(al["qty_p"]), key=f"akt_p_{prefix_app}_{idx_it}_{k_str}_{b_int}_{idx_a}",
+                                "Pallet Utuh Murni" if pc_alok else "Pallet Utuh Aktual",
+                                min_value=0,
+                                max_value=99,
+                                step=1,
+                                value=int(al["qty_p"]),
+                                key=f"akt_p_{prefix_app}_{idx_it}_{k_str}_{b_int}_{idx_a}",
                             )
                         with c_in2:
                             val_c = st.number_input(
-                                f"Pecahan Aktual ({satuan_c})", min_value=0, step=1,
-                                value=int(al["qty_c"]), key=f"akt_c_{prefix_app}_{idx_it}_{k_str}_{b_int}_{idx_a}",
+                                f"Pecahan Aktual ({satuan_c})",
+                                min_value=0,
+                                step=1,
+                                value=int(al["qty_c"]),
+                                key=f"akt_c_{prefix_app}_{idx_it}_{k_str}_{b_int}_{idx_a}",
                             )
 
-                        tambahan_slot = val_p + (1 if val_c > 0 else 0)
+                        tambahan_slot = (1 if pc_aktif_alok else 0) + val_p + (1 if val_c > 0 else 0)
                         slot_rencana_per_baris[(k_str, b_int)] = slot_rencana_per_baris.get((k_str, b_int), 0) + tambahan_slot
                         total_akhir_baris = eksisting_baris + tambahan_slot
                         if total_akhir_baris > max_fisik_baris:
@@ -1355,7 +1582,16 @@ def render_alur_inbound_terpadu(
                                 f"**{jml_ov} palet** akan ditandai `[BAYANGAN - OVERCAPACITY]` untuk audit Outbound.*"
                             )
 
-                        alokasi_aktual.append({"Kolom": k_str, "Baris": b_int, "qty_p": val_p, "qty_c": val_c, "Status": al["Status"]})
+                        alok_upd = {
+                            "Kolom": k_str,
+                            "Baris": b_int,
+                            "qty_p": val_p,
+                            "qty_c": val_c,
+                            "Status": al["Status"],
+                        }
+                        if pc_aktif_alok:
+                            alok_upd["palet_campur"] = pc_aktif_alok
+                        alokasi_aktual.append(alok_upd)
 
                 if indeks_hapus is not None:
                     alokasi.pop(indeks_hapus)
@@ -1432,12 +1668,12 @@ def render_alur_inbound_terpadu(
                         + ". Pastikan angka fisik sudah sesuai sebelum menyimpan."
                     )
 
-                if not any(x["qty_p"] > 0 or x["qty_c"] > 0 for x in alokasi_aktual):
+                if not any(x["qty_p"] > 0 or x["qty_c"] > 0 or x.get("palet_campur") for x in alokasi_aktual):
                     semua_item_valid = False
 
         draft_sig_s7 = "S7|" + "|".join(
             f"{it.get('jenis_inbound', 'REGULER')}:{it['item']}:{it['in_lot']}:"
-            + ",".join(f"{x['Kolom']}-{x['Baris']}:{x['qty_p']}:{x['qty_c']}" for x in (it.get("alokasi_terpilih") or []))
+            + ",".join(f"{x['Kolom']}-{x['Baris']}:{x['qty_p']}:{x['qty_c']}:{bool(x.get('palet_campur'))}" for x in (it.get("alokasi_terpilih") or []))
             for it in in_cart
         )
         if st.session_state.get("_last_draft_sig") != draft_sig_s7:
@@ -1471,9 +1707,21 @@ def render_alur_inbound_terpadu(
                             if qc_info_lot.get("status") in {"APPROVED", "SKIPPED"}
                             else ""
                         )
-                        alok_valid = [x for x in (it_data.get("alokasi_terpilih") or []) if x["qty_p"] > 0 or x["qty_c"] > 0]
-                        for al in alok_valid:
-                            kolom_unik_set.add(al["Kolom"])
+                        alok_valid = []
+                        for x in (it_data.get("alokasi_terpilih") or []):
+                            if x["qty_p"] > 0 or x["qty_c"] > 0 or x.get("palet_campur"):
+                                x_copy = x.copy()
+                                if x_copy.get("palet_campur"):
+                                    pc_c = x_copy["palet_campur"].copy()
+                                    qc_info_camp = get_status_qc_lot(qc_map, part_aktif, pc_c["lot_number"])
+                                    pc_c["approval_qc"] = (
+                                        f"{qc_info_camp['status']} ({qc_info_camp.get('qc_by', '-')})"
+                                        if qc_info_camp.get("status") in {"APPROVED", "SKIPPED"}
+                                        else ""
+                                    )
+                                    x_copy["palet_campur"] = pc_c
+                                alok_valid.append(x_copy)
+                                kolom_unik_set.add(x_copy["Kolom"])
 
                         batch_payload.append(
                             {
@@ -1503,12 +1751,16 @@ def render_alur_inbound_terpadu(
                             satuan_c = it_data["in_tipe_c"]
                             sisi_masuk = it_data.get("in_sisi_masuk", default_sisi_masuk)
                             sisi_str = "DEPAN (Push-Back)" if sisi_masuk == "DEPAN" else "BELAKANG (Normal)"
-                            alok_valid = [x for x in (it_data.get("alokasi_terpilih") or []) if x["qty_p"] > 0 or x["qty_c"] > 0]
+                            alok_valid = [
+                                x for x in (it_data.get("alokasi_terpilih") or [])
+                                if x["qty_p"] > 0 or x["qty_c"] > 0 or x.get("palet_campur")
+                            ]
                             meta_it = _meta_jenis_inbound(it_data.get("jenis_inbound"), jenis_log)
                             jenis_log_item = meta_it["jenis_log"]
 
                             tot_p_akt = sum(x["qty_p"] for x in alok_valid)
                             tot_c_akt = sum(x["qty_c"] for x in alok_valid)
+                            tot_camp_akt = sum(1 for x in alok_valid if x.get("palet_campur"))
                             target_p_awal = int(it_data["in_qty_p"] or 0)
                             target_c_awal = int(it_data["in_qty_c"] or 0)
 
@@ -1521,24 +1773,54 @@ def render_alur_inbound_terpadu(
                                 teks_keterangan += f" | Catatan: {catatan_operator.strip()}"
 
                             ringkasan_rak = []
+                            info_campur_tele = ""
                             for al in alok_valid:
-                                catat_log_mutasi(
-                                    jenis_log_item,
-                                    al["Kolom"],
-                                    al["Baris"],
-                                    it_data["item"],
-                                    part_aktif,
-                                    lot_aktif,
-                                    al["qty_p"],
-                                    al["qty_c"],
-                                    0,
-                                    teks_keterangan,
-                                )
+                                pc_log = al.get("palet_campur")
+                                if pc_log:
+                                    is_pec_cmp = "pecahan" in clean_str(pc_log.get("keterangan")).lower()
+                                    tot_unit_cmp = int(pc_log["qty_lama"]) + int(pc_log["qty_baru"])
+                                    ket_log_cmp = (
+                                        f"{teks_keterangan} | Campur 2 Lot: "
+                                        f"{pc_log['lot_lama']}={pc_log['qty_lama']} + {pc_log['lot_baru']}={pc_log['qty_baru']}"
+                                    )
+                                    catat_log_mutasi(
+                                        jenis_log_item,
+                                        al["Kolom"],
+                                        al["Baris"],
+                                        it_data["item"],
+                                        part_aktif,
+                                        pc_log["lot_number"],
+                                        0 if is_pec_cmp else 1,
+                                        tot_unit_cmp if is_pec_cmp else 0,
+                                        0,
+                                        ket_log_cmp,
+                                    )
+                                    info_campur_tele = (
+                                        f"🔀 <b>Palet Campur:</b> <code>{escape_html(pc_log['lot_number'])}</code> "
+                                        f"({pc_log['qty_lama']} + {pc_log['qty_baru']} {satuan_c}) di {al['Kolom']}-{al['Baris']}\n"
+                                    )
+
+                                if al["qty_p"] > 0 or al["qty_c"] > 0:
+                                    catat_log_mutasi(
+                                        jenis_log_item,
+                                        al["Kolom"],
+                                        al["Baris"],
+                                        it_data["item"],
+                                        part_aktif,
+                                        lot_aktif,
+                                        al["qty_p"],
+                                        al["qty_c"],
+                                        0,
+                                        teks_keterangan,
+                                    )
+
+                                cmp_str = "1P Campur+" if pc_log else ""
                                 p_str = f"+{al['qty_c']}{satuan_c}" if al["qty_c"] > 0 else ""
-                                ringkasan_rak.append(f"{al['Kolom']}-{al['Baris']} ({al['qty_p']}P{p_str})")
+                                ringkasan_rak.append(f"{al['Kolom']}-{al['Baris']} ({cmp_str}{al['qty_p']}P{p_str})")
 
                             lokasi_gabungan = ", ".join(ringkasan_rak)
                             pecahan_tele = f", {tot_c_akt} {satuan_c}" if tot_c_akt > 0 else ""
+                            camp_tele_qty = f" + {tot_camp_akt} Palet Campur" if tot_camp_akt > 0 else ""
                             prefix_nomor = f"{idx_it}. " if len(in_cart) > 1 else ""
                             baris_jenis_tele = f"🏷️ <b>Jenis:</b> {escape_html(meta_it['label'])}\n" if meta_it["kode"] != "REGULER" else ""
 
@@ -1546,12 +1828,13 @@ def render_alur_inbound_terpadu(
                                 f"📦 <b>{prefix_nomor}Item:</b> {escape_html(it_data['item'])}\n"
                                 f"{baris_jenis_tele}"
                                 f"🔖 <b>Lot:</b> <code>{escape_html(lot_aktif)}</code>\n"
-                                f"📊 <b>Total Aktual:</b> {tot_p_akt} Pallet{pecahan_tele}\n"
+                                f"{info_campur_tele}"
+                                f"📊 <b>Total Aktual:</b> {tot_p_akt} Pallet{pecahan_tele}{camp_tele_qty}\n"
                                 f"📍 <b>Penempatan:</b> {escape_html(lokasi_gabungan)} ({sisi_str})"
                             )
                             tag_undo = f" ({meta_it['label']})" if meta_it["kode"] != "REGULER" else ""
                             ringkasan_undo_items.append(
-                                f"[{it_data['item']}{tag_undo} | Lot: {lot_aktif}] {tot_p_akt}P{pecahan_tele} -> {lokasi_gabungan}"
+                                f"[{it_data['item']}{tag_undo} | Lot: {lot_aktif}] {tot_p_akt}P{pecahan_tele}{camp_tele_qty} -> {lokasi_gabungan}"
                             )
 
                         pesan_tele = (
@@ -1575,7 +1858,7 @@ def render_alur_inbound_terpadu(
                         st.toast(msg_sukses, icon="✅")
                         keys_clear = [
                             "kategori", "gramasi", "item", "pilih_part", "mode_transaksi", "in_cart",
-                            "in_jenis_inbound", "in_lot", "in_qty_p", "in_qty_c", "in_tipe_c",
+                            "in_jenis_inbound", "in_palet_campur", "in_lot", "in_qty_p", "in_qty_c", "in_tipe_c",
                             "in_sisi_masuk", "in_rak_skip", "alokasi_terpilih",
                         ] + (list(reset_keys) if reset_keys else [])
                         for k in set(keys_clear):
@@ -1610,12 +1893,19 @@ def render_alur_pengambilan_terpadu(
     pcs_per_pecahan = pcs_per_sac if satuan == "Sak" else pcs_per_box
     pecahan_per_pallet = max(1, total_pcs_pallet // pcs_per_pecahan) if pcs_per_pecahan > 0 else 1
     total_pcs_init = (init_p * total_pcs_pallet) + (init_d * pcs_per_pecahan)
+    komp_campur = parse_tag_campur_2_lot(catatan_rak_lama)
 
     st.markdown(f"### {judul_ambil}")
     with st.container(border=True):
         st.markdown(format_nama_warna_bold(st.session_state.item))
         st.markdown(f"**Lokasi:** Rak {k_pilih}-{b_pilih}  |  **Lot:** `{lot_pilih}`")
         st.info(f"📦 **Stok Tercatat di Rak:** **{init_p} Pallet**, **{init_d} {satuan}** ({total_pcs_init:,} Pcs)")
+        if len(komp_campur) >= 2:
+            rincian_cmp = " + ".join(f"`{l}` ({q} {satuan})" for l, q in komp_campur)
+            st.info(
+                f"🔀 **Palet Gabungan 2 Lot:** {rincian_cmp} — "
+                f"*Pengambilan sebagian otomatis memotong lot lama (`{komp_campur[0][0]}`) terlebih dahulu.*"
+            )
         if has_tag_bayangan(catatan_rak_lama):
             st.warning("👻 **Lorong berstatus Palet Bayangan (Overcapacity):** Tag otomatis dicabut setelah stok keluar diinput.")
 
