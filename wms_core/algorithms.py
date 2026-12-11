@@ -21,57 +21,26 @@ from .rules import (
 from .utils import (
     _safe_int_val,
     clean_str,
+    format_tag_campur_2_lot,
     get_satuan_kemasan,
     get_waktu_jkt,
     parse_fifo_key,
     parse_keterangan,
     parse_lifo_rank,
     parse_qc_detail_label,
+    parse_tag_campur_2_lot,
+    potong_stok_palet_campur,
+    split_lot_numbers,
+    strip_tag_campur_2_lot,
 )
 
 
-def _ekstrak_tanggal_lot(lot_str: str):
-    txt = clean_str(lot_str).upper()
-    if not txt:
-        return None
-
-    # Cek pola 8 digit (DDMMYYYY atau YYYYMMDD)
-    for m8 in re.finditer(r"(?<!\d)(\d{8})(?!\d)", txt):
-        s8 = m8.group(1)
-        try:
-            return date(int(s8[4:8]), int(s8[2:4]), int(s8[0:2]))
-        except ValueError:
-            pass
-        try:
-            return date(int(s8[0:4]), int(s8[4:6]), int(s8[6:8]))
-        except ValueError:
-            pass
-
-    # Cek pola 6 digit (DDMMYY, standar lot pabrik)
-    for m6 in re.finditer(r"(?<!\d)(\d{6})(?!\d)", txt):
-        s6 = m6.group(1)
-        dd, mm, yy = int(s6[0:2]), int(s6[2:4]), int(s6[4:6])
-        try:
-            return date(2000 + yy, mm, dd)
-        except ValueError:
-            pass
-
-    return None
-
-
-def _ekstrak_kronologi_lot(lot_str: str):
-    """
-    Mengembalikan tuple (tanggal_produksi, shift_int) dari kode Lot [Mesin][Grup][Shift][DDMMYY]
-    untuk perbandingan umur kronologis FIFO (nilai lebih kecil = lebih tua).
-    """
-    txt = clean_str(lot_str).upper()
-    if not txt:
-        return None
-
-    for m8 in re.finditer(r"(?<!\d)(\d{8})(?!\d)", txt):
-        s8 = m8.group(1)
-        start_idx = m8.start()
-        shift_char = txt[start_idx - 1] if start_idx > 0 else ""
+def _ekstrak_kronologi_single(txt: str):
+    """Mengekstrak (tanggal_produksi, shift_int) dari satu token lot tunggal."""
+    # Cek pola 8 digit (DDMMYYYY atau YYYYMMDD) dengan opsional 1 digit shift di depannya
+    for m8 in re.finditer(r"(?<!\d)([123])?(\d{8})(?!\d)", txt):
+        shift_char = m8.group(1) or ""
+        s8 = m8.group(2)
         shift_val = int(shift_char) if shift_char in {"1", "2", "3"} else 0
         try:
             return (date(int(s8[4:8]), int(s8[2:4]), int(s8[0:2])), shift_val)
@@ -82,10 +51,10 @@ def _ekstrak_kronologi_lot(lot_str: str):
         except ValueError:
             pass
 
-    for m6 in re.finditer(r"(?<!\d)(\d{6})(?!\d)", txt):
-        s6 = m6.group(1)
-        start_idx = m6.start()
-        shift_char = txt[start_idx - 1] if start_idx > 0 else ""
+    # Cek pola standar lot pabrik: [Shift 1/2/3][DDMMYY] atau [DDMMYY]
+    for m6 in re.finditer(r"(?<!\d)([123])?(\d{6})(?!\d)", txt):
+        shift_char = m6.group(1) or ""
+        s6 = m6.group(2)
         shift_val = int(shift_char) if shift_char in {"1", "2", "3"} else 0
         dd, mm, yy = int(s6[0:2]), int(s6[2:4]), int(s6[4:6])
         try:
@@ -96,11 +65,46 @@ def _ekstrak_kronologi_lot(lot_str: str):
     return None
 
 
+def _ekstrak_tanggal_lot(lot_str: str):
+    krono = _ekstrak_kronologi_lot(lot_str)
+    return krono[0] if krono is not None else None
+
+
+def _ekstrak_kronologi_lot(lot_str: str):
+    """
+    Mengembalikan tuple (tanggal_produksi, shift_int) tertua dari kode Lot tunggal
+    maupun gabungan 2 lot (LOT_LAMA + LOT_BARU) untuk perbandingan umur kronologis FIFO.
+    """
+    parts = split_lot_numbers(lot_str)
+    if not parts:
+        txt = clean_str(lot_str).upper()
+        return _ekstrak_kronologi_single(txt) if txt else None
+
+    krono_list = []
+    for p in parts:
+        k = _ekstrak_kronologi_single(clean_str(p).upper())
+        if k is not None:
+            krono_list.append(k)
+    return min(krono_list) if krono_list else None
+
+
 def _jarak_hari_dari_hari_ini(lot_str: str, hari_ini: date) -> int:
     tgl_lot = _ekstrak_tanggal_lot(lot_str)
     if tgl_lot is None:
         return 999999
     return abs((hari_ini - tgl_lot).days)
+
+
+def _lot_punya_irisan(lot_a: str, lot_b: str) -> bool:
+    a_up = clean_str(lot_a).upper()
+    b_up = clean_str(lot_b).upper()
+    if not a_up or not b_up:
+        return False
+    if a_up == b_up:
+        return True
+    parts_a = {p.upper() for p in split_lot_numbers(a_up)}
+    parts_b = {p.upper() for p in split_lot_numbers(b_up)}
+    return bool(parts_a and parts_b and (parts_a & parts_b))
 
 
 def hitung_kandidat_rak_inbound(
@@ -197,9 +201,9 @@ def hitung_kandidat_rak_inbound(
                 continue
 
             lot_ujung = clean_str(pallet_ujung.get("Lot Number"))
-            sama_lot_ujung = bool(target_lot_clean and lot_ujung.upper() == target_lot_clean)
+            sama_lot_ujung = _lot_punya_irisan(target_lot_clean, lot_ujung)
             sama_lot_any = (
-                (sama_lot_ujung or any(l.upper() == target_lot_clean for l in sejenis_lots))
+                (sama_lot_ujung or any(_lot_punya_irisan(target_lot_clean, l) for l in sejenis_lots))
                 if target_lot_clean
                 else False
             )
@@ -617,7 +621,7 @@ def auto_substitusi_fifo_skip(
                 clean_str(s.get("Jadwal Kirim")) == jk_target
                 and clean_str(s.get("Target Penerima")) == tp_target
                 and clean_str(s.get("Part Number")).upper() == pn_target
-                and clean_str(s.get("Lot Number")).upper() == lot_skip_clean
+                and _lot_punya_irisan(s.get("Lot Number"), lot_skip_clean)
             ):
                 if not alasan_clean:
                     parsed_s = parse_qc_detail_label(clean_str(s.get("Approval QC")))
@@ -665,7 +669,7 @@ def auto_substitusi_fifo_skip(
                 if clean_str(s.get("Jadwal Kirim")) != "" or clean_str(s.get("Target Penerima")) != "":
                     continue
                 lot_s = clean_str(s.get("Lot Number"))
-                if lot_s.upper() == lot_skip_clean:
+                if _lot_punya_irisan(lot_s, lot_skip_clean):
                     continue
 
                 info_qc = get_status_qc_lot(qc_map, pn_target, lot_s, clean_str(s.get("Approval QC")))
@@ -758,6 +762,9 @@ def auto_substitusi_fifo_skip(
                 _catat_pengganti(k_c, cand["baris"], cand["lot"], cand["qc_status"], add_d=qty_slot)
             else:
                 sisa_slot = qty_slot - sisa_butuh_pec
+                cat_slot_awal = clean_str(slot_target.get("Catatan"))
+                komp_c = parse_tag_campur_2_lot(cat_slot_awal)
+
                 slot_target["Keterangan"] = f"Pecahan: {sisa_butuh_pec} {satuan_str}"
                 slot_target["Jadwal Kirim"] = jk_target
                 slot_target["Target Penerima"] = tp_target
@@ -768,10 +775,35 @@ def auto_substitusi_fifo_skip(
                 slot_sisa_bebas["Jadwal Kirim"] = ""
                 slot_sisa_bebas["Target Penerima"] = ""
 
+                lot_pengganti_dicatat = cand["lot"]
+                if len(komp_c) >= 2:
+                    (l1, q1), (l2, q2) = komp_c[0], komp_c[1]
+                    a1 = min(q1, sisa_butuh_pec)
+                    a2 = min(q2, max(0, sisa_butuh_pec - a1))
+                    cat_dasar_c = strip_tag_campur_2_lot(cat_slot_awal)
+                    if a1 > 0 and a2 > 0:
+                        lot_pengganti_dicatat = f"{l1} + {l2}"
+                        tag_a = format_tag_campur_2_lot(l1, a1, l2, a2)
+                        slot_target["Lot Number"] = lot_pengganti_dicatat
+                        slot_target["Catatan"] = f"{tag_a} | {cat_dasar_c}".strip(" |") if cat_dasar_c else tag_a
+                    else:
+                        lot_pengganti_dicatat = l1 if a1 > 0 else l2
+                        slot_target["Lot Number"] = lot_pengganti_dicatat
+                        slot_target["Catatan"] = cat_dasar_c
+
+                    res_sisa_c = potong_stok_palet_campur(
+                        lot_str=cand["lot"],
+                        catatan_str=cat_slot_awal,
+                        qty_ambil=sisa_butuh_pec,
+                        satuan=satuan_str,
+                    )
+                    slot_sisa_bebas["Lot Number"] = res_sisa_c["lot_number"]
+                    slot_sisa_bebas["Catatan"] = res_sisa_c["catatan"]
+
                 pec_splits_to_insert.append((k_c, cand["baris"], cand["orig_idx"], slot_sisa_bebas))
                 kolom_berubah.add(k_c)
                 terpenuhi_pecahan += sisa_butuh_pec
-                _catat_pengganti(k_c, cand["baris"], cand["lot"], cand["qc_status"], add_d=sisa_butuh_pec)
+                _catat_pengganti(k_c, cand["baris"], lot_pengganti_dicatat, cand["qc_status"], add_d=sisa_butuh_pec)
                 sisa_butuh_pec = 0
 
         if pec_splits_to_insert:
