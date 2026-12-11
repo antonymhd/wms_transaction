@@ -288,6 +288,24 @@ def extract_oke_sortir_tags(catatan_str: str) -> list:
     return re.findall(r'\[OKE SORTIR:[^\]]+\]', s, flags=re.IGNORECASE)
 
 
+def parse_tag_campur_2_lot(catatan_str: str) -> list:
+    """Mengekstrak komposisi [(lot_lama, qty_lama), (lot_baru, qty_baru)] dari tag `[CAMPUR 2 LOT: ...]`."""
+    s = clean_str(catatan_str)
+    if not s:
+        return []
+    m = re.search(
+        r'\[CAMPUR 2 LOT:\s*([^=\]]+)=\s*(\d+)\s*\+\s*([^=\]]+)=\s*(\d+)\s*\]',
+        s,
+        flags=re.IGNORECASE,
+    )
+    if not m:
+        return []
+    return [
+        (clean_str(m.group(1)), safe_int(m.group(2), 0)),
+        (clean_str(m.group(3)), safe_int(m.group(4), 0)),
+    ]
+
+
 def format_status_ui(status_code: str) -> tuple:
     """Mengonversi kode status internal ke label lapangan ramah mobile & kelas badge CSS."""
     code = clean_str(status_code).upper()
@@ -383,8 +401,8 @@ def get_master_konversi(part_num: str):
     return isi_pallet, pcs_per_satuan
 
 
-def parse_lot_date(lot_str: str) -> datetime:
-    cleaned = clean_str(lot_str)
+def _parse_single_lot_date(single_lot: str) -> datetime:
+    cleaned = clean_str(single_lot)
     if len(cleaned) >= 6:
         date_str = cleaned[-6:]
         shift_char = cleaned[-7] if len(cleaned) >= 7 and cleaned[-7].isdigit() else '9'
@@ -397,6 +415,17 @@ def parse_lot_date(lot_str: str) -> datetime:
         except Exception:
             return datetime(2099, 12, 31, hour=23)
     return datetime(2099, 12, 31, hour=23)
+
+
+def parse_lot_date(lot_str: str) -> datetime:
+    """Mengurai tanggal & shift lot; untuk palet gabungan 2 lot (`A + B`), mengambil tanggal lot tertua."""
+    cleaned = clean_str(lot_str)
+    if not cleaned:
+        return datetime(2099, 12, 31, hour=23)
+    parts = [p.strip() for p in cleaned.split("+") if p.strip()]
+    if len(parts) > 1:
+        return min(_parse_single_lot_date(p) for p in parts)
+    return _parse_single_lot_date(cleaned)
 
 
 def parse_keterangan_stok(row_ket):
@@ -773,6 +802,7 @@ def agregasi_stok_bebas_per_lot(df_rak: pd.DataFrame, pn: str) -> list:
     )
 
     isi_p, pcs_s = get_master_konversi(pn_clean)
+    sat_lbl = get_satuan_kemasan(pn_clean)
     lot_records = []
 
     for lot, grp_lot in sub.groupby('Lot Number', dropna=False):
@@ -781,6 +811,7 @@ def agregasi_stok_bebas_per_lot(df_rak: pd.DataFrame, pn: str) -> list:
         min_terhalang = 9999
         lokasi_badges = []
         kolom_set = set()
+        campur_totals = {}
 
         grp_lot = grp_lot.sort_values(by=['Kolom', 'Baris', 'Pallet Ke'], ascending=[True, True, True])
         for (kol, bar), grp_loc in grp_lot.groupby(['Kolom', 'Baris'], sort=True):
@@ -790,6 +821,8 @@ def agregasi_stok_bebas_per_lot(df_rak: pd.DataFrame, pn: str) -> list:
                 u_loc += du
                 p_loc += dp
                 e_loc += de
+                for l_part, q_part in parse_tag_campur_2_lot(r.get('Catatan', '')):
+                    campur_totals[l_part] = campur_totals.get(l_part, 0) + q_part
 
             if u_loc == 0 and p_loc == 0 and e_loc == 0:
                 continue
@@ -810,7 +843,7 @@ def agregasi_stok_bebas_per_lot(df_rak: pd.DataFrame, pn: str) -> list:
             if u_loc > 0:
                 qty_parts.append(f"{u_loc} Plt")
             if p_loc > 0:
-                qty_parts.append(f"{p_loc} {get_satuan_kemasan(pn_clean)}")
+                qty_parts.append(f"{p_loc} {sat_lbl}")
             if e_loc > 0:
                 qty_parts.append(f"{e_loc} pcs")
             akses_tag = "Depan" if terhalang == 0 else f"Terhalang {terhalang} Plt"
@@ -823,11 +856,31 @@ def agregasi_stok_bebas_per_lot(df_rak: pd.DataFrame, pn: str) -> list:
             min_terhalang = 0
 
         tgl_dt = parse_lot_date(lot_clean)
-        tgl_str = tgl_dt.strftime("%d-%m-%Y") if tgl_dt.year != 2099 else "-"
+        lot_parts = [p.strip() for p in lot_clean.split("+") if p.strip()]
+        if len(lot_parts) > 1:
+            tgl_parts = []
+            for lp in lot_parts:
+                dt_p = _parse_single_lot_date(lp)
+                if dt_p.year != 2099:
+                    s_p = dt_p.strftime("%d-%m-%Y")
+                    if s_p not in tgl_parts:
+                        tgl_parts.append(s_p)
+            tgl_str = " & ".join(tgl_parts) if tgl_parts else "-"
+        else:
+            tgl_str = tgl_dt.strftime("%d-%m-%Y") if tgl_dt.year != 2099 else "-"
+
         tot_pcs = (tot_u * isi_p) + (tot_p * pcs_s) + tot_e if isi_p > 0 else tot_e
+        is_campur = bool(campur_totals) or (len(lot_parts) > 1)
+        campur_detail = (
+            " + ".join(f"{l_k} ({q_v} {sat_lbl})" for l_k, q_v in campur_totals.items())
+            if campur_totals
+            else ""
+        )
 
         lot_records.append({
             "Lot Number": lot_clean,
+            "Is Campur": is_campur,
+            "Campur Detail": campur_detail,
             "Tgl Prod": tgl_str,
             "Tgl_Sort": tgl_dt,
             "Min_Terhalang": int(min_terhalang),
@@ -1210,7 +1263,6 @@ def hitung_pemotongan_oke_sortir(pn: str, crow: dict, qty_dus_sortir: int) -> di
         sisa_p = sisa_pcs // isi_p
         rem = sisa_pcs % isi_p
         sisa_d = rem // pcs_s
-        sisa_ec = rem % pcs_s
         return {
             "valid": True,
             "sisa_p": int(sisa_p),
@@ -1220,7 +1272,6 @@ def hitung_pemotongan_oke_sortir(pn: str, crow: dict, qty_dus_sortir: int) -> di
         }
 
     if isi_p > 0:
-        order_pcs = (tgt_p * isi_p) + tgt_ec
         return {
             "valid": False,
             "error": f"Item {pn} tidak memiliki rasio Dus/Sak per palet di Master_Produk.csv."
@@ -1353,6 +1404,7 @@ if not st.session_state.get('rqc_authenticated', False):
         else:
             st.error("❌ PIN salah! Akses ditolak.")
     st.stop()
+
 # ==========================================================
 # 7. TOP NAVIGATION BAR (SATU JEMPOL) & BANNER UNDO
 # ==========================================================
@@ -1833,16 +1885,25 @@ else:
             and not cust_cov_map[tp]["is_contig_150_met"]
         ]
 
+        campur_badge_html = (
+            " <span class='rqc-badge bg-blue'>🔀 Palet Campur</span>"
+            if lot_obj.get("Is Campur")
+            else ""
+        )
+
         with st.container(border=True):
             st.markdown(
                 f"#### #{idx_lot} • Lot `{lt_name}`  "
-                f"<span class='rqc-badge bg-gray'>{lot_obj['Akses Lorong']}</span>",
+                f"<span class='rqc-badge bg-gray'>{lot_obj['Akses Lorong']}</span>"
+                f"{campur_badge_html}",
                 unsafe_allow_html=True
             )
             st.markdown(
                 f"📦 Stok: **{format_qty_ringkas(lot_obj['Stok Palet'], lot_obj['Stok Pecahan'], sat_item, lot_obj['Total Pcs'])}** "
                 f"• Prod: **{lot_obj['Tgl Prod']}**"
             )
+            if lot_obj.get("Campur Detail"):
+                st.markdown(f"🔀 Komposisi: **{lot_obj['Campur Detail']}**")
             st.caption(f"📍 Rak: {lot_obj['Lokasi Detail']}")
 
             app_badge_txt = ", ".join(approved_by_custs) if approved_by_custs else "Belum ada"
