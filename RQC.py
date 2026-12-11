@@ -622,7 +622,7 @@ def update_jadwal_pengiriman_fields(j_id: int, fields_dict: dict):
         supabase.table(TBL_JADWAL_PENGIRIMAN).update(fallback_payload).eq("id", j_id).execute()
 
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=15)
 def load_all_rak_ag() -> pd.DataFrame:
     semua = []
     step = 1000
@@ -659,7 +659,7 @@ def load_all_rak_ag() -> pd.DataFrame:
     return df
 
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=15)
 def load_jadwal_aktif() -> pd.DataFrame:
     try:
         res = (
@@ -912,8 +912,9 @@ def hitung_cakupan_customer(
     tgt_pcs = safe_int(j_row.get("Qty_Pcs"), 0)
     isi_p, pcs_s = get_master_konversi(pn)
 
-    if tgt_pcs <= 0 and isi_p > 0:
-        tgt_pcs = (tgt_p * isi_p) + (tgt_d * pcs_s)
+    if isi_p > 0:
+        if tgt_p > 0 or tgt_d > 0:
+            tgt_pcs = (tgt_p * isi_p) + (tgt_d * pcs_s)
 
     contig_p = apply_150_contingency(tgt_p)
     contig_d = apply_150_contingency(tgt_d)
@@ -1012,7 +1013,7 @@ def pilih_lot_fifo_untuk_item(
         tgt_p = safe_int(crow.get("Qty_Pallet"), 0)
         tgt_d = safe_int(crow.get("Qty_Pecahan"), 0)
         tgt_pcs = safe_int(crow.get("Qty_Pcs"), 0)
-        if tgt_pcs <= 0 and isi_p > 0:
+        if isi_p > 0 and (tgt_p > 0 or tgt_d > 0):
             tgt_pcs = (tgt_p * isi_p) + (tgt_d * pcs_s)
 
         cust_specs.append({
@@ -1248,17 +1249,26 @@ def terapkan_aksi_venn_lot(
 def hitung_pemotongan_oke_sortir(pn: str, crow: dict, qty_dus_sortir: int) -> dict:
     """
     Menghitung konversi pengurangan Order Kirim dari rak saat QC menyisipkan stok dari Area Oke Sortir.
+    Catatan: Kolom Qty_Pcs pada tabel jadwal_pengiriman menyimpan total pcs keseluruhan,
+    bukan sisa eceran di luar palet/dus.
     """
     isi_p, pcs_s = get_master_konversi(pn)
     tgt_p = safe_int(crow.get("Qty_Pallet"), 0)
     tgt_d = safe_int(crow.get("Qty_Pecahan"), 0)
-    tgt_ec = safe_int(crow.get("Qty_Pcs"), 0)
+    tgt_pcs_col = safe_int(crow.get("Qty_Pcs"), 0)
 
     if isi_p > 0 and pcs_s > 0:
-        order_pcs = tgt_ec if (tgt_ec > 0 and tgt_p == 0 and tgt_d == 0) else ((tgt_p * isi_p) + (tgt_d * pcs_s) + tgt_ec)
+        if tgt_p > 0 or tgt_d > 0:
+            order_pcs = (tgt_p * isi_p) + (tgt_d * pcs_s)
+        else:
+            order_pcs = tgt_pcs_col
+
         sortir_pcs = qty_dus_sortir * pcs_s
         if sortir_pcs > order_pcs:
-            return {"valid": False, "error": f"Jumlah Oke Sortir ({sortir_pcs:,} pcs) melebihi sisa Order Kirim ({order_pcs:,} pcs)!"}
+            return {
+                "valid": False,
+                "error": f"Jumlah Oke Sortir ({sortir_pcs:,} pcs) melebihi sisa Order Kirim ({order_pcs:,} pcs)!",
+            }
         sisa_pcs = order_pcs - sortir_pcs
         sisa_p = sisa_pcs // isi_p
         rem = sisa_pcs % isi_p
@@ -1274,7 +1284,7 @@ def hitung_pemotongan_oke_sortir(pn: str, crow: dict, qty_dus_sortir: int) -> di
     if isi_p > 0:
         return {
             "valid": False,
-            "error": f"Item {pn} tidak memiliki rasio Dus/Sak per palet di Master_Produk.csv."
+            "error": f"Item {pn} tidak memiliki rasio Dus/Sak per palet di Master_Produk.csv.",
         }
 
     if qty_dus_sortir > tgt_d:
@@ -1284,7 +1294,7 @@ def hitung_pemotongan_oke_sortir(pn: str, crow: dict, qty_dus_sortir: int) -> di
         "valid": True,
         "sisa_p": tgt_p,
         "sisa_d": tgt_d - qty_dus_sortir,
-        "sisa_pcs": tgt_ec,
+        "sisa_pcs": max(0, tgt_pcs_col),
         "sortir_pcs": 0,
     }
 
