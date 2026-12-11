@@ -370,17 +370,23 @@ def set_kategori_produk(nama):
 
 
 def parse_fifo_lot_key(lot_str):
-    """Kunci urut FIFO murni dari nomor lot (YYMMDD + Shift)."""
-    s = clean_str(lot_str)
-    m_sh = re.search(r'([123])(\d{2})(\d{2})(\d{2})$', s)
-    if m_sh:
-        sh, dd, mm, yy = m_sh.groups()
-        return f"{yy}{mm}{dd}{sh}"
-    m_dt = re.search(r'(\d{2})(\d{2})(\d{2})$', s)
-    if m_dt:
-        dd, mm, yy = m_dt.groups()
-        return f"{yy}{mm}{dd}0"
-    return "9999999"
+    """Kunci urut FIFO murni dari nomor lot (YYMMDD + Shift) — mengambil lot tertua jika campur."""
+    parts = extract_individual_lots(lot_str)
+    targets = parts if parts else [clean_str(lot_str)]
+    keys = []
+    for s in targets:
+        m_sh = re.search(r'([123])(\d{2})(\d{2})(\d{2})$', s)
+        if m_sh:
+            sh, dd, mm, yy = m_sh.groups()
+            keys.append(f"{yy}{mm}{dd}{sh}")
+            continue
+        m_dt = re.search(r'(\d{2})(\d{2})(\d{2})$', s)
+        if m_dt:
+            dd, mm, yy = m_dt.groups()
+            keys.append(f"{yy}{mm}{dd}0")
+            continue
+        keys.append("9999999")
+    return min(keys) if keys else "9999999"
 
 
 def get_master_konversi(df_master, part_num):
@@ -393,6 +399,147 @@ def get_master_konversi(df_master, part_num):
     col_satuan = 'Sac / Pallet' if pn.endswith('C') else 'Box / Pallet'
     pcs_per_satuan = safe_int(m_row.get(col_satuan), 0)
     return isi_pallet, pcs_per_satuan
+
+
+def get_unit_per_pallet(df_master, part_num) -> int:
+    """Mengambil kapasitas maksimal Dus/Sak per 1 Palet Utuh dari Master_Produk.csv."""
+    isi_p, pcs_s = get_master_konversi(df_master, part_num)
+    if isi_p > 0 and pcs_s > 0:
+        return int(isi_p // pcs_s)
+    return 0
+
+
+# ==========================================================
+# 3B. HELPER PALET CAMPUR 2 LOT (SELARAS DENGAN WMS_CORE)
+# ==========================================================
+def extract_individual_lots(lot_str: str) -> list:
+    """Memecah string Lot Number ('LOT1 + LOT2') menjadi daftar lot individual."""
+    s = clean_str(lot_str)
+    if not s or s.lower() in ["-", "0"]:
+        return []
+    return [p.strip() for p in s.split("+") if p.strip() and p.strip() not in ["-", "0"]]
+
+
+def parse_tag_campur_2_lot(catatan_str: str) -> list:
+    """Mengekstrak [(lot_lama, qty_lama), (lot_baru, qty_baru)] dari tag `[CAMPUR 2 LOT: ...]`."""
+    s = clean_str(catatan_str)
+    if not s:
+        return []
+    m = re.search(
+        r'\[CAMPUR 2 LOT:\s*([^=\]]+)=\s*(\d+)\s*\+\s*([^=\]]+)=\s*(\d+)\s*\]',
+        s,
+        flags=re.IGNORECASE,
+    )
+    if not m:
+        return []
+    return [
+        (clean_str(m.group(1)), safe_int(m.group(2), 0)),
+        (clean_str(m.group(3)), safe_int(m.group(4), 0)),
+    ]
+
+
+def strip_tag_campur_2_lot(catatan_str: str) -> str:
+    """Menghapus tag `[CAMPUR 2 LOT: ...]` dari string Catatan sambil mempertahankan catatan lain."""
+    s = clean_str(catatan_str)
+    if not s:
+        return ""
+    cleaned = re.sub(r'\[CAMPUR 2 LOT:[^\]]+\]', '', s, flags=re.IGNORECASE)
+    return re.sub(r'\s*\|\s*\|\s*', ' | ', cleaned).strip(" |").strip()
+
+
+def build_tag_campur_2_lot(lot1: str, qty1: int, lot2: str, qty2: int) -> str:
+    return f"[CAMPUR 2 LOT: {clean_str(lot1)}={safe_int(qty1)} + {clean_str(lot2)}={safe_int(qty2)}]"
+
+
+def upsert_tag_campur_in_catatan(catatan_str: str, lot1: str, qty1: int, lot2: str, qty2: int) -> str:
+    base_cat = strip_tag_campur_2_lot(catatan_str)
+    tag = build_tag_campur_2_lot(lot1, qty1, lot2, qty2)
+    return f"{base_cat} | {tag}".strip(" |") if base_cat else tag
+
+
+def reconstruct_tag_campur_from_log(log_row: dict) -> str:
+    """Merekonstruksi tag `[CAMPUR 2 LOT: ...]` dari log mutasi jika transaksi palet campur di-reversal."""
+    combined_txt = f"{clean_str(log_row.get('Detail Sistem'))} | {clean_str(log_row.get('Keterangan'))}"
+    existing_pairs = parse_tag_campur_2_lot(combined_txt)
+    if len(existing_pairs) == 2:
+        (l1, q1), (l2, q2) = existing_pairs
+        return build_tag_campur_2_lot(l1, q1, l2, q2)
+    m = re.search(
+        r'Campur:\s*([^(\|]+?)\s*\((\d+)\s*(?:Dus|Sak|Box|Sac|Nictainer|Qty)\)\s*\+\s*([^(\|]+?)\s*\((\d+)\s*(?:Dus|Sak|Box|Sac|Nictainer|Qty)\)',
+        combined_txt,
+        flags=re.IGNORECASE,
+    )
+    if m:
+        return build_tag_campur_2_lot(m.group(1), safe_int(m.group(2)), m.group(3), safe_int(m.group(4)))
+    return ""
+
+
+def merge_two_lots_into_slot(slot_dict: dict, add_lot: str, add_dus: int, add_eceran: int, unit_per_pallet: int, extra_catatan: str = ""):
+    """
+    Menggabungkan pecahan lot baru ke dalam 1 slot palet pecahan eksisting (maks 2 lot per palet).
+    Mengembalikan (updated_slot_dict, info_ringkas_str, err_msg_str).
+    """
+    slot = copy.deepcopy(slot_dict)
+    ex_lot_raw = clean_str(slot.get('Lot Number'))
+    ex_lots = extract_individual_lots(ex_lot_raw)
+    ex_pec, ex_ec = parse_keterangan(slot.get('Keterangan'))
+    ex_cat = clean_str(slot.get('Catatan'))
+    new_lot = clean_str(add_lot)
+
+    if ex_ec > 0 or add_eceran > 0:
+        return None, "", "❌ Penggabungan palet hanya berlaku untuk satuan Dus/Sak utuh (tanpa eceran pcs)."
+
+    tot_dus = ex_pec + safe_int(add_dus)
+    if unit_per_pallet > 0 and tot_dus > unit_per_pallet:
+        return None, "", f"❌ Total gabungan ({tot_dus}) melebihi kapasitas 1 palet penuh ({unit_per_pallet})!"
+
+    # Kasus 1: Lot sama persis -> cukup tambahkan jumlah dus/sak tanpa tag campur
+    if len(ex_lots) == 1 and ex_lots[0].upper() == new_lot.upper():
+        new_lot_final = ex_lots[0]
+        new_cat_final = strip_tag_campur_2_lot(ex_cat)
+        info_str = f"{new_lot_final} ({tot_dus})"
+    # Kasus 2: Slot eksisting masih 1 lot berbeda -> gabung jadi palet campur 2 lot (FIFO: lot lama + lot baru)
+    elif len(ex_lots) == 1 and ex_lots[0].upper() != new_lot.upper():
+        l_lama = ex_lots[0]
+        q_lama = ex_pec
+        l_baru = new_lot
+        q_baru = safe_int(add_dus)
+        # Urutkan FIFO agar lot lebih lama tetap di kiri
+        if parse_fifo_lot_key(l_baru) < parse_fifo_lot_key(l_lama):
+            l_lama, q_lama, l_baru, q_baru = l_baru, q_baru, l_lama, q_lama
+        new_lot_final = f"{l_lama} + {l_baru}"
+        new_cat_final = upsert_tag_campur_in_catatan(ex_cat, l_lama, q_lama, l_baru, q_baru)
+        info_str = f"Campur: {l_lama} ({q_lama}) + {l_baru} ({q_baru})"
+    # Kasus 3: Slot eksisting sudah campur 2 lot -> hanya boleh tambah jika lot baru cocok dengan salah satu dari 2 lot
+    elif len(ex_lots) == 2:
+        pairs = parse_tag_campur_2_lot(ex_cat)
+        if len(pairs) != 2:
+            return None, "", "❌ Tag komposisi 2 lot pada palet eksisting tidak terbaca."
+        (l1, q1), (l2, q2) = pairs
+        if new_lot.upper() == l1.upper():
+            q1 += safe_int(add_dus)
+        elif new_lot.upper() == l2.upper():
+            q2 += safe_int(add_dus)
+        else:
+            return None, "", f"❌ Palet ini sudah berisi 2 lot ({l1} & {l2}). Maksimal 2 lot dalam 1 palet!"
+        new_lot_final = f"{l1} + {l2}"
+        new_cat_final = upsert_tag_campur_in_catatan(ex_cat, l1, q1, l2, q2)
+        info_str = f"Campur: {l1} ({q1}) + {l2} ({q2})"
+    else:
+        return None, "", "❌ Struktur lot palet eksisting tidak mendukung penggabungan."
+
+    if clean_str(extra_catatan) and clean_str(extra_catatan) not in new_cat_final:
+        new_cat_final = f"{new_cat_final} | {clean_str(extra_catatan)}".strip(" |")
+
+    slot['Lot Number'] = new_lot_final
+    slot['Catatan'] = new_cat_final
+    # Jika gabungan pas 1 palet penuh sesuai Master, Keterangan kosong (Utuh), namun Lot & Tag Campur tetap tersimpan
+    if unit_per_pallet > 0 and tot_dus == unit_per_pallet:
+        slot['Keterangan'] = ""
+    else:
+        slot['Keterangan'] = format_keterangan(tot_dus, 0)
+
+    return slot, info_str, ""
 
 
 def hitung_konversi_mutasi_pcs(df_master, part_num, awal_p, awal_d, awal_pcs, sisa_p, sisa_d, sisa_pcs):
@@ -518,6 +665,7 @@ def build_picking_cards(baris_num, kolom_id, baris_records):
             'Nama Item': 'RAK KOSONG',
             'Part Number': '-',
             'Lot Produksi': '-',
+            'Komposisi Campur': '-',
             'Palet ke': '-',
             'Jumlah': '-',
             'Status QC': '-',
@@ -531,14 +679,15 @@ def build_picking_cards(baris_num, kolom_id, baris_records):
         nama = clean_str(item.get('Nama Produk'))
         p_idx = safe_int(item.get('Pallet Ke'), 0)
         ket = clean_str(item.get('Keterangan'))
+        cat = clean_str(item.get('Catatan'))
         qc_val = clean_str(item.get('Approval QC'))
 
         if runs and runs[-1]['pn'] == pn and runs[-1]['lot'] == lot:
-            runs[-1]['items'].append((p_idx, ket))
+            runs[-1]['items'].append((p_idx, ket, cat))
             if qc_val and not runs[-1]['qc']:
                 runs[-1]['qc'] = qc_val
         else:
-            runs.append({'pn': pn, 'lot': lot, 'nama': nama, 'qc': qc_val, 'items': [(p_idx, ket)]})
+            runs.append({'pn': pn, 'lot': lot, 'nama': nama, 'qc': qc_val, 'items': [(p_idx, ket, cat)]})
 
     cards = []
     for r in runs:
@@ -546,16 +695,19 @@ def build_picking_cards(baris_num, kolom_id, baris_records):
         end_p = r['items'][-1][0]
         palet_range = f"{start_p}" if start_p == end_p else f"{start_p}-{end_p}"
 
+        satuan = get_satuan_kemasan(r['pn'])
         utuh_cnt, dus_sak_cnt, pcs_cnt = 0, 0, 0
-        for _, ket in r['items']:
+        campur_totals = {}
+        for _, ket, cat in r['items']:
             if 'pecahan' in ket.lower() or 'eceran' in ket.lower():
                 p_val, e_val = parse_keterangan(ket)
                 dus_sak_cnt += p_val
                 pcs_cnt += e_val
             else:
                 utuh_cnt += 1
+            for l_part, q_part in parse_tag_campur_2_lot(cat):
+                campur_totals[l_part] = campur_totals.get(l_part, 0) + q_part
 
-        satuan = get_satuan_kemasan(r['pn'])
         qty_parts = []
         if utuh_cnt > 0:
             qty_parts.append(f"{utuh_cnt}P")
@@ -565,11 +717,18 @@ def build_picking_cards(baris_num, kolom_id, baris_records):
             qty_parts.append(f"{pcs_cnt} pcs")
         jumlah_str = " + ".join(qty_parts) if qty_parts else "0P"
 
+        campur_str = (
+            " + ".join(f"{lk}: {qv} {satuan}" for lk, qv in campur_totals.items())
+            if campur_totals
+            else ("Palet Campur 2 Lot" if len(extract_individual_lots(r['lot'])) > 1 else "-")
+        )
+
         cards.append({
             'Lokasi': lokasi_label,
             'Nama Item': r['nama'],
             'Part Number': r['pn'],
             'Lot Produksi': r['lot'] or '-',
+            'Komposisi Campur': campur_str,
             'Palet ke': palet_range,
             'Jumlah': jumlah_str,
             'Status QC': r['qc'] or 'Pending QC',
@@ -586,6 +745,12 @@ def render_print_html(cards_list, judul_cetak, waktu_cetak):
         nama = html.escape(str(c['Nama Item']))
         pn = html.escape(str(c['Part Number']))
         lot = html.escape(str(c['Lot Produksi']))
+        campur_val = str(c.get('Komposisi Campur', '-'))
+        campur_html = (
+            f"<div class='campur-tag'>🔀 {html.escape(campur_val)}</div>"
+            if campur_val and campur_val != "-"
+            else ""
+        )
         palet = html.escape(str(c['Palet ke']))
         jml = html.escape(str(c['Jumlah']))
         qc_st = html.escape(str(c.get('Status QC', '-')))
@@ -599,10 +764,10 @@ def render_print_html(cards_list, judul_cetak, waktu_cetak):
                         <th colspan="6">{lok}</th>
                     </tr>
                     <tr class="col-header">
-                        <th style="width: 34%;">Nama Item</th>
-                        <th style="width: 15%;">Part Number</th>
-                        <th style="width: 13%;">Lot Produksi</th>
-                        <th style="width: 10%;">Palet ke</th>
+                        <th style="width: 31%;">Nama Item</th>
+                        <th style="width: 14%;">Part Number</th>
+                        <th style="width: 18%;">Lot Produksi</th>
+                        <th style="width: 9%;">Palet ke</th>
                         <th style="width: 14%;">Jumlah</th>
                         <th style="width: 14%;">Status QC</th>
                     </tr>
@@ -611,7 +776,7 @@ def render_print_html(cards_list, judul_cetak, waktu_cetak):
                     <tr class="{row_class}">
                         <td>{nama}</td>
                         <td>{pn}</td>
-                        <td>{lot}</td>
+                        <td>{lot}{campur_html}</td>
                         <td class="center">{palet}</td>
                         <td class="bold">{jml}</td>
                         <td>{qc_st}</td>
@@ -647,6 +812,7 @@ def render_print_html(cards_list, judul_cetak, waktu_cetak):
         tr.empty-row td {{ color: #64748b; font-style: italic; }}
         td.center {{ text-align: center; }}
         td.bold {{ font-weight: bold; }}
+        .campur-tag {{ font-size: 10.5px; color: #5b21b6; font-weight: bold; margin-top: 2px; }}
         @media print {{
             .toolbar {{ display: none !important; }}
             body {{ margin: 0; }}
@@ -716,8 +882,13 @@ def summarize_lot_groups(baris_records):
     return groups
 
 
-def apply_slot_reduction(records_list, baris_num, g_key, sisa_utuh, sisa_dus, sisa_pcs, catatan_tambahan=""):
-    """Mengurangi slot dari baris rak secara immutable."""
+def apply_slot_reduction(records_list, baris_num, g_key, sisa_utuh, sisa_dus, sisa_pcs, catatan_tambahan="", unit_per_pallet=0):
+    """
+    Mengurangi slot dari baris rak secara immutable.
+    Jika grup merupakan palet campur 2 lot (`[CAMPUR 2 LOT: L1=Q1 + L2=Q2]`), pengurangan dus/sak
+    otomatis memotong porsi lot lama (FIFO) terlebih dahulu; jika lot lama habis, palet kembali
+    menjadi 1 lot tunggal secara otomatis.
+    """
     df_lot = pd.DataFrame([
         d for d in records_list
         if match_g_key(d, g_key) and is_same_baris(d, baris_num) and is_valid_item(d)
@@ -747,6 +918,29 @@ def apply_slot_reduction(records_list, baris_num, g_key, sisa_utuh, sisa_dus, si
                 continue
 
             c_lama = clean_str(d.get('Catatan'))
+            pairs_campur = parse_tag_campur_2_lot(c_lama)
+
+            # Penyesuaian komposisi FIFO untuk Palet Campur 2 Lot
+            if len(pairs_campur) == 2 and (max_sisa_pallet is not None and p_val == max_sisa_pallet):
+                (l1, q1), (l2, q2) = pairs_campur
+                tot_awal_campur = q1 + q2
+                # Total dus yang tersisa pada palet pecahan ini
+                sisa_dus_palet = safe_int(sisa_dus) if (sisa_dus > 0 or sisa_pcs > 0) else (unit_per_pallet if unit_per_pallet > 0 else tot_awal_campur)
+                keluar_dus_palet = max(0, tot_awal_campur - sisa_dus_palet)
+
+                if keluar_dus_palet >= q1:
+                    # Lot pertama (lama) habis terambil -> tinggal Lot kedua saja
+                    sisa_q2 = max(0, q2 - (keluar_dus_palet - q1))
+                    d['Lot Number'] = l2
+                    c_lama = strip_tag_campur_2_lot(c_lama)
+                    if sisa_q2 > 0 and (unit_per_pallet == 0 or sisa_q2 < unit_per_pallet):
+                        sisa_dus = sisa_q2
+                else:
+                    # Lot pertama berkurang sebagian -> tetap palet campur 2 lot
+                    sisa_q1 = q1 - keluar_dus_palet
+                    d['Lot Number'] = f"{l1} + {l2}"
+                    c_lama = upsert_tag_campur_in_catatan(c_lama, l1, sisa_q1, l2, q2)
+
             if catatan_tambahan and catatan_tambahan not in c_lama:
                 d['Catatan'] = f"{c_lama} | {catatan_tambahan}".strip(' |')
             else:
@@ -1031,7 +1225,7 @@ tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8 = st.tabs([
 ])
 
 # ----------------------------------------------------------
-# TAB 1: INBOUND
+# TAB 1: INBOUND (DENGAN DETEKSI & GABUNG PALET PECAHAN 2 LOT)
 # ----------------------------------------------------------
 with tab1:
     st.header("Input Barang Masuk")
@@ -1062,7 +1256,7 @@ with tab1:
                 df_baris['Pallet Ke'] = pd.to_numeric(df_baris['Pallet Ke'], errors='coerce')
                 df_baris = df_baris.sort_values('Pallet Ke', ascending=True)
                 kolom_tersedia = [
-                    c for c in ['Pallet Ke', 'Part Number', 'Nama Produk', 'Lot Number', 'Keterangan', 'Approval QC', 'Jadwal Kirim', 'Target Penerima']
+                    c for c in ['Pallet Ke', 'Part Number', 'Nama Produk', 'Lot Number', 'Keterangan', 'Catatan', 'Approval QC', 'Jadwal Kirim', 'Target Penerima']
                     if c in df_baris.columns
                 ]
                 st.dataframe(df_baris[kolom_tersedia], hide_index=True, height=150)
@@ -1097,6 +1291,50 @@ with tab1:
             in_catatan_ops = st.text_input("Catatan Rak (Opsional)", placeholder="Cth: Titipan Produksi / Retur", key=f"in_cat_input_{reset_key}")
             in_dari_depan = st.checkbox("📥 Masukkan dari DEPAN Rak (Push-back)")
 
+            # Deteksi Palet Pecahan Eksisting di lorong tujuan untuk opsi gabung (maks 2 lot)
+            pn_cek_preview = clean_str(in_part).upper()
+            unit_per_plt_prev = get_unit_per_pallet(df_master, pn_cek_preview) if pn_cek_preview else 0
+            sat_prev = get_satuan_kemasan(pn_cek_preview) if pn_cek_preview else "qty"
+            kandidat_pecahan_rak = []
+            if pn_cek_preview and in_pecahan > 0 and in_eceran == 0 and not in_dari_depan:
+                for d_ex in sorted(baris_data_preview, key=lambda x: safe_float(x.get('Pallet Ke'), 0.0)):
+                    if (
+                        clean_str(d_ex.get('Part Number')).upper() == pn_cek_preview
+                        and clean_str(d_ex.get('Jadwal Kirim')) == ""
+                        and 'Pecahan' in clean_str(d_ex.get('Keterangan'))
+                        and 'Eceran' not in clean_str(d_ex.get('Keterangan'))
+                    ):
+                        ex_p_cnt, _ = parse_keterangan(d_ex.get('Keterangan'))
+                        ex_lots_list = extract_individual_lots(d_ex.get('Lot Number'))
+                        lot_in_clean = clean_str(in_lot)
+                        # Cek kapasitas 1 palet & batas maksimal 2 lot
+                        muat_kap = (unit_per_plt_prev == 0) or ((ex_p_cnt + in_pecahan) <= unit_per_plt_prev)
+                        muat_lot = (
+                            len(ex_lots_list) == 1
+                            or (len(ex_lots_list) == 2 and lot_in_clean and any(l.upper() == lot_in_clean.upper() for l in ex_lots_list))
+                        )
+                        if muat_kap and muat_lot:
+                            kandidat_pecahan_rak.append(d_ex)
+
+            gabung_pecahan_target_idx = None
+            if kandidat_pecahan_rak:
+                st.info(
+                    f"🔀 **Ditemukan Palet Pecahan `{pn_cek_preview}` di Rak {k_pilih}-{b_pilih}!** "
+                    f"Anda bisa menggabungkan **{in_pecahan} {sat_prev}** masuk ke palet pecahan tersebut (maks. 2 lot/palet) agar tidak memakan slot tambahan."
+                )
+                opsi_gabung_labels = ["-- Buat Slot Palet Pecahan Baru (Terpisah) --"] + [
+                    f"Gabung ke Palet Ke-{safe_int(x.get('Pallet Ke'))} | Lot: {clean_str(x.get('Lot Number'))} ({parse_keterangan(x.get('Keterangan'))[0]} {sat_prev} -> Total {parse_keterangan(x.get('Keterangan'))[0] + in_pecahan} {sat_prev})"
+                    for x in kandidat_pecahan_rak
+                ]
+                pilih_gabung_lbl = st.selectbox(
+                    "Opsi Penggabungan Pecahan:",
+                    options=opsi_gabung_labels,
+                    key=f"in_gabung_pecahan_sel_{reset_key}"
+                )
+                if pilih_gabung_lbl != opsi_gabung_labels[0]:
+                    sel_idx = opsi_gabung_labels.index(pilih_gabung_lbl) - 1
+                    gabung_pecahan_target_idx = safe_int(kandidat_pecahan_rak[sel_idx].get('Pallet Ke'))
+
             if st.button("🚀 Simpan Inbound", type="primary", use_container_width=True):
                 in_part_clean = clean_str(in_part).upper()
                 in_produk_clean = clean_str(in_produk)
@@ -1123,17 +1361,56 @@ with tab1:
                             baris_data_actual = get_baris_records(all_data, b_pilih, only_valid=False)
                             lain_data_actual = [d for d in all_data if not is_same_baris(d, b_pilih)]
 
+                            unit_per_plt_save = get_unit_per_pallet(df_master, in_part_clean)
                             existing_fraction_row = None
-                            if not in_dari_depan:
-                                for d in baris_data_actual:
-                                    if (clean_str(d.get('Part Number')).upper() == in_part_clean
-                                            and clean_str(d.get('Lot Number')) == in_lot_final
-                                            and clean_str(d.get('Jadwal Kirim')) == ""):
-                                        ket = clean_str(d.get('Keterangan'))
-                                        if 'Pecahan' in ket or 'Eceran' in ket:
+                            if not in_dari_depan and (in_pecahan > 0 or in_eceran > 0):
+                                # 1. Jika user memilih eksplisit gabung ke palet pecahan tertentu (beda/sama lot)
+                                if gabung_pecahan_target_idx is not None:
+                                    for d in baris_data_actual:
+                                        if (
+                                            safe_int(d.get('Pallet Ke')) == gabung_pecahan_target_idx
+                                            and clean_str(d.get('Part Number')).upper() == in_part_clean
+                                        ):
                                             existing_fraction_row = d
+                                            break
+                                # 2. Fallback otomatis hanya jika Lot Number sama persis
+                                if existing_fraction_row is None:
+                                    for d in baris_data_actual:
+                                        if (
+                                            clean_str(d.get('Part Number')).upper() == in_part_clean
+                                            and clean_str(d.get('Lot Number')) == in_lot_final
+                                            and clean_str(d.get('Jadwal Kirim')) == ""
+                                        ):
+                                            ket = clean_str(d.get('Keterangan'))
+                                            if 'Pecahan' in ket or 'Eceran' in ket:
+                                                existing_fraction_row = d
+                                                break
 
-                            slot_tambahan_in = 1 if ((in_pecahan > 0 or in_eceran > 0) and not existing_fraction_row) else 0
+                            info_campur_log = ""
+                            err_merge_in = ""
+                            merged_success = False
+
+                            if existing_fraction_row and not in_dari_depan and (in_pecahan > 0 or in_eceran > 0):
+                                if clean_str(existing_fraction_row.get('Lot Number')) == in_lot_final and in_eceran > 0:
+                                    ex_pec, ex_ec = parse_keterangan(existing_fraction_row.get('Keterangan'))
+                                    existing_fraction_row['Keterangan'] = format_keterangan(ex_pec + in_pecahan, ex_ec + in_eceran)
+                                    merged_success = True
+                                else:
+                                    merged_slot, info_campur_log, err_merge_in = merge_two_lots_into_slot(
+                                        existing_fraction_row,
+                                        add_lot=in_lot_final,
+                                        add_dus=in_pecahan,
+                                        add_eceran=in_eceran,
+                                        unit_per_pallet=unit_per_plt_save,
+                                        extra_catatan=in_cat_final
+                                    )
+                                    if err_merge_in:
+                                        st.error(err_merge_in)
+                                        st.stop()
+                                    existing_fraction_row.update(merged_slot)
+                                    merged_success = True
+
+                            slot_tambahan_in = 1 if ((in_pecahan > 0 or in_eceran > 0) and not merged_success) else 0
                             total_inbound_slots = int(in_qty) + slot_tambahan_in
 
                             new_records = [
@@ -1146,17 +1423,13 @@ with tab1:
                                 for _ in range(int(in_qty))
                             ]
 
-                            if in_pecahan > 0 or in_eceran > 0:
-                                if existing_fraction_row and not in_dari_depan:
-                                    ex_pec, ex_ec = parse_keterangan(existing_fraction_row.get('Keterangan'))
-                                    existing_fraction_row['Keterangan'] = format_keterangan(ex_pec + in_pecahan, ex_ec + in_eceran)
-                                else:
-                                    new_records.append({
-                                        'Kolom': k_pilih, 'Baris': float(b_pilih), 'Pallet Ke': 0.0,
-                                        'Part Number': in_part_clean, 'Lot Number': in_lot_final, 'Nama Produk': in_produk_clean,
-                                        'Status': 'Terisi', 'Keterangan': format_keterangan(in_pecahan, in_eceran),
-                                        'Catatan': in_cat_final, 'Approval QC': '', 'Jadwal Kirim': '', 'Target Penerima': ''
-                                    })
+                            if (in_pecahan > 0 or in_eceran > 0) and not merged_success:
+                                new_records.append({
+                                    'Kolom': k_pilih, 'Baris': float(b_pilih), 'Pallet Ke': 0.0,
+                                    'Part Number': in_part_clean, 'Lot Number': in_lot_final, 'Nama Produk': in_produk_clean,
+                                    'Status': 'Terisi', 'Keterangan': format_keterangan(in_pecahan, in_eceran),
+                                    'Catatan': in_cat_final, 'Approval QC': '', 'Jadwal Kirim': '', 'Target Penerima': ''
+                                })
 
                             baris_sorted = sorted(baris_data_actual, key=lambda x: safe_float(x.get('Pallet Ke'), 0.0))
                             combined_baris = (new_records + baris_sorted) if in_dari_depan else (baris_sorted + new_records)
@@ -1169,7 +1442,11 @@ with tab1:
                             tot_in_pcs = ((in_qty * isi_p) + (in_pecahan * pcs_s) + in_eceran) if isi_p > 0 else in_eceran
 
                             sisi_lbl = "Push-Back (Depan)" if in_dari_depan else "Normal (Belakang)"
-                            det_in = f"Masuk Rak {k_pilih}-{b_pilih} | Sisi: {sisi_lbl}" + (f" | Catatan: {in_cat_final}" if in_cat_final else "")
+                            det_in = (
+                                f"Masuk Rak {k_pilih}-{b_pilih} | Sisi: {sisi_lbl}"
+                                + (f" | {info_campur_log}" if info_campur_log else "")
+                                + (f" | Catatan: {in_cat_final}" if in_cat_final else "")
+                            )
                             catat_log_mutasi(
                                 "INBOUND (Admin)", k_pilih, b_pilih, in_produk_clean, in_part_clean, in_lot_final,
                                 in_qty, in_pecahan, in_eceran,
@@ -1193,7 +1470,7 @@ with tab1:
                             st.error(f"❌ Gagal menyimpan inbound: {e}")
 
 # ----------------------------------------------------------
-# TAB 2: OUTBOUND MULTI-LOT (ANTI-MINUS + UNDO SNAPSHOT AMAN)
+# TAB 2: OUTBOUND MULTI-LOT (ANTI-MINUS + PALET CAMPUR 2 LOT)
 # ----------------------------------------------------------
 with tab2:
     st.header("Penyesuaian Sisa Stok (Outbound Massal)")
@@ -1225,7 +1502,19 @@ with tab2:
             for g in summarize_lot_groups(baris_out_data):
                 jk_g = g.get('Jadwal Kirim', '')
                 tp_g = g.get('Target Penerima', '')
-                plot_info = f"Plot: {tp_g} ({jk_g})" if (jk_g or tp_g) else g['Catatan']
+                sat_g = get_satuan_kemasan(g['Part Number'])
+                pairs_g = parse_tag_campur_2_lot(g['Catatan'])
+                cat_clean_g = strip_tag_campur_2_lot(g['Catatan'])
+
+                info_parts = []
+                if pairs_g:
+                    info_parts.append("🔀 Campur: " + " + ".join(f"{lk}={qv} {sat_g}" for lk, qv in pairs_g))
+                if jk_g or tp_g:
+                    info_parts.append(f"Plot: {tp_g} ({jk_g})")
+                elif cat_clean_g:
+                    info_parts.append(cat_clean_g)
+
+                plot_info = " | ".join(info_parts)
                 default_tujuan = "" if tp_g.startswith("POOL:") else tp_g
                 rekap_lot.append({
                     'Group_Key': g['Group_Key'],
@@ -1245,14 +1534,14 @@ with tab2:
 
             df_rekap = pd.DataFrame(rekap_lot)
             st.markdown(f"**2. Edit Sisa Fisik Rak {k_pilih}-{b_pilih} (Konversi Otomatis Anti-Minus)**")
-            st.caption("💡 *Kategori: **CUSTOMER** (isi nama tujuan spesifik), **OUT** (tujuan menyusul), **WIP** (suplai produksi), atau **EC** (Error Correction).*")
+            st.caption("💡 *Kategori: **CUSTOMER** (isi nama tujuan spesifik), **OUT** (tujuan menyusul), **WIP** (suplai produksi), atau **EC** (Error Correction). Pada palet campur 2 lot, pengurangan otomatis memotong Lot Lama (FIFO) terlebih dahulu.*")
 
             config_kolom = {
                 'Group_Key': None,
                 'Produk': st.column_config.TextColumn("Produk", disabled=True),
                 'Part Number': st.column_config.TextColumn("Part", disabled=True),
                 'Lot Number': st.column_config.TextColumn("Lot", disabled=True),
-                'Status / Plot': st.column_config.TextColumn("Status / Plot", disabled=True),
+                'Status / Plot': st.column_config.TextColumn("Status / Komposisi", disabled=True),
                 'Awal Utuh': st.column_config.NumberColumn("Sistem Utuh", disabled=True),
                 'Awal Dus': st.column_config.NumberColumn("Sistem Dus/Sak", disabled=True),
                 'Awal Pcs': st.column_config.NumberColumn("Sistem Pcs", disabled=True),
@@ -1309,10 +1598,22 @@ with tab2:
                             error_msg = f"⚠️ Lot {l}: Nilai akhir setara dengan stok awal (selisih 0 Pcs)."
                             break
 
+                        # Cek tag campur pada grup ini sebelum dikurangi untuk pencatatan jurnal
+                        sample_slot = next((d for d in data_rak_ini if match_g_key(d, g_key)), {})
+                        pairs_before = parse_tag_campur_2_lot(sample_slot.get('Catatan', ''))
+                        unit_per_plt_out = get_unit_per_pallet(df_master_out, pn)
+                        satuan_lbl = get_satuan_kemasan(pn)
+
+                        campur_out_note = ""
+                        if len(pairs_before) == 2:
+                            (l1, q1), (l2, q2) = pairs_before
+                            campur_out_note = f" | Campur: {l1} ({q1} {satuan_lbl}) + {l2} ({q2} {satuan_lbl})"
+
                         has_changes = True
                         cat_palet = f"{kat_keluar}: {teks_tujuan}" if teks_tujuan else (kat_keluar if kat_keluar in ["WIP", "EC"] else "")
                         updated_rak, err_code = apply_slot_reduction(
-                            data_rak_ini, b_pilih, g_key, sisa_utuh, sisa_dus, sisa_pcs, cat_palet
+                            data_rak_ini, b_pilih, g_key, sisa_utuh, sisa_dus, sisa_pcs, cat_palet,
+                            unit_per_pallet=unit_per_plt_out
                         )
                         if err_code == "empty":
                             error_msg = f"❌ Data Lot {l} tidak ditemukan di rak terkini. Silakan klik 'Cari Data Rak' ulang."
@@ -1336,12 +1637,12 @@ with tab2:
                             jenis_tx = "OUTBOUND (Belum Terjadwal)"
                             tujuan_final = teks_tujuan if teks_tujuan else "OUT (Tujuan Menyusul)"
 
-                        satuan_lbl = get_satuan_kemasan(pn)
                         detail_sys = (
                             f"Awal: {awal_utuh}P {awal_dus}{satuan_lbl} -> "
                             f"Sisa: {sisa_utuh}P {sisa_dus}{satuan_lbl} | "
                             f"Keluar: {kel_p}P {kel_d}{satuan_lbl}"
                             + (f" ({diff_pcs:,} pcs)" if diff_pcs > 0 else "")
+                            + campur_out_note
                         )
 
                         logs_to_write.append((
@@ -1673,6 +1974,7 @@ with tab4:
                         rk_pal = safe_int(target_log.get('Mutasi Pallet'), 0)
                         rk_pec = safe_int(target_log.get('Mutasi Pecahan (Dus/Sak)'), 0)
                         rk_pcs_tot = safe_int(target_log.get('Mutasi Eceran (Pcs)'), 0)
+                        cat_campur_rev = reconstruct_tag_campur_from_log(target_log)
 
                         isi_p_rev, pcs_s_rev = get_master_konversi(df_master_log, rk_pn)
                         if isi_p_rev > 0 and pcs_s_rev > 0:
@@ -1701,20 +2003,21 @@ with tab4:
                             ]
                             if rk_pec > 0 or rk_ec_only > 0:
                                 merged = False
-                                for item_ex in baris_rev:
-                                    if (clean_str(item_ex.get('Part Number')).upper() == rk_pn
-                                            and clean_str(item_ex.get('Lot Number')) == rk_lot
-                                            and ('Pecahan' in clean_str(item_ex.get('Keterangan')) or 'Eceran' in clean_str(item_ex.get('Keterangan')))):
-                                        ex_p, ex_e = parse_keterangan(item_ex.get('Keterangan'))
-                                        item_ex['Keterangan'] = format_keterangan(ex_p + rk_pec, ex_e + rk_ec_only)
-                                        merged = True
-                                        break
+                                if not cat_campur_rev:
+                                    for item_ex in baris_rev:
+                                        if (clean_str(item_ex.get('Part Number')).upper() == rk_pn
+                                                and clean_str(item_ex.get('Lot Number')) == rk_lot
+                                                and ('Pecahan' in clean_str(item_ex.get('Keterangan')) or 'Eceran' in clean_str(item_ex.get('Keterangan')))):
+                                            ex_p, ex_e = parse_keterangan(item_ex.get('Keterangan'))
+                                            item_ex['Keterangan'] = format_keterangan(ex_p + rk_pec, ex_e + rk_ec_only)
+                                            merged = True
+                                            break
                                 if not merged:
                                     rest_records.append({
                                         'Kolom': rk_kol, 'Baris': float(rk_baris), 'Pallet Ke': 0.0,
                                         'Part Number': rk_pn, 'Lot Number': rk_lot, 'Nama Produk': rk_nama,
                                         'Status': 'Terisi', 'Keterangan': format_keterangan(rk_pec, rk_ec_only),
-                                        'Catatan': '', 'Approval QC': '', 'Jadwal Kirim': '', 'Target Penerima': ''
+                                        'Catatan': cat_campur_rev, 'Approval QC': '', 'Jadwal Kirim': '', 'Target Penerima': ''
                                     })
                             baris_sorted = sorted(baris_rev, key=lambda x: safe_float(x.get('Pallet Ke'), 0.0))
                             combined_baris = update_bayangan_baris(baris_sorted + rest_records, rk_kol, rk_baris)
@@ -1891,11 +2194,11 @@ with tab5:
                     st.error(f"Terjadi kesalahan saat memproses CSV: {e}")
 
 # ----------------------------------------------------------
-# TAB 6: RELOKASI RAK (PUSH-BACK, PECAH PALET & ROLLOVER MASTER)
+# TAB 6: RELOKASI RAK (PUSH-BACK, PECAH PALET & GABUNG PECAHAN)
 # ----------------------------------------------------------
 with tab6:
-    st.header("🔄 Relokasi Pallet (Pindah Rak / Rotasi Push-Back)")
-    st.caption("Pindahkan item antar rak secara presisi (Pallet, Dus/Sak, Pcs) dengan konversi Master Data otomatis (pecah palet & rollover satuan).")
+    st.header("🔄 Relokasi Pallet (Pindah Rak / Rotasi Push-Back / Gabung Pecahan)")
+    st.caption("Pindahkan item antar rak secara presisi (Pallet, Dus/Sak, Pcs) atau gabungkan 2 palet pecahan 1 SKU menjadi 1 palet campur 2 lot.")
 
     col_r1, col_r2 = st.columns(2)
     with col_r1:
@@ -2087,8 +2390,10 @@ with tab6:
                             tot_pindah_pcs = pindah_pcs
 
                         has_changes = True
+                        unit_per_plt_relok = get_unit_per_pallet(df_master_relok, part_num)
                         updated_asal, err_code = apply_slot_reduction(
-                            data_rak_asal, ab, g_key, sisa_utuh, sisa_dus, sisa_pcs
+                            data_rak_asal, ab, g_key, sisa_utuh, sisa_dus, sisa_pcs,
+                            unit_per_pallet=unit_per_plt_relok
                         )
                         if err_code == "empty":
                             error_msg = f"❌ Data Lot {l} di rak asal tidak ditemukan. Silakan klik 'Cari Data Rak Asal' ulang."
@@ -2101,7 +2406,16 @@ with tab6:
                         if ak == tk:
                             data_rak_tujuan = data_rak_asal
 
+                        # Jika seluruh palet campur pindah utuh tanpa dipecah, pertahankan tag & lot campur
+                        is_full_campur_move = (
+                            len(parse_tag_campur_2_lot(catatan_awal)) == 2
+                            and sisa_utuh == 0 and sisa_dus == 0 and sisa_pcs == 0
+                        )
                         catatan_baru = catatan_awal.replace("[BAYANGAN - OVERCAPACITY]", "").strip()
+                        if not is_full_campur_move:
+                            catatan_baru = strip_tag_campur_2_lot(catatan_baru)
+                        lot_moved_final = l if is_full_campur_move else (extract_individual_lots(l)[0] if extract_individual_lots(l) else l)
+
                         if tk == 'S' and ak != 'S':
                             cat_bersih = re.sub(r'\[Asal:.*?\]\s*', '', catatan_baru)
                             catatan_baru = f"[Asal: {ak}-{ab}] {cat_bersih}".strip()
@@ -2111,7 +2425,7 @@ with tab6:
                         for _ in range(tuj_utuh):
                             all_moved_records.append({
                                 'Kolom': tk, 'Baris': float(tb), 'Pallet Ke': 0.0,
-                                'Part Number': part_num, 'Lot Number': l, 'Nama Produk': nama_prod,
+                                'Part Number': part_num, 'Lot Number': lot_moved_final, 'Nama Produk': nama_prod,
                                 'Status': 'Terisi', 'Keterangan': '', 'Catatan': catatan_baru,
                                 'Approval QC': qc_awal, 'Jadwal Kirim': jk_awal, 'Target Penerima': tp_awal
                             })
@@ -2119,7 +2433,7 @@ with tab6:
                         if tuj_dus > 0 or tuj_pcs > 0:
                             all_moved_records.append({
                                 'Kolom': tk, 'Baris': float(tb), 'Pallet Ke': 0.0,
-                                'Part Number': part_num, 'Lot Number': l, 'Nama Produk': nama_prod,
+                                'Part Number': part_num, 'Lot Number': lot_moved_final, 'Nama Produk': nama_prod,
                                 'Status': 'Terisi', 'Keterangan': format_keterangan(tuj_dus, tuj_pcs),
                                 'Catatan': catatan_baru, 'Approval QC': qc_awal,
                                 'Jadwal Kirim': jk_awal, 'Target Penerima': tp_awal
@@ -2135,7 +2449,7 @@ with tab6:
                             + ")"
                         )
                         logs_to_write.append((
-                            jenis_log, rute_relok, "NONE", nama_prod, part_num, l,
+                            jenis_log, rute_relok, "NONE", nama_prod, part_num, lot_moved_final,
                             tuj_utuh, tuj_dus, tuj_pcs,
                             f"Pindah ke {tk}-{tb}", f"Pindah ke {tk}-{tb}",
                             det_relok,
@@ -2185,6 +2499,148 @@ with tab6:
                             st.error(f"❌ Gagal menyimpan relokasi: {e}")
                     else:
                         st.info("Tidak ada jumlah yang dipindah.")
+
+            # --- FITUR GABUNG MANUAL 2 PALET PECAHAN (1 SKU, MAKS 2 LOT) ---
+            st.divider()
+            with st.expander(f"🔀 Gabung Manual 2 Palet Pecahan (Rak {ak}-{ab} -> {tk}-{tb})", expanded=False):
+                st.caption("Gabungkan 1 palet pecahan dari Rak Asal ke 1 palet pecahan di Rak Tujuan dengan SKU (Part Number) yang sama (maksimal 2 lot dalam 1 palet) untuk menghemat 1 slot rak.")
+                pecahan_asal_list = [
+                    d for d in sorted(baris_asal_data, key=lambda x: safe_float(x.get('Pallet Ke'), 0.0))
+                    if 'Pecahan' in clean_str(d.get('Keterangan')) and 'Eceran' not in clean_str(d.get('Keterangan'))
+                ]
+                if not pecahan_asal_list:
+                    st.info(f"Tidak ada palet pecahan Dus/Sak di Rak Asal {ak}-{ab}.")
+                else:
+                    opsi_asal_pec = [
+                        f"Palet Ke-{safe_int(x.get('Pallet Ke'))} | {clean_str(x.get('Part Number'))} — {clean_str(x.get('Nama Produk'))} | Lot: {clean_str(x.get('Lot Number'))} ({parse_keterangan(x.get('Keterangan'))[0]} {get_satuan_kemasan(x.get('Part Number'))})"
+                        for x in pecahan_asal_list
+                    ]
+                    sel_asal_pec_lbl = st.selectbox("1. Pilih Palet Pecahan Sumber (Akan dikosongkan/digabung):", opsi_asal_pec, key="sel_merge_src_pec")
+                    src_slot = pecahan_asal_list[opsi_asal_pec.index(sel_asal_pec_lbl)]
+                    src_pn = clean_str(src_slot.get('Part Number')).upper()
+                    src_p_ke = safe_int(src_slot.get('Pallet Ke'))
+                    src_dus, _ = parse_keterangan(src_slot.get('Keterangan'))
+                    src_lots = extract_individual_lots(src_slot.get('Lot Number'))
+                    unit_plt_merge = get_unit_per_pallet(df_master_relok, src_pn)
+                    sat_merge = get_satuan_kemasan(src_pn)
+
+                    if len(src_lots) != 1:
+                        st.warning(f"⚠️ Palet sumber ({clean_str(src_slot.get('Lot Number'))}) sudah berisi lebih dari 1 lot. Pilih palet sumber yang berisi 1 lot tunggal.")
+                    else:
+                        data_tuj_preview = get_baris_records(all_asal_data, tb, only_valid=True) if ak == tk else get_baris_records(load_kolom_from_supabase(tk), tb, only_valid=True)
+                        kandidat_tuj_pec = []
+                        for dt in sorted(data_tuj_preview, key=lambda x: safe_float(x.get('Pallet Ke'), 0.0)):
+                            if ak == tk and ab == tb and safe_int(dt.get('Pallet Ke')) == src_p_ke:
+                                continue
+                            if (
+                                clean_str(dt.get('Part Number')).upper() == src_pn
+                                and 'Pecahan' in clean_str(dt.get('Keterangan'))
+                                and 'Eceran' not in clean_str(dt.get('Keterangan'))
+                            ):
+                                t_dus, _ = parse_keterangan(dt.get('Keterangan'))
+                                t_lots = extract_individual_lots(dt.get('Lot Number'))
+                                muat_k = (unit_plt_merge == 0) or ((t_dus + src_dus) <= unit_plt_merge)
+                                muat_l = (len(t_lots) == 1) or (len(t_lots) == 2 and any(x.upper() == src_lots[0].upper() for x in t_lots))
+                                if muat_k and muat_l:
+                                    kandidat_tuj_pec.append(dt)
+
+                        if not kandidat_tuj_pec:
+                            st.info(f"Tidak ada palet pecahan `{src_pn}` yang kompatibel di Rak Tujuan {tk}-{tb} (pastikan total <= {unit_plt_merge or 'kapasitas'} {sat_merge} & maks. 2 lot).")
+                        else:
+                            opsi_tuj_pec = [
+                                f"Palet Ke-{safe_int(x.get('Pallet Ke'))} | Lot: {clean_str(x.get('Lot Number'))} ({parse_keterangan(x.get('Keterangan'))[0]} {sat_merge} -> Gabungan: {parse_keterangan(x.get('Keterangan'))[0] + src_dus} {sat_merge})"
+                                for x in kandidat_tuj_pec
+                            ]
+                            sel_tuj_pec_lbl = st.selectbox("2. Pilih Palet Pecahan Tujuan (Penerima Gabungan):", opsi_tuj_pec, key="sel_merge_dst_pec")
+                            dst_slot_prev = kandidat_tuj_pec[opsi_tuj_pec.index(sel_tuj_pec_lbl)]
+                            dst_p_ke = safe_int(dst_slot_prev.get('Pallet Ke'))
+
+                            if st.button("🔀 Eksekusi Gabung 2 Palet Pecahan", type="secondary", use_container_width=True, key="btn_exec_merge_pecahan"):
+                                fresh_m_asal = load_kolom_from_supabase(ak)
+                                ver_m_asal = st.session_state['kolom_versions'].get(ak)
+                                fresh_m_tuj = load_kolom_from_supabase(tk) if ak != tk else copy.deepcopy(fresh_m_asal)
+                                ver_m_tuj = st.session_state['kolom_versions'].get(tk)
+
+                                work_m_asal = copy.deepcopy(fresh_m_asal)
+                                work_m_tuj = work_m_asal if ak == tk else copy.deepcopy(fresh_m_tuj)
+
+                                target_dst = next(
+                                    (d for d in work_m_tuj if is_same_baris(d, tb) and safe_int(d.get('Pallet Ke')) == dst_p_ke and clean_str(d.get('Part Number')).upper() == src_pn),
+                                    None
+                                )
+                                target_src = next(
+                                    (d for d in work_m_asal if is_same_baris(d, ab) and safe_int(d.get('Pallet Ke')) == src_p_ke and clean_str(d.get('Part Number')).upper() == src_pn),
+                                    None
+                                )
+
+                                if not target_dst or not target_src:
+                                    st.error("❌ Salah satu palet pecahan sudah berubah. Silakan muat ulang.")
+                                else:
+                                    merged_res, info_m_str, err_m_str = merge_two_lots_into_slot(
+                                        target_dst,
+                                        add_lot=src_lots[0],
+                                        add_dus=src_dus,
+                                        add_eceran=0,
+                                        unit_per_pallet=unit_plt_merge
+                                    )
+                                    if err_m_str:
+                                        st.error(err_m_str)
+                                    else:
+                                        try:
+                                            target_dst.update(merged_res)
+                                            # Hapus slot sumber yang sudah digabung
+                                            work_m_asal = [
+                                                d for d in work_m_asal
+                                                if not (is_same_baris(d, ab) and safe_int(d.get('Pallet Ke')) == src_p_ke)
+                                            ]
+                                            if ak == tk:
+                                                work_m_tuj = work_m_asal
+
+                                            # Re-index bayangan baris terdampak
+                                            if ak == tk and ab == tb:
+                                                b_upd = update_bayangan_baris(sorted(get_baris_records(work_m_asal, ab), key=lambda x: safe_float(x.get('Pallet Ke'), 0.0)), ak, ab)
+                                                lain = [d for d in work_m_asal if not is_same_baris(d, ab)]
+                                                save_kolom_to_supabase(ak, lain + b_upd, expected_version=ver_m_asal)
+                                            elif ak == tk and ab != tb:
+                                                b_a = update_bayangan_baris(sorted(get_baris_records(work_m_asal, ab), key=lambda x: safe_float(x.get('Pallet Ke'), 0.0)), ak, ab)
+                                                b_t = update_bayangan_baris(sorted(get_baris_records(work_m_asal, tb), key=lambda x: safe_float(x.get('Pallet Ke'), 0.0)), tk, tb)
+                                                lain = [d for d in work_m_asal if not (is_same_baris(d, ab) or is_same_baris(d, tb))]
+                                                save_kolom_to_supabase(ak, lain + b_a + b_t, expected_version=ver_m_asal)
+                                            else:
+                                                b_a = update_bayangan_baris(sorted(get_baris_records(work_m_asal, ab), key=lambda x: safe_float(x.get('Pallet Ke'), 0.0)), ak, ab)
+                                                lain_a = [d for d in work_m_asal if not is_same_baris(d, ab)]
+                                                save_kolom_to_supabase(ak, lain_a + b_a, expected_version=ver_m_asal)
+
+                                                b_t = update_bayangan_baris(sorted(get_baris_records(work_m_tuj, tb), key=lambda x: safe_float(x.get('Pallet Ke'), 0.0)), tk, tb)
+                                                lain_t = [d for d in work_m_tuj if not is_same_baris(d, tb)]
+                                                save_kolom_to_supabase(tk, lain_t + b_t, expected_version=ver_m_tuj)
+
+                                            _, pcs_s_m = get_master_konversi(df_master_relok, src_pn)
+                                            tot_m_pcs = src_dus * pcs_s_m if pcs_s_m > 0 else 0
+                                            det_m_log = f"Gabung Pecahan: {ak}-{ab} (Plt #{src_p_ke}) -> {tk}-{tb} (Plt #{dst_p_ke}) | {info_m_str}"
+                                            catat_log_mutasi(
+                                                "RELOKASI (Gabung Palet Campur)", f"{ak}-{ab} -> {tk}-{tb}", "NONE",
+                                                clean_str(src_slot.get('Nama Produk')), src_pn, merged_res['Lot Number'],
+                                                0, src_dus, 0,
+                                                keterangan=det_m_log,
+                                                tujuan_kategori=f"GABUNG PECAHAN ke {tk}-{tb}",
+                                                detail_sistem=det_m_log,
+                                                total_pcs=tot_m_pcs
+                                            )
+                                            undo_m = {ak: copy.deepcopy(fresh_m_asal)}
+                                            if ak != tk:
+                                                undo_m[tk] = copy.deepcopy(fresh_m_tuj)
+                                            clear_all_rak_caches()
+                                            st.session_state.update({
+                                                'undo_dict': undo_m,
+                                                'action_msg': f"Berhasil menggabungkan palet pecahan {src_pn} ({info_m_str}) di Rak {tk}-{tb}",
+                                                'action_status': 'DONE',
+                                                'relok_dicari': False,
+                                                'kor_dicari': False
+                                            })
+                                            st.rerun()
+                                        except Exception as e:
+                                            st.error(f"❌ Gagal menggabungkan palet pecahan: {e}")
         else:
             st.warning("Rak Asal Kosong!")
             st.session_state['relok_dicari'] = False
