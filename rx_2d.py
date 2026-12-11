@@ -521,10 +521,59 @@ if not df_master_global.empty and 'Part Number Clean' in df_master_global.column
         }
 
 # ==========================================================
-# 4. HELPER PARSER, KONVERSI & LOG MUTASI
+# 4. HELPER PARSER, PALET CAMPUR 2 LOT, KONVERSI & LOG MUTASI
 # ==========================================================
-def parse_lot_date(lot_str):
-    cleaned = str(lot_str).strip()
+def extract_individual_lots(lot_str: str) -> list:
+    """Memecah string Lot Number (termasuk palet gabungan 'LOT1 + LOT2') menjadi daftar lot bersih."""
+    s = clean_str(lot_str)
+    if not s or s.lower() in ["-", "0"]:
+        return []
+    parts = [p.strip() for p in s.split("+") if p.strip() and p.strip() not in ["-", "0"]]
+    return parts
+
+def parse_tag_campur_2_lot(catatan_str: str) -> list:
+    """Mengekstrak komposisi [(lot_lama, qty_lama), (lot_baru, qty_baru)] dari tag `[CAMPUR 2 LOT: ...]`."""
+    s = clean_str(catatan_str)
+    if not s:
+        return []
+    m = re.search(
+        r'\[CAMPUR 2 LOT:\s*([^=\]]+)=\s*(\d+)\s*\+\s*([^=\]]+)=\s*(\d+)\s*\]',
+        s,
+        flags=re.IGNORECASE,
+    )
+    if not m:
+        return []
+    return [
+        (clean_str(m.group(1)), safe_int(m.group(2), 0)),
+        (clean_str(m.group(3)), safe_int(m.group(4), 0)),
+    ]
+
+def strip_tag_campur_2_lot(catatan_str: str) -> str:
+    """Menghapus tag `[CAMPUR 2 LOT: ...]` dari teks catatan rak agar tidak tercampur dengan catatan peringatan lain."""
+    s = clean_str(catatan_str)
+    if not s:
+        return ""
+    cleaned = re.sub(r'\[CAMPUR 2 LOT:[^\]]+\]', '', s, flags=re.IGNORECASE)
+    return re.sub(r'\s*\|\s*\|\s*', ' | ', cleaned).strip(" |").strip()
+
+def reconstruct_tag_campur_from_log(log_row: dict) -> str:
+    """Merekam ulang tag `[CAMPUR 2 LOT: ...]` dari log mutasi jika transaksi palet campur dibatalkan (Reversal)."""
+    combined_txt = f"{clean_str(log_row.get('Detail Sistem'))} | {clean_str(log_row.get('Keterangan'))}"
+    existing_pairs = parse_tag_campur_2_lot(combined_txt)
+    if len(existing_pairs) == 2:
+        (l1, q1), (l2, q2) = existing_pairs
+        return f"[CAMPUR 2 LOT: {l1}={q1} + {l2}={q2}]"
+    m = re.search(
+        r'Campur:\s*([^(\|]+?)\s*\((\d+)\s*(?:Dus|Sak|Box|Sac|Nictainer|Qty)\)\s*\+\s*([^(\|]+?)\s*\((\d+)\s*(?:Dus|Sak|Box|Sac|Nictainer|Qty)\)',
+        combined_txt,
+        flags=re.IGNORECASE,
+    )
+    if m:
+        return f"[CAMPUR 2 LOT: {clean_str(m.group(1))}={safe_int(m.group(2))} + {clean_str(m.group(3))}={safe_int(m.group(4))}]"
+    return ""
+
+def _parse_single_lot_date(single_lot: str) -> datetime:
+    cleaned = clean_str(single_lot)
     if len(cleaned) >= 6:
         date_str = cleaned[-6:]
         shift_char = cleaned[-7] if len(cleaned) >= 7 and cleaned[-7].isdigit() else '9'
@@ -537,6 +586,29 @@ def parse_lot_date(lot_str):
         except Exception:
             return datetime(2099, 12, 31, hour=23)
     return datetime(2099, 12, 31, hour=23)
+
+def parse_lot_date(lot_str):
+    """Mengambil tanggal produksi tertua (FIFO) — mendukung lot tunggal maupun palet campur 'LOT1 + LOT2'."""
+    parts = extract_individual_lots(lot_str)
+    if not parts:
+        return _parse_single_lot_date(lot_str)
+    dates = [_parse_single_lot_date(p) for p in parts]
+    return min(dates)
+
+def format_lot_dates_display(lot_str: str) -> str:
+    """Menampilkan tanggal produksi untuk kartu cetak (mendukung 1 lot maupun 2 lot dalam palet campur)."""
+    parts = extract_individual_lots(lot_str)
+    if not parts:
+        dt = parse_lot_date(lot_str)
+        return dt.strftime('%d-%m-%Y') if dt.year != 2099 else "-"
+    formatted = []
+    for p in parts:
+        dt = _parse_single_lot_date(p)
+        if dt.year != 2099:
+            s_dt = dt.strftime('%d-%m-%Y')
+            if s_dt not in formatted:
+                formatted.append(s_dt)
+    return " / ".join(formatted) if formatted else "-"
 
 def format_compact_number(num):
     if num >= 1_000_000:
@@ -1100,13 +1172,18 @@ def build_picking_cards(kolom, baris, df_sub, prod_col):
 
             u, p_val, e_val = 0, 0, 0
             catatan_set = set()
+            campur_totals = {}
             for _, r in grp_lot.iterrows():
                 du, dp, de = parse_keterangan_stok(r.get('Keterangan', ''))
                 u += du
                 p_val += dp
                 e_val += de
 
-                cat_str = str(r.get('Catatan', '')).strip()
+                cat_raw = clean_str(r.get('Catatan', ''))
+                for l_part, q_part in parse_tag_campur_2_lot(cat_raw):
+                    campur_totals[l_part] = campur_totals.get(l_part, 0) + q_part
+
+                cat_str = strip_tag_campur_2_lot(cat_raw)
                 if cat_str and cat_str.lower() not in ['nan', 'none', '']:
                     catatan_set.add(cat_str)
 
@@ -1131,8 +1208,12 @@ def build_picking_cards(kolom, baris, df_sub, prod_col):
                 rumus_lot_parts.append(f"{e_val:,.0f} ecer".replace(',', '.'))
             rumus_lot_str = " + ".join(rumus_lot_parts) if rumus_lot_parts else "-"
 
-            tgl_dt = parse_lot_date(lot_val)
-            tgl_str = tgl_dt.strftime('%d-%m-%Y') if tgl_dt.year != 2099 else "-"
+            tgl_str = format_lot_dates_display(lot_val)
+            campur_str = (
+                " + ".join(f"{l_k}: {q_v} {satuan_pecahan}" for l_k, q_v in campur_totals.items())
+                if campur_totals
+                else ("Palet Campur 2 Lot" if len(extract_individual_lots(lot_val)) > 1 else "")
+            )
 
             lot_details.append({
                 'lot': lot_val,
@@ -1141,6 +1222,7 @@ def build_picking_cards(kolom, baris, df_sub, prod_col):
                 'qty_str': qty_str,
                 'rumus_lot': rumus_lot_str,
                 'pcs': int(pcs_lot),
+                'campur_info': campur_str,
                 'catatan': ", ".join(sorted(catatan_set)) if catatan_set else "-"
             })
 
@@ -1192,11 +1274,16 @@ def render_print_html(cards, judul_dok, waktu_cetak):
             rows_html = ""
             for idx, ld in enumerate(c['Detail Lot'], start=1):
                 pcs_fmt = f"{ld['pcs']:,.0f}".replace(',', '.') if ld['pcs'] > 0 else "-"
+                campur_badge = (
+                    f"<div class='campur-badge'>🔀 Campur: {ld['campur_info']}</div>"
+                    if ld.get('campur_info')
+                    else ""
+                )
                 cat_badge = f" <span class='cat-warn'>[{ld['catatan']}]</span>" if ld['catatan'] != "-" else ""
                 rows_html += f"""
                 <tr>
                     <td class="center">{idx}</td>
-                    <td class="bold">{ld['lot']}{cat_badge}</td>
+                    <td class="bold">{ld['lot']}{cat_badge}{campur_badge}</td>
                     <td class="center">{ld['tgl']}</td>
                     <td class="center bold">{ld['pallet_range']}</td>
                     <td class="right bold">{ld['qty_str']}</td>
@@ -1279,6 +1366,7 @@ def render_print_html(cards, judul_dok, waktu_cetak):
         .total-pcs {{ color: #1d4ed8; font-size: 13.5px; }}
         .muted {{ color: #475569; font-size: 11.5px; }}
         .cat-warn {{ font-size: 11px; color: #b91c1c; font-weight: 700; }}
+        .campur-badge {{ font-size: 11px; color: #5b21b6; background: #f5f3ff; border: 1px solid #ddd6fe; border-radius: 4px; padding: 2px 6px; margin-top: 3px; display: inline-block; font-weight: 700; }}
         .center {{ text-align: center; }}
         .right {{ text-align: right; }}
         .bold {{ font-weight: 700; }}
@@ -1432,13 +1520,17 @@ if tipe_cari in ["Berdasarkan Produk", "Berdasarkan Part Number"]:
                 pn_clean = str(part_num).strip().upper()
                 master_info = master_dict.get(pn_clean, {'ip': 0, 'pb': 0, 'ps': 0})
                 pss = master_info['pb'] if pn_clean.endswith(('D', 'G')) else master_info['ps']
+                sat_fifo = "Dus" if pn_clean.endswith(('D', 'G')) else "Sak"
 
                 jml_utuh, val_pecahan, val_eceran = 0, 0, 0
+                campur_fifo = {}
                 for _, row in group.iterrows():
                     du, dp, de = parse_keterangan_stok(row.get('Keterangan', ''))
                     jml_utuh += du
                     val_pecahan += dp
                     val_eceran += de
+                    for l_p, q_p in parse_tag_campur_2_lot(row.get('Catatan', '')):
+                        campur_fifo[l_p] = campur_fifo.get(l_p, 0) + q_p
 
                 total_pcs_group = (jml_utuh * master_info['ip']) + (val_pecahan * pss) + val_eceran
                 grand_total_search_pcs += total_pcs_group
@@ -1453,8 +1545,15 @@ if tipe_cari in ["Berdasarkan Produk", "Berdasarkan Part Number"]:
                     pcs_format = f"{total_pcs_group:,.0f}".replace(',', '.')
                     fisik_str += f" ➔ {pcs_format} Pcs"
 
+                lot_display = str(lot)
+                if campur_fifo:
+                    det_c = " + ".join(f"{lk}={qv} {sat_fifo}" for lk, qv in campur_fifo.items())
+                    lot_display += f" (🔀 Campur: {det_c})"
+                elif len(extract_individual_lots(lot)) > 1:
+                    lot_display += " (🔀 Palet Campur)"
+
                 fifo_summary.append({
-                    'Lokasi Rak': f"{kolom}-{baris}", 'Part Number': part_num, 'Lot Number': lot,
+                    'Lokasi Rak': f"{kolom}-{baris}", 'Part Number': part_num, 'Lot Number': lot_display,
                     'Jumlah Stok (Fisik & Pcs)': fisik_str, 'Range Pallet Ke': pallet_range,
                     'Tanggal Produksi': tgl, 'Urutan_Sort': tgl
                 })
@@ -1480,7 +1579,16 @@ if tipe_cari in ["Berdasarkan Produk", "Berdasarkan Part Number"]:
 else:
     if 'Lot Number' in df.columns:
         valid_mask = ~df['Lot Number'].astype(str).str.strip().str.lower().isin(["", "nan", "none", "<na>", "-", "0"])
-        daftar_lot = sorted(df[valid_mask]['Lot Number'].dropna().astype(str).unique().tolist())
+        lot_set = set()
+        for raw_lot in df[valid_mask]['Lot Number'].dropna().astype(str):
+            for single_l in extract_individual_lots(raw_lot):
+                lot_set.add(single_l)
+        if 'Catatan' in df.columns:
+            for raw_cat in df['Catatan'].dropna().astype(str):
+                for l_part, _ in parse_tag_campur_2_lot(raw_cat):
+                    if l_part and l_part not in ["-", "0"]:
+                        lot_set.add(l_part)
+        daftar_lot = sorted(lot_set)
     else:
         daftar_lot = []
 
@@ -1534,7 +1642,18 @@ def process_matrix_data(df, search_term, search_lot_term, prod_col):
                     is_match = bool(m_part or m_prod)
                 elif lot_term_clean:
                     if 'Lot Number' in sub.columns:
-                        is_match = (sub['Lot Number'].astype(str).str.strip().str.lower() == lot_term_clean).any()
+                        for idx_r, raw_l in sub['Lot Number'].items():
+                            l_clean = str(raw_l).strip().lower()
+                            if l_clean == lot_term_clean or any(p.lower() == lot_term_clean for p in extract_individual_lots(raw_l)):
+                                is_match = True
+                                break
+                            if not is_match and 'Catatan' in sub.columns:
+                                for lp, _ in parse_tag_campur_2_lot(sub.loc[idx_r, 'Catatan']):
+                                    if lp.lower() == lot_term_clean:
+                                        is_match = True
+                                        break
+                            if is_match:
+                                break
 
             max_slot = int(32 if b <= 16 else 46) if is_all_box else int(31 if b <= 16 else 44)
             usable_space = max(0, max_slot - filled)
@@ -1656,16 +1775,34 @@ def show_rack_detail(k, b, info):
         if 'Pallet Ke' in df_tampil.columns:
             df_tampil = df_tampil.sort_values(by='Pallet Ke', ascending=True)
 
+        info_campur_list = []
+        for _, r_c in df_tampil.iterrows():
+            pairs_c = parse_tag_campur_2_lot(r_c.get('Catatan', ''))
+            p_ke_c = safe_int(r_c.get('Pallet Ke'), 0)
+            pn_c = clean_str(r_c.get('Part Number')).upper()
+            sat_c = "Dus" if pn_c.endswith(('D', 'G')) else "Sak"
+            if pairs_c:
+                rinc_c = " + ".join(f"`{lk}` (**{qv} {sat_c}**)" for lk, qv in pairs_c)
+                info_campur_list.append(f"Palet Ke-{p_ke_c}: {rinc_c}")
+            elif len(extract_individual_lots(r_c.get('Lot Number', ''))) > 1:
+                info_campur_list.append(f"Palet Ke-{p_ke_c}: `{clean_str(r_c.get('Lot Number'))}`")
+
+        if info_campur_list:
+            st.info("🔀 **Deteksi Palet Campur 2 Lot di Rak Ini:** " + "  |  ".join(info_campur_list))
+
         def highlight_bayangan(row):
             cat = str(row.get('Catatan', '')).upper()
             jk = clean_str(row.get('Jadwal Kirim', ''))
             app_qc = clean_str(row.get('Approval QC', '')).upper()
+            is_campur = ('CAMPUR 2 LOT' in cat) or (len(extract_individual_lots(row.get('Lot Number', ''))) > 1)
             if 'BAYANGAN' in cat:
                 return ['background-color: #fef2f2; color: #991b1b; font-weight: bold;'] * len(row)
             elif app_qc.startswith('RELEASED QC'):
                 return ['background-color: #ecfdf5; color: #065f46; font-weight: bold; border-left: 4px solid #10b981;'] * len(row)
             elif 'BOOKED' in cat or jk != "":
                 return ['background-color: #eff6ff; color: #1e3a8a; font-weight: bold; border-left: 4px solid #2563eb;'] * len(row)
+            elif is_campur:
+                return ['background-color: #f5f3ff; color: #5b21b6; font-weight: bold; border-left: 4px solid #7c3aed;'] * len(row)
             return [''] * len(row)
 
         try:
@@ -2030,14 +2167,15 @@ with tab_cetak:
                     if c['Is_Empty']:
                         csv_rows.append({
                             'Lokasi': c['Lokasi'], 'Part Number': '-', 'Nama Produk': 'RAK KOSONG',
-                            'Lot Number': '-', 'Range Pallet Ke': '-', 'Qty Fisik': '0',
+                            'Lot Number': '-', 'Komposisi Campur': '-', 'Range Pallet Ke': '-', 'Qty Fisik': '0',
                             'Rincian Konversi': '-', 'Total Pcs': 0
                         })
                     else:
                         for ld in c['Detail Lot']:
                             csv_rows.append({
                                 'Lokasi': c['Lokasi'], 'Part Number': c['Part Number'], 'Nama Produk': c['Nama Produk'],
-                                'Lot Number': ld['lot'], 'Range Pallet Ke': ld['pallet_range'],
+                                'Lot Number': ld['lot'], 'Komposisi Campur': ld.get('campur_info') or '-',
+                                'Range Pallet Ke': ld['pallet_range'],
                                 'Qty Fisik': ld['qty_str'], 'Rincian Konversi': ld['rumus_lot'],
                                 'Total Pcs': ld['pcs']
                             })
@@ -2226,6 +2364,7 @@ with tab_log:
                         rk_pal = safe_int(target_log.get('Mutasi Pallet'), 0)
                         rk_pec = safe_int(target_log.get('Mutasi Pecahan (Dus/Sak)'), 0)
                         rk_pcs_tot = safe_int(target_log.get('Mutasi Eceran (Pcs)'), 0)
+                        cat_campur_rev = reconstruct_tag_campur_from_log(target_log)
 
                         isi_p_rev, pcs_s_rev = get_master_konversi(df_master_log, rk_pn)
                         if isi_p_rev > 0 and pcs_s_rev > 0:
@@ -2254,20 +2393,21 @@ with tab_log:
                             ]
                             if rk_pec > 0 or rk_ec_only > 0:
                                 merged = False
-                                for item_ex in baris_rev:
-                                    if (clean_str(item_ex.get('Part Number')).upper() == rk_pn
-                                            and clean_str(item_ex.get('Lot Number')) == rk_lot
-                                            and ('Pecahan' in clean_str(item_ex.get('Keterangan')) or 'Eceran' in clean_str(item_ex.get('Keterangan')))):
-                                        ex_p, ex_e = parse_keterangan(item_ex.get('Keterangan'))
-                                        item_ex['Keterangan'] = format_keterangan(ex_p + rk_pec, ex_e + rk_ec_only)
-                                        merged = True
-                                        break
+                                if not cat_campur_rev:
+                                    for item_ex in baris_rev:
+                                        if (clean_str(item_ex.get('Part Number')).upper() == rk_pn
+                                                and clean_str(item_ex.get('Lot Number')) == rk_lot
+                                                and ('Pecahan' in clean_str(item_ex.get('Keterangan')) or 'Eceran' in clean_str(item_ex.get('Keterangan')))):
+                                            ex_p, ex_e = parse_keterangan(item_ex.get('Keterangan'))
+                                            item_ex['Keterangan'] = format_keterangan(ex_p + rk_pec, ex_e + rk_ec_only)
+                                            merged = True
+                                            break
                                 if not merged:
                                     rest_records.append({
                                         'Kolom': rk_kol, 'Baris': float(rk_baris), 'Pallet Ke': 0.0,
                                         'Part Number': rk_pn, 'Lot Number': rk_lot, 'Nama Produk': rk_nama,
                                         'Status': 'Terisi', 'Keterangan': format_keterangan(rk_pec, rk_ec_only),
-                                        'Catatan': '', 'Approval QC': '', 'Jadwal Kirim': '', 'Target Penerima': ''
+                                        'Catatan': cat_campur_rev, 'Approval QC': '', 'Jadwal Kirim': '', 'Target Penerima': ''
                                     })
                             baris_sorted = sorted(baris_rev, key=lambda x: safe_float(x.get('Pallet Ke'), 0.0))
                             combined_baris = update_bayangan_baris(baris_sorted + rest_records, rk_kol, rk_baris)
