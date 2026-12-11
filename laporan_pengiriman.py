@@ -92,11 +92,7 @@ def get_satuan_kemasan(part_number):
 
 
 def parse_shift_romawi(lot_str: str) -> str:
-    """
-    Mengekstrak Shift (I, II, III) secara otomatis dari nomor lot produksi Hokkan:
-    - Pola umum: [Kode Mesin/Line][Shift 1/2/3][DDMMYY] -> cth: 1C1241126 (Shift I), 1B2241126 (Shift II), 1C3091226 (Shift III)
-    - Pola alternatif: [Shift 1/2/3][Kode Mesin][DDMMYY] -> cth: 1A010126 (Shift I), 2A010126 (Shift II)
-    """
+    """Mengekstrak Shift (I, II, III) secara otomatis dari nomor lot produksi Hokkan."""
     s = clean_str(lot_str).upper()
     if not s or s == "-":
         return "-"
@@ -152,10 +148,7 @@ def parse_campur_dari_detail(detail_str: str) -> list:
 
 
 def is_transaksi_pengiriman(row: dict) -> bool:
-    """
-    Menyaring ketat hanya transaksi pengiriman yang terikat dengan jadwal / nama Customer.
-    Mutasi internal (WIP, Error Correction/EC, Koreksi, Reversal, OUT tanpa customer) dikecualikan.
-    """
+    """Menyaring ketat hanya transaksi pengiriman yang terikat dengan jadwal / nama Customer."""
     arus = clean_str(row.get('arus')).upper()
     jenis = clean_str(row.get('jenis_transaksi')).upper()
     tujuan = clean_str(row.get('tujuan_kategori'))
@@ -164,7 +157,6 @@ def is_transaksi_pengiriman(row: dict) -> bool:
     if arus != "KELUAR":
         return False
 
-    # 1. Kecualikan seluruh jenis mutasi non-pengiriman customer
     exclude_jenis = [
         "WIP", "ERROR CORRECTION", "EC", "REVERSAL",
         "KOREKSI", "BELUM TERJADWAL", "RELOKASI", "UNDO"
@@ -172,7 +164,6 @@ def is_transaksi_pengiriman(row: dict) -> bool:
     if any(kw in jenis for kw in exclude_jenis):
         return False
 
-    # 2. Wajib terikat dengan nama Customer yang valid (bukan kosong / placeholder OUT / WIP / EC)
     if not tujuan_up or tujuan_up in ["-", "OUT", "WIP", "EC"]:
         return False
     invalid_tujuan_prefixes = (
@@ -199,7 +190,7 @@ def fetch_pengiriman_logs(tgl_mulai, tgl_selesai) -> list:
             .eq("arus", "KELUAR")
             .gte("waktu_transaksi", start_utc)
             .lte("waktu_transaksi", end_utc)
-            .order("waktu_transaksi", desc=True)
+            .order("waktu_transaksi", desc=False)
             .range(start, start + step - 1)
             .execute()
         )
@@ -219,9 +210,11 @@ def fetch_pengiriman_logs(tgl_mulai, tgl_selesai) -> list:
             dt_wib = dt_utc + timedelta(hours=7)
             tgl_str = dt_wib.strftime("%Y-%m-%d")
             jam_str = dt_wib.strftime("%H:%M:%S")
+            ts_epoch = dt_wib.timestamp()
         else:
             tgl_str = ""
             jam_str = ""
+            ts_epoch = 0.0
 
         pn = clean_str(r.get('part_number')).upper()
         nama = clean_str(r.get('nama_produk'))
@@ -244,6 +237,7 @@ def fetch_pengiriman_logs(tgl_mulai, tgl_selesai) -> list:
 
         hasil.append({
             'id': r.get('id'),
+            'ts_epoch': ts_epoch,
             'Tanggal Kirim': tgl_str,
             'Jam Outbound': jam_str,
             'Customer': tujuan,
@@ -260,12 +254,31 @@ def fetch_pengiriman_logs(tgl_mulai, tgl_selesai) -> list:
     return hasil
 
 
+def assign_rit_pengiriman(df_logs: pd.DataFrame, gap_menit: int = 30) -> pd.DataFrame:
+    """
+    Memisahkan pengiriman ke Customer & Produk yang sama dalam 1 hari menjadi Rit/Trip terpisah
+    (Rit #1, Rit #2, dst.) apabila selisih waktu eksekusi outbound melebihi `gap_menit`.
+    """
+    df = df_logs.sort_values('ts_epoch', ascending=True).copy()
+    rit_labels = {}
+
+    for (tgl_k, cust_k, pn_k), grp in df.groupby(['Tanggal Kirim', 'Customer', 'Part Number'], sort=False):
+        grp_sorted = grp.sort_values('ts_epoch', ascending=True)
+        rit_no = 1
+        prev_ts = None
+        for idx, row in grp_sorted.iterrows():
+            cur_ts = float(row['ts_epoch'])
+            if prev_ts is not None and (cur_ts - prev_ts) > (gap_menit * 60):
+                rit_no += 1
+            rit_labels[idx] = f"Rit #{rit_no}"
+            prev_ts = cur_ts
+
+    df['Rit'] = df.index.map(rit_labels)
+    return df
+
+
 def generate_coa_breakdown(rows_selected: list, df_master: pd.DataFrame) -> pd.DataFrame:
-    """
-    Memecah transaksi pengiriman terpilih menjadi tabel COA per (Shift, Production Lot):
-    - Jika palet campur 2 lot, otomatis dipecah menjadi 2 lot terpisah menggunakan konversi Master_Produk.csv.
-    - Mengagregasi Delivery Quantity (pcs) per Production Lot & mengurutkan FIFO.
-    """
+    """Memecah transaksi pengiriman terpilih menjadi tabel COA per (Shift, Production Lot)."""
     lot_qty_map = {}
 
     for r in rows_selected:
@@ -325,17 +338,19 @@ st.caption("Rekap jadwal pengiriman Customer yang telah selesai dieksekusi Outbo
 hari_ini_wib = get_waktu_jkt().date()
 
 with st.container(border=True):
-    f_col1, f_col2, f_col3, f_col4 = st.columns([1.1, 1.1, 1.5, 1])
+    f_col1, f_col2, f_col3, f_col4, f_col5 = st.columns([1.0, 1.0, 1.4, 0.9, 0.9])
     with f_col1:
         tgl_awal = st.date_input("Dari Tanggal Kirim", value=hari_ini_wib, max_value=hari_ini_wib)
     with f_col2:
         tgl_akhir = st.date_input("Sampai Tanggal Kirim", value=hari_ini_wib, min_value=tgl_awal, max_value=hari_ini_wib)
     with f_col3:
-        cari_teks = st.text_input("Filter Customer / Produk / Lot (Opsional)", placeholder="Ketik nama customer atau item...")
+        cari_teks = st.text_input("Filter Customer / Produk / Lot", placeholder="Ketik nama customer / item...")
     with f_col4:
+        gap_rit_menit = st.number_input("Jeda Rit (Menit)", min_value=5, max_value=240, value=30, step=5)
+    with f_col5:
         st.write("")
         st.write("")
-        btn_muat = st.button("🔄 Muat Pengiriman", type="primary", use_container_width=True)
+        btn_muat = st.button("🔄 Muat Data", type="primary", use_container_width=True)
 
 if btn_muat or 'pengiriman_logs_cache' not in st.session_state or st.session_state.get('pengiriman_range') != (tgl_awal, tgl_akhir):
     with st.spinner("Mengambil data pengiriman Customer dari Supabase..."):
@@ -348,7 +363,7 @@ if not raw_logs:
     st.info("Belum ada jadwal pengiriman Customer yang selesai Outbound pada rentang tanggal tersebut.")
     st.stop()
 
-df_all = pd.DataFrame(raw_logs)
+df_all = assign_rit_pengiriman(pd.DataFrame(raw_logs), gap_menit=int(gap_rit_menit))
 
 if clean_str(cari_teks):
     kw = clean_str(cari_teks).lower()
@@ -367,13 +382,13 @@ if df_filtered.empty:
     st.stop()
 
 # ==========================================================
-# 4. TABEL REKAP PENGIRIMAN PER JADWAL (CUSTOMER + PRODUK)
+# 4. TABEL REKAP PENGIRIMAN PER JADWAL & RIT
 # ==========================================================
 st.subheader("1. Daftar Jadwal Pengiriman Customer Selesai Outbound")
 
 grouped_list = []
-for (tgl_k, cust_k, pn_k, nama_k), grp in df_filtered.groupby(
-    ['Tanggal Kirim', 'Customer', 'Part Number', 'Nama Produk'], sort=False
+for (tgl_k, cust_k, rit_k, pn_k, nama_k), grp in df_filtered.groupby(
+    ['Tanggal Kirim', 'Customer', 'Rit', 'Part Number', 'Nama Produk'], sort=False
 ):
     sat_k = get_satuan_kemasan(pn_k)
     tot_pal = int(grp['Pallet Utuh'].sum())
@@ -386,6 +401,7 @@ for (tgl_k, cust_k, pn_k, nama_k), grp in df_filtered.groupby(
 
     grouped_list.append({
         'Tanggal Kirim': tgl_k,
+        'Rit': rit_k,
         'Waktu Outbound': rentang_jam,
         'Customer': cust_k,
         'Part Number': pn_k,
@@ -397,10 +413,10 @@ for (tgl_k, cust_k, pn_k, nama_k), grp in df_filtered.groupby(
         'Baris Rak Diambil': ", ".join(sorted(grp['Lokasi Asal'].unique()))
     })
 
-df_rekap_kirim = pd.DataFrame(grouped_list)
+df_rekap_kirim = pd.DataFrame(grouped_list).sort_values(['Tanggal Kirim', 'Waktu Outbound'], ascending=[False, False]).reset_index(drop=True)
 
 m1, m2, m3 = st.columns(3)
-m1.metric("Total Jadwal Terkirim", f"{len(df_rekap_kirim)} Pengiriman")
+m1.metric("Total Rit / Jadwal Terkirim", f"{len(df_rekap_kirim)} Pengiriman")
 m2.metric("Total Pallet Utuh Terkirim", f"{int(df_rekap_kirim['Pallet Utuh'].sum()):,} Pallet")
 m3.metric("Grand Total Terkirim", f"{int(df_rekap_kirim['Total Terkirim (Pcs)'].sum()):,} Pcs")
 
@@ -415,88 +431,154 @@ st.dataframe(
 )
 
 # ==========================================================
-# 5. TARIK DATA UNTUK COA (CERTIFICATE OF ANALYSIS)
+# 5. TARIK DATA UNTUK COA (PER RIT / PILIH MANUAL PER BARIS)
 # ==========================================================
 st.divider()
 st.subheader("2. Tarik Data Rincian Lot untuk COA (QC)")
-st.caption("Pilih satu jadwal pengiriman Customer di bawah ini untuk menghasilkan tabel **Shift | Production Lot | Delivery Quantity | Water Content %**.")
 
-opsi_pengiriman = []
-for _, r in df_rekap_kirim.iterrows():
-    lbl = (
-        f"[{r['Tanggal Kirim']}] {r['Customer']} — "
-        f"{r['Nama Produk']} ({r['Part Number']}) | Total: {r['Total Terkirim (Pcs)']:,} pcs"
-    )
-    opsi_pengiriman.append((lbl, r))
-
-pilih_lbl = st.selectbox(
-    "Pilih Jadwal Pengiriman Customer:",
-    options=[x[0] for x in opsi_pengiriman],
-    key="sel_jadwal_coa"
+mode_tarik_coa = st.radio(
+    "Mode Penarikan COA:",
+    [
+        "📦 Per Jadwal / Rit Pengiriman (Otomatis)",
+        "☑️ Pilih Manual per Baris Mutasi Rak (Untuk 2 Truk Muat Bersamaan)"
+    ],
+    horizontal=True,
+    key="mode_tarik_coa"
 )
-sel_meta = next(x[1] for x in opsi_pengiriman if x[0] == pilih_lbl)
 
-rows_for_coa = df_filtered[
-    (df_filtered['Tanggal Kirim'] == sel_meta['Tanggal Kirim'])
-    & (df_filtered['Customer'] == sel_meta['Customer'])
-    & (df_filtered['Part Number'] == sel_meta['Part Number'])
-    & (df_filtered['Nama Produk'] == sel_meta['Nama Produk'])
-].to_dict('records')
+rows_for_coa = []
+coa_header_info = {}
 
-df_master_coa = load_master_produk()
-df_coa = generate_coa_breakdown(rows_for_coa, df_master_coa)
+if mode_tarik_coa.startswith("📦"):
+    opsi_pengiriman = []
+    for _, r in df_rekap_kirim.iterrows():
+        lbl = (
+            f"[{r['Tanggal Kirim']} • {r['Rit']} ({r['Waktu Outbound']})] {r['Customer']} — "
+            f"{r['Nama Produk']} ({r['Part Number']}) | Total: {r['Total Terkirim (Pcs)']:,} pcs"
+        )
+        opsi_pengiriman.append((lbl, r))
 
-with st.container(border=True):
-    h_c1, h_c2, h_c3, h_c4 = st.columns(4)
-    h_c1.markdown(f"**Customer:**\n\n{sel_meta['Customer']}")
-    h_c2.markdown(f"**Tanggal Pengiriman:**\n\n{sel_meta['Tanggal Kirim']}")
-    h_c3.markdown(f"**Produk / Part Number:**\n\n{sel_meta['Nama Produk']} (`{sel_meta['Part Number']}`)")
-    h_c4.markdown(f"**Total Delivery Quantity:**\n\n**{int(df_coa['Delivery Quantity (Pcs)'].sum()):,} pcs**")
+    pilih_lbl = st.selectbox(
+        "Pilih Jadwal / Rit Pengiriman Customer:",
+        options=[x[0] for x in opsi_pengiriman],
+        key="sel_jadwal_coa"
+    )
+    sel_meta = next(x[1] for x in opsi_pengiriman if x[0] == pilih_lbl)
 
-    st.divider()
-    st.markdown("**Tabel Rincian Lot Produksi untuk COA** *(Isi kolom Water Content % sebelum disalin atau diunduh)*")
+    rows_for_coa = df_filtered[
+        (df_filtered['Tanggal Kirim'] == sel_meta['Tanggal Kirim'])
+        & (df_filtered['Customer'] == sel_meta['Customer'])
+        & (df_filtered['Rit'] == sel_meta['Rit'])
+        & (df_filtered['Part Number'] == sel_meta['Part Number'])
+        & (df_filtered['Nama Produk'] == sel_meta['Nama Produk'])
+    ].to_dict('records')
 
-    df_coa_view = df_coa[['Shift', 'Production Lot', 'Delivery Quantity', 'Water Content %']].copy()
-    edited_coa = st.data_editor(
-        df_coa_view,
+    coa_header_info = {
+        'Customer': sel_meta['Customer'],
+        'Tanggal': f"{sel_meta['Tanggal Kirim']} ({sel_meta['Rit']})",
+        'Produk': sel_meta['Nama Produk'],
+        'Part Number': sel_meta['Part Number'],
+        'KeySuffix': f"{sel_meta['Tanggal Kirim']}_{sel_meta['Customer']}_{sel_meta['Rit']}_{sel_meta['Part Number']}"
+    }
+else:
+    st.caption("Centang baris-baris mutasi rak yang masuk ke dalam **1 truk / 1 dokumen COA** yang sama:")
+    df_manual_pick = df_filtered[[
+        'id', 'Tanggal Kirim', 'Jam Outbound', 'Customer', 'Part Number', 'Nama Produk',
+        'Lot Number', 'Lokasi Asal', 'Pallet Utuh', 'Pecahan (Dus/Sak)', 'Total Pcs'
+    ]].sort_values(['Tanggal Kirim', 'Jam Outbound'], ascending=[False, False]).copy()
+    df_manual_pick.insert(0, 'Pilih COA', False)
+
+    edited_pick = st.data_editor(
+        df_manual_pick,
         hide_index=True,
         use_container_width=True,
-        num_rows="fixed",
         column_config={
-            'Shift': st.column_config.TextColumn("Shift", disabled=True),
-            'Production Lot': st.column_config.TextColumn("Production Lot", disabled=True),
-            'Delivery Quantity': st.column_config.TextColumn("Delivery Quantity", disabled=True),
-            'Water Content %': st.column_config.TextColumn("Water Content % (Isi QC)")
+            'id': None,
+            'Pilih COA': st.column_config.CheckboxColumn("Pilih COA", default=False),
+            'Tanggal Kirim': st.column_config.TextColumn("Tanggal", disabled=True),
+            'Jam Outbound': st.column_config.TextColumn("Jam", disabled=True),
+            'Customer': st.column_config.TextColumn("Customer", disabled=True),
+            'Part Number': st.column_config.TextColumn("Part Number", disabled=True),
+            'Nama Produk': st.column_config.TextColumn("Nama Produk", disabled=True),
+            'Lot Number': st.column_config.TextColumn("Lot Number", disabled=True),
+            'Lokasi Asal': st.column_config.TextColumn("Rak", disabled=True),
+            'Pallet Utuh': st.column_config.NumberColumn("Palet", disabled=True),
+            'Pecahan (Dus/Sak)': st.column_config.NumberColumn("Pecahan", disabled=True),
+            'Total Pcs': st.column_config.NumberColumn("Total Pcs", format="%d", disabled=True),
         },
-        key=f"editor_coa_{sel_meta['Tanggal Kirim']}_{sel_meta['Customer']}_{sel_meta['Part Number']}"
+        key="editor_manual_pick_coa"
     )
 
-    tsv_lines = ["Shift\tProduction Lot\tDelivery Quantity\tWater Content %"]
-    for _, r_c in edited_coa.iterrows():
-        tsv_lines.append(
-            f"{clean_str(r_c['Shift'])}\t{clean_str(r_c['Production Lot'])}\t{clean_str(r_c['Delivery Quantity'])}\t{clean_str(r_c['Water Content %'])}"
-        )
-    tsv_text = "\n".join(tsv_lines)
+    picked_ids = edited_pick[edited_pick['Pilih COA'] == True]['id'].tolist()
+    if picked_ids:
+        rows_for_coa = df_filtered[df_filtered['id'].isin(picked_ids)].to_dict('records')
+        first_r = rows_for_coa[0]
+        coa_header_info = {
+            'Customer': ", ".join(sorted({clean_str(x['Customer']) for x in rows_for_coa})),
+            'Tanggal': ", ".join(sorted({clean_str(x['Tanggal Kirim']) for x in rows_for_coa})),
+            'Produk': ", ".join(sorted({clean_str(x['Nama Produk']) for x in rows_for_coa})),
+            'Part Number': ", ".join(sorted({clean_str(x['Part Number']) for x in rows_for_coa})),
+            'KeySuffix': f"manual_{'_'.join(str(i) for i in sorted(picked_ids))}"
+        }
+    else:
+        st.info("Centang minimal 1 baris transaksi di atas untuk menyusun tabel COA.")
 
-    b_col1, b_col2 = st.columns([1, 1])
-    with b_col1:
-        with st.expander("📋 Copy-Paste Cepat ke Excel / Word Template COA"):
-            st.caption("Klik ikon copy di pojok kanan atas kotak di bawah, lalu tempel (`Ctrl+V`) langsung di tabel COA:")
-            st.code(tsv_text, language="text")
-    with b_col2:
-        csv_coa_buf = io.StringIO()
-        edited_coa.to_csv(csv_coa_buf, index=False, sep=";")
-        safe_cust_fn = re.sub(r'[^A-Za-z0-9_-]+', '_', sel_meta['Customer'])
-        st.download_button(
-            label="⬇️ Unduh Data COA (.CSV)",
-            data=csv_coa_buf.getvalue(),
-            file_name=f"COA_{safe_cust_fn}_{sel_meta['Part Number']}_{sel_meta['Tanggal Kirim']}.csv",
-            mime="text/csv",
-            use_container_width=True
+if rows_for_coa:
+    df_master_coa = load_master_produk()
+    df_coa = generate_coa_breakdown(rows_for_coa, df_master_coa)
+
+    with st.container(border=True):
+        h_c1, h_c2, h_c3, h_c4 = st.columns(4)
+        h_c1.markdown(f"**Customer:**\n\n{coa_header_info['Customer']}")
+        h_c2.markdown(f"**Tanggal / Rit Kirim:**\n\n{coa_header_info['Tanggal']}")
+        h_c3.markdown(f"**Produk / Part Number:**\n\n{coa_header_info['Produk']} (`{coa_header_info['Part Number']}`)")
+        h_c4.markdown(f"**Total Delivery Quantity:**\n\n**{int(df_coa['Delivery Quantity (Pcs)'].sum()):,} pcs**")
+
+        st.divider()
+        st.markdown("**Tabel Rincian Lot Produksi untuk COA** *(Shift otomatis mengikuti No. Lot; isi Water Content % sebelum disalin atau diunduh)*")
+
+        df_coa_view = df_coa[['Shift', 'Production Lot', 'Delivery Quantity', 'Water Content %']].copy()
+        edited_coa = st.data_editor(
+            df_coa_view,
+            hide_index=True,
+            use_container_width=True,
+            num_rows="fixed",
+            column_config={
+                'Shift': st.column_config.TextColumn("Shift", disabled=True),
+                'Production Lot': st.column_config.TextColumn("Production Lot", disabled=True),
+                'Delivery Quantity': st.column_config.TextColumn("Delivery Quantity", disabled=True),
+                'Water Content %': st.column_config.TextColumn("Water Content % (Isi QC)")
+            },
+            key=f"editor_coa_{coa_header_info['KeySuffix']}"
         )
 
-    with st.expander("🔍 Lihat Detail Sumber Log Outbound (Audit Trail Rak)"):
-        df_src_audit = pd.DataFrame(rows_for_coa)[
-            ['Tanggal Kirim', 'Jam Outbound', 'Lokasi Asal', 'Lot Number', 'Pallet Utuh', 'Pecahan (Dus/Sak)', 'Total Pcs', 'Detail Sistem']
-        ]
-        st.dataframe(df_src_audit, hide_index=True, use_container_width=True)
+        tsv_lines = ["Shift\tProduction Lot\tDelivery Quantity\tWater Content %"]
+        for _, r_c in edited_coa.iterrows():
+            tsv_lines.append(
+                f"{clean_str(r_c['Shift'])}\t{clean_str(r_c['Production Lot'])}\t{clean_str(r_c['Delivery Quantity'])}\t{clean_str(r_c['Water Content %'])}"
+            )
+        tsv_text = "\n".join(tsv_lines)
+
+        b_col1, b_col2 = st.columns([1, 1])
+        with b_col1:
+            with st.expander("📋 Copy-Paste Cepat ke Excel / Word Template COA"):
+                st.caption("Klik ikon copy di pojok kanan atas kotak di bawah, lalu tempel (`Ctrl+V`) langsung di tabel COA:")
+                st.code(tsv_text, language="text")
+        with b_col2:
+            csv_coa_buf = io.StringIO()
+            edited_coa.to_csv(csv_coa_buf, index=False, sep=";")
+            safe_cust_fn = re.sub(r'[^A-Za-z0-9_-]+', '_', coa_header_info['Customer'])
+            safe_pn_fn = re.sub(r'[^A-Za-z0-9_-]+', '_', coa_header_info['Part Number'])
+            st.download_button(
+                label="⬇️ Unduh Data COA (.CSV)",
+                data=csv_coa_buf.getvalue(),
+                file_name=f"COA_{safe_cust_fn}_{safe_pn_fn}_{coa_header_info['Tanggal'].split(' ')[0]}.csv",
+                mime="text/csv",
+                use_container_width=True
+            )
+
+        with st.expander("🔍 Lihat Detail Sumber Log Outbound (Audit Trail Rak)"):
+            df_src_audit = pd.DataFrame(rows_for_coa)[
+                ['Tanggal Kirim', 'Jam Outbound', 'Rit', 'Lokasi Asal', 'Lot Number', 'Pallet Utuh', 'Pecahan (Dus/Sak)', 'Total Pcs', 'Detail Sistem']
+            ]
+            st.dataframe(df_src_audit, hide_index=True, use_container_width=True)
