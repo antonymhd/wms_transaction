@@ -1697,7 +1697,7 @@ tab_grid, tab_cetak, tab_log, tab_plot = st.tabs([
     "🗺️ Grid 2D & Status Blok",
     "🖨️ Cetak Kartu Racking",
     "📊 Log Mutasi",
-    "📅 Jadwal Outbound (PPIC)"
+    "📅 Jadwal Outbound"
 ])
 
 # ==========================================================
@@ -2376,24 +2376,29 @@ with tab_log:
 # ==========================================================
 with tab_plot:
     if not st.session_state.get('plot_authenticated', False):
-        st.markdown("### 🔒 Akses Terbatas — Jadwal Outbound (PPIC)")
+        st.markdown("### 🔒 Akses Terbatas — Jadwal Outbound")
         st.info("Halaman ini dilindungi password. Silakan masukkan password Admin untuk membuat atau mengelola jadwal pengiriman.")
 
-        col_auth1, col_auth2 = st.columns([2, 1])
-        with col_auth1:
-            pwd_plot_input = st.text_input(
-                "Password Akses Jadwal Outbound:",
-                type="password",
-                placeholder="Masukkan password...",
-                key="pwd_plot_tab_input"
-            )
-        with col_auth2:
-            st.write("")
-            st.write("")
-            btn_login_plot = st.button("🔓 Buka Akses PPIC", type="primary", use_container_width=True, key="btn_login_plot_tab")
+        with st.form("form_login_jadwal_outbound", clear_on_submit=False):
+            col_auth1, col_auth2 = st.columns([2, 1])
+            with col_auth1:
+                pwd_plot_input = st.text_input(
+                    "Password Akses Jadwal Outbound:",
+                    type="password",
+                    placeholder="Masukkan password...",
+                    key="pwd_plot_tab_input"
+                )
+            with col_auth2:
+                st.write("")
+                st.write("")
+                btn_login_plot = st.form_submit_button(
+                    "🔓 Buka Akses",
+                    type="primary",
+                    use_container_width=True
+                )
 
         if btn_login_plot:
-            if hmac.compare_digest(str(pwd_plot_input), "Admin123"):
+            if hmac.compare_digest(str(pwd_plot_input or "").strip(), "Admin123"):
                 st.session_state['plot_authenticated'] = True
                 st.rerun()
             else:
@@ -2401,14 +2406,14 @@ with tab_plot:
     else:
         col_hd_pl1, col_hd_pl2 = st.columns([4, 1])
         with col_hd_pl1:
-            st.markdown("### 📅 Buat Jadwal Pengiriman Outbound (PPIC)")
+            st.markdown("### 📅 Buat Jadwal Pengiriman Outbound")
         with col_hd_pl2:
-            if st.button("🔒 Kunci Tab PPIC", use_container_width=True, key="btn_lock_plot_tab"):
+            if st.button("🔒 Kunci Tab", use_container_width=True, key="btn_lock_plot_tab"):
                 st.session_state['plot_authenticated'] = False
                 st.rerun()
 
         st.caption(
-            "PPIC menjadwalkan **Tanggal Kirim**, **Item Produk**, serta **Daftar Customer & Kebutuhan Qty**. "
+            "Admin menjadwalkan **Tanggal Kirim**, **Item Produk**, serta **Daftar Customer & Kebutuhan Qty**. "
             "Setiap customer otomatis disimpan sebagai baris target terpisah di `jadwal_pengiriman` agar **RQC** dapat memetakan "
             "Diagram Venn Lot per customer dan **LTOut2** membatasi pengeluaran sesuai permintaan masing-masing."
         )
