@@ -141,6 +141,33 @@ def parse_json_list(val) -> list:
     return []
 
 
+def parse_tag_campur_2_lot(catatan_str: str) -> list:
+    """Mengekstrak komposisi [(lot_lama, qty_lama), (lot_baru, qty_baru)] dari tag `[CAMPUR 2 LOT: ...]`."""
+    s = core.clean_str(catatan_str)
+    if not s:
+        return []
+    m = re.search(
+        r'\[CAMPUR 2 LOT:\s*([^=\]]+)=\s*(\d+)\s*\+\s*([^=\]]+)=\s*(\d+)\s*\]',
+        s,
+        flags=re.IGNORECASE,
+    )
+    if not m:
+        return []
+    return [
+        (core.clean_str(m.group(1)), safe_int(m.group(2), 0)),
+        (core.clean_str(m.group(3)), safe_int(m.group(4), 0)),
+    ]
+
+
+def strip_tag_campur_2_lot(catatan_str: str) -> str:
+    """Menghapus tag `[CAMPUR 2 LOT: ...]` dari teks catatan rak."""
+    s = core.clean_str(catatan_str)
+    if not s:
+        return ""
+    cleaned = re.sub(r'\[CAMPUR 2 LOT:[^\]]+\]', '', s, flags=re.IGNORECASE)
+    return re.sub(r'\s*\|\s*\|\s*', ' | ', cleaned).strip(" |").strip()
+
+
 def extract_oke_sortir_entries(catatan_str: str) -> list:
     """
     Mem-parsing tag `[OKE SORTIR: X dus/sak | Lot: Y]` yang disisipkan oleh RQC
@@ -260,8 +287,8 @@ def get_konversi_pcs_item(part_num, item_name):
     return isi_pal, pcs_pec
 
 
-def parse_lot_date_fifo(lot_str: str) -> datetime:
-    cleaned = core.clean_str(lot_str)
+def _parse_single_lot_date_fifo(single_lot: str) -> datetime:
+    cleaned = core.clean_str(single_lot)
     if len(cleaned) >= 6:
         date_str = cleaned[-6:]
         shift_char = cleaned[-7] if len(cleaned) >= 7 and cleaned[-7].isdigit() else "9"
@@ -274,6 +301,17 @@ def parse_lot_date_fifo(lot_str: str) -> datetime:
         except Exception:
             return datetime(2099, 12, 31, hour=23)
     return datetime(2099, 12, 31, hour=23)
+
+
+def parse_lot_date_fifo(lot_str: str) -> datetime:
+    """Mengurai tanggal & shift lot; untuk palet gabungan 2 lot (`A + B`), mengambil tanggal lot tertua."""
+    cleaned = core.clean_str(lot_str)
+    if not cleaned:
+        return datetime(2099, 12, 31, hour=23)
+    parts = [p.strip() for p in cleaned.split("+") if p.strip()]
+    if len(parts) > 1:
+        return min(_parse_single_lot_date_fifo(p) for p in parts)
+    return _parse_single_lot_date_fifo(cleaned)
 
 
 def parse_keterangan_stok(row_ket):
@@ -781,19 +819,33 @@ def scan_stok_approved_untuk_outbound(
     ):
         u, p_val, e_val = 0, 0, 0
         cat_set = set()
+        campur_totals = {}
+        sat_lbl = core.get_satuan_kemasan(pn)
+
         for _, r in grp.iterrows():
             du, dp, de = parse_keterangan_stok(r.get("Keterangan", ""))
             u += du
             p_val += dp
             e_val += de
             c_txt = core.clean_str(r.get("Catatan"))
-            if c_txt:
-                cat_set.add(c_txt)
+            for l_part, q_part in parse_tag_campur_2_lot(c_txt):
+                campur_totals[l_part] = campur_totals.get(l_part, 0) + q_part
+            c_clean_no_campur = strip_tag_campur_2_lot(c_txt)
+            if c_clean_no_campur:
+                cat_set.add(c_clean_no_campur)
 
         if u == 0 and p_val == 0 and e_val == 0:
             continue
 
         lot_clean = core.clean_str(lot) or "-"
+        lot_parts = [p.strip() for p in lot_clean.split("+") if p.strip()]
+        is_campur = bool(campur_totals) or (len(lot_parts) > 1)
+        campur_detail = (
+            " + ".join(f"{l_k} ({q_v} {sat_lbl})" for l_k, q_v in campur_totals.items())
+            if campur_totals
+            else ""
+        )
+
         _, pic_qc, syarat_qc = parse_approval_qc_meta(app_qc)
         if pn in wl_map and lot_clean in wl_map[pn]["lot_pic_map"]:
             pic_qc = wl_map[pn]["lot_pic_map"][lot_clean]
@@ -815,7 +867,9 @@ def scan_stok_approved_untuk_outbound(
             "Part Number": pn,
             "Nama Produk": nama_prod,
             "Lot Number": lot_clean,
-            "Satuan": core.get_satuan_kemasan(pn),
+            "Is_Campur": is_campur,
+            "Campur_Detail": campur_detail,
+            "Satuan": sat_lbl,
             "Pallet": int(u),
             "Dus": int(p_val),
             "Eceran": int(e_val),
@@ -927,6 +981,30 @@ def alokasi_prioritas_pecahan_item(
     return entries
 
 
+def _sesuaikan_sisa_slot_campur_2_lot(slot: dict, qty_diambil: int, sisa_slot_d: int):
+    """Memperbarui Lot Number & tag `[CAMPUR 2 LOT: ...]` jika palet campur pecahan hanya diambil sebagian."""
+    cat_lama = core.clean_str(slot.get("Catatan"))
+    pairs = parse_tag_campur_2_lot(cat_lama)
+    if len(pairs) != 2:
+        return
+
+    (lot_1, qty_1), (lot_2, qty_2) = pairs
+    if qty_diambil >= qty_1:
+        # Lot terlama habis; sisa pecahan sepenuhnya berasal dari lot kedua
+        slot["Lot Number"] = lot_2
+        slot["Catatan"] = strip_tag_campur_2_lot(cat_lama)
+    else:
+        sisa_1 = max(0, qty_1 - qty_diambil)
+        sisa_2 = max(0, sisa_slot_d - sisa_1)
+        tag_baru = f"[CAMPUR 2 LOT: {lot_1}={sisa_1} + {lot_2}={sisa_2}]"
+        slot["Catatan"] = re.sub(
+            r'\[CAMPUR 2 LOT:[^\]]+\]',
+            tag_baru,
+            cat_lama,
+            flags=re.IGNORECASE,
+        )
+
+
 def keluarkan_stok_dari_baris(
     baris_records: list,
     kol: str,
@@ -994,6 +1072,7 @@ def keluarkan_stok_dari_baris(
             sisa_slot_d = avail_d - sisa_need_d
             _, ec_orig = parse_keterangan_stok(baris_records[idx_p].get("Keterangan", ""))[1:]
             baris_records[idx_p]["Keterangan"] = format_keterangan(sisa_slot_d, ec_orig)
+            _sesuaikan_sisa_slot_campur_2_lot(baris_records[idx_p], sisa_need_d, sisa_slot_d)
             sisa_need_d = 0
 
     while sisa_need_d > 0 and unit_per_palet > 1 and remaining_utuh:
@@ -2042,6 +2121,8 @@ elif st.session_state.slide == 2:
             pn_now = r['Part Number']
             nama_now = r['Nama Produk']
             lot_now = r['Lot Number']
+            is_campur_now = bool(r.get('Is_Campur', False))
+            campur_detail_now = core.clean_str(r.get('Campur_Detail', ''))
             satuan = r['Satuan']
             sat_title = satuan.title()
             max_p = int(r['Pallet'])
@@ -2141,6 +2222,11 @@ elif st.session_state.slide == 2:
                         if (max_d > 0 and not is_backup_lot)
                         else ""
                     )
+                    campur_tag = (
+                        " <span style='background:#2563EB;color:white;padding:2px 6px;border-radius:4px;font-size:11px;'>🔀 PALET CAMPUR</span>"
+                        if is_campur_now
+                        else ""
+                    )
                     backup_tag = (
                         " <span style='background:#334155;color:#E2E8F0;padding:2px 6px;border-radius:4px;font-size:11px;'>CADANGAN</span>"
                         if is_backup_lot
@@ -2149,7 +2235,7 @@ elif st.session_state.slide == 2:
                     st.markdown(
                         f"<div style='font-size:17px;font-weight:bold;'>"
                         f"📍 RAK {core.escape_html(loc_str)}  |  🏷️ <code>{core.escape_html(lot_now)}</code>"
-                        f"{pec_prio_tag}{backup_tag}</div>",
+                        f"{pec_prio_tag}{campur_tag}{backup_tag}</div>",
                         unsafe_allow_html=True
                     )
                     stok_rak_txt = format_qty_label(max_p, max_d, satuan)
@@ -2165,6 +2251,8 @@ elif st.session_state.slide == 2:
                         key=key_chk_take
                     )
 
+                if campur_detail_now:
+                    st.caption(f"🔀 Komposisi Palet Campur: **{campur_detail_now}**")
                 if qc_syarat:
                     st.caption(f"📋 Info QC: {qc_syarat}")
                 if r.get('Catatan'):
@@ -2323,6 +2411,7 @@ elif st.session_state.slide == 2:
                         'Part Number': pn_now,
                         'Nama Produk': nama_now,
                         'Lot Number': lot_now,
+                        'Campur_Detail': campur_detail_now,
                         'Satuan': satuan,
                         'AksesPintu': akses_str,
                         'Approval_QC_Raw': app_raw,
@@ -2595,14 +2684,16 @@ elif st.session_state.slide == 2:
                             pec_s = f" + {re_it['Turun_D']} {re_it['Satuan']}" if re_it['Turun_D'] > 0 else ""
                             is_akt_it = bool(re_it.get('Stok_Aktual', True))
                             cat_akt_it = core.clean_str(re_it.get('Catatan_Aktual', ''))
+                            campur_it = core.clean_str(re_it.get('Campur_Detail', ''))
                             qc_pic_it = core.clean_str(re_it.get('QC_PIC', ''))
-                            qc_syarat_it = core.clean_str(re_it.get('QC_Syarat', ''))
+                            qc_syarat_it = core.clean_str(re_it.get('QC_Catatan', ''))
 
                             tag_akt_tele = (
                                 "✅ Aktual"
                                 if is_akt_it
                                 else f"⚠️ <b>SELISIH FISIK</b>{f' ({core.escape_html(cat_akt_it)})' if cat_akt_it else ''}"
                             )
+                            tag_campur_tele = f" | 🔀 <i>{core.escape_html(campur_it)}</i>" if campur_it else ""
                             tag_u_tele = f" | 🛡️ <b>{core.escape_html(qc_pic_it)}</b>" if qc_pic_it else ""
                             tag_sy_tele = f" | 📋 <i>{core.escape_html(qc_syarat_it)}</i>" if qc_syarat_it else ""
 
@@ -2611,6 +2702,8 @@ elif st.session_state.slide == 2:
                                 f"Keluar: {re_it['Turun_P']}P{pec_s} | "
                                 f"Stok Fisik: {'AKTUAL' if is_akt_it else 'TIDAK AKTUAL'}"
                             )
+                            if campur_it:
+                                ket_lg += f" | Campur: {campur_it}"
                             if qc_pic_it:
                                 ket_lg += f" | RQC: {qc_pic_it}"
                             if qc_syarat_it:
@@ -2640,7 +2733,7 @@ elif st.session_state.slide == 2:
                             tele_lines.append(
                                 f"• Rak <b>{re_it['Kolom']}-{re_it['Baris']}</b> | "
                                 f"{core.escape_html(re_it['Nama Produk'])} (Lot <code>{core.escape_html(re_it['Lot Number'])}</code>): "
-                                f"<b>{re_it['Turun_P']}P{pec_s}</b> [{tag_akt_tele}]{tag_u_tele}{tag_sy_tele}"
+                                f"<b>{re_it['Turun_P']}P{pec_s}</b> [{tag_akt_tele}]{tag_campur_tele}{tag_u_tele}{tag_sy_tele}"
                             )
 
                         ec_tele_lines = []
@@ -2819,12 +2912,13 @@ elif st.session_state.slide == 3:
                         saran_rak_str = "-"
                         fn_kand = getattr(core, "hitung_kandidat_rak_inbound", None)
                         if callable(fn_kand):
+                            lot_untuk_rek = it_buf['Lot Number'].split("+")[0].strip()
                             df_rek_kembali = fn_kand(
                                 fresh_data,
                                 it_buf['Nama Produk'],
                                 it_buf['Part Number'],
                                 sisi_masuk="DEPAN",
-                                target_lot=it_buf['Lot Number']
+                                target_lot=lot_untuk_rek
                             )
                             if df_rek_kembali is not None and not df_rek_kembali.empty:
                                 top_raks = [
