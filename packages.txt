@@ -1,0 +1,3 @@
+libreoffice-calc-nogui
+fonts-liberation
+fonts-crosextra-carlito
