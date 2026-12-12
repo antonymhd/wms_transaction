@@ -16,6 +16,7 @@ Prinsip kerja:
 
 from __future__ import annotations
 
+import hashlib
 import io
 import re
 import zipfile
@@ -303,38 +304,134 @@ def daftar_sheet_coa(xlsx_bytes: bytes) -> list:
     return hasil
 
 
+def _drawing_milik_sheet(z: zipfile.ZipFile, sheet_name: str) -> list:
+    """Nama file drawing (mis. 'drawing3.xml') yang dipakai sebuah sheet."""
+    wbxml = z.read("xl/workbook.xml").decode("utf8", "ignore")
+    rels = z.read("xl/_rels/workbook.xml.rels").decode("utf8", "ignore")
+    rid = None
+    for m in re.finditer(r'<sheet [^>]*name="([^"]+)"[^>]*r:id="([^"]+)"', wbxml):
+        nm = m.group(1).replace("&amp;", "&").replace("&quot;", '"').replace("&#39;", "'").replace("&apos;", "'")
+        if nm == sheet_name:
+            rid = m.group(2)
+    if not rid:
+        return []
+    m = re.search(rf'Id="{re.escape(rid)}"[^>]*Target="([^"]+)"', rels) or re.search(
+        rf'Target="([^"]+)"[^>]*Id="{re.escape(rid)}"', rels)
+    if not m:
+        return []
+    sheet_path = "xl/" + m.group(1).lstrip("/").replace("xl/", "")
+    sheet_rels = sheet_path.replace("worksheets/", "worksheets/_rels/") + ".rels"
+    if sheet_rels not in z.namelist():
+        return []
+    srels = z.read(sheet_rels).decode("utf8", "ignore")
+    return re.findall(r'Target="\.\./drawings/(drawing\d+\.xml)"', srels)
+
+
+def _media_warna_transparan(xlsx_bytes: bytes, sheet_name: str) -> dict:
+    """
+    Gambar yang di master diberi efek Excel "Set Transparent Color" (`<a:clrChange>`), biasanya
+    stempel & tanda tangan JPEG berlatar putih. openpyxl tidak menyimpan efek ini, jadi dicatat di sini:
+    {md5_bytes_gambar: (r, g, b) warna yang dibuat transparan}.
+    """
+    hasil = {}
+    try:
+        z = zipfile.ZipFile(io.BytesIO(xlsx_bytes))
+        for dname in _drawing_milik_sheet(z, sheet_name):
+            dxml = z.read(f"xl/drawings/{dname}").decode("utf8", "ignore")
+            drel_path = f"xl/drawings/_rels/{dname}.rels"
+            if drel_path not in z.namelist():
+                continue
+            drel = z.read(drel_path).decode("utf8", "ignore")
+            target_rid = {}
+            for m in re.finditer(r'<Relationship [^>]*>', drel):
+                tag = m.group(0)
+                i = re.search(r'Id="([^"]+)"', tag)
+                t = re.search(r'Target="([^"]+)"', tag)
+                if i and t:
+                    target_rid[i.group(1)] = t.group(1)
+            for pic in re.findall(r"<xdr:pic>.*?</xdr:pic>", dxml, re.S):
+                cc = re.search(r'<a:clrChange>\s*<a:clrFrom>\s*<a:srgbClr val="([0-9A-Fa-f]{6})"', pic)
+                emb = re.search(r'r:embed="([^"]+)"', pic)
+                if not cc or not emb or emb.group(1) not in target_rid:
+                    continue
+                media_path = "xl/" + target_rid[emb.group(1)].replace("../", "")
+                if media_path not in z.namelist():
+                    continue
+                hx = cc.group(1)
+                hasil[hashlib.md5(z.read(media_path)).hexdigest()] = (int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16))
+    except Exception:
+        pass
+    return hasil
+
+
+def _png_transparan(data: bytes, rgb: tuple, toleransi: int = 28) -> bytes:
+    """Mengubah gambar menjadi PNG; piksel yang mendekati warna `rgb` dibuat transparan (JPEG punya noise)."""
+    from PIL import Image as PILImage
+    im = PILImage.open(io.BytesIO(data)).convert("RGBA")
+    r0, g0, b0 = rgb
+    px = im.load()
+    w, h = im.size
+    for y in range(h):
+        for x in range(w):
+            r, g, b, a = px[x, y]
+            jarak = max(abs(r - r0), abs(g - g0), abs(b - b0))
+            if jarak <= toleransi:
+                px[x, y] = (r, g, b, 0)
+            elif jarak <= toleransi * 2:
+                # tepi halus agar garis stempel tidak bergerigi
+                px[x, y] = (r, g, b, int(a * (jarak - toleransi) / toleransi))
+    out = io.BytesIO()
+    im.save(out, format="PNG", optimize=True)
+    return out.getvalue()
+
+
+def _pulihkan_transparansi_gambar(ws, peta_warna: dict) -> int:
+    """Ganti gambar ber-efek 'Set Transparent Color' dengan PNG transparan sungguhan (anchor & ukuran sama)."""
+    if not peta_warna:
+        return 0
+    from openpyxl.drawing.image import Image as XLImage
+    diganti = 0
+    for i, img in enumerate(list(ws._images)):
+        # Baca bytes tanpa img._data(): fungsi itu menutup file sumber sehingga gambar gagal disimpan nanti
+        ref = getattr(img, "ref", None)
+        try:
+            if hasattr(ref, "getvalue"):
+                data = ref.getvalue()
+            elif hasattr(ref, "read"):
+                pos = ref.tell()
+                ref.seek(0)
+                data = ref.read()
+                ref.seek(pos)
+            else:
+                continue
+        except Exception:
+            continue
+        rgb = peta_warna.get(hashlib.md5(data).hexdigest())
+        if not rgb:
+            continue
+        baru = XLImage(io.BytesIO(_png_transparan(data, rgb)))
+        baru.anchor = img.anchor
+        baru.width, baru.height = img.width, img.height
+        ws._images[i] = baru
+        diganti += 1
+    return diganti
+
+
 def cek_risiko_sheet(xlsx_bytes: bytes, sheet_name: str) -> list:
     """
     Peringatan objek yang tidak bisa dipertahankan openpyxl: shape/text box Excel dan gambar EMF/WMF.
-    Gambar JPEG/PNG (logo, tanda tangan, stempel) aman.
+    Gambar JPEG/PNG (logo, tanda tangan, stempel) aman; efek transparan stempel dipulihkan otomatis.
     """
     peringatan = []
     try:
         z = zipfile.ZipFile(io.BytesIO(xlsx_bytes))
-        wbxml = z.read("xl/workbook.xml").decode("utf8", "ignore")
-        rels = z.read("xl/_rels/workbook.xml.rels").decode("utf8", "ignore")
-        rid = None
-        for m in re.finditer(r'<sheet [^>]*name="([^"]+)"[^>]*r:id="([^"]+)"', wbxml):
-            nm = m.group(1).replace("&amp;", "&").replace("&quot;", '"').replace("&#39;", "'").replace("&apos;", "'")
-            if nm == sheet_name:
-                rid = m.group(2)
-        if not rid:
-            return peringatan
-        m = re.search(rf'Id="{re.escape(rid)}"[^>]*Target="([^"]+)"', rels) or re.search(
-            rf'Target="([^"]+)"[^>]*Id="{re.escape(rid)}"', rels)
-        if not m:
-            return peringatan
-        sheet_path = "xl/" + m.group(1).lstrip("/").replace("xl/", "")
-        sheet_rels = sheet_path.replace("worksheets/", "worksheets/_rels/") + ".rels"
-        if sheet_rels not in z.namelist():
-            return peringatan
-        srels = z.read(sheet_rels).decode("utf8", "ignore")
-        for dm in re.finditer(r'Target="\.\./drawings/(drawing\d+\.xml)"', srels):
-            dxml = z.read(f"xl/drawings/{dm.group(1)}").decode("utf8", "ignore")
+        for dname in _drawing_milik_sheet(z, sheet_name):
+            dm_name = dname
+            dxml = z.read(f"xl/drawings/{dm_name}").decode("utf8", "ignore")
             n_sp = dxml.count("<xdr:sp>") + dxml.count("<xdr:sp ")
             if n_sp:
                 peringatan.append(f"Sheet berisi {n_sp} shape/text box Excel yang akan hilang di hasil COA.")
-            drel = f"xl/drawings/_rels/{dm.group(1)}.rels"
+            drel = f"xl/drawings/_rels/{dm_name}.rels"
             if drel in z.namelist():
                 dr = z.read(drel).decode("utf8", "ignore").lower()
                 n_vec = dr.count(".emf") + dr.count(".wmf")
@@ -395,6 +492,7 @@ def buat_coa(xlsx_bytes: bytes, sheet_name: str, data: dict) -> tuple:
         raise ValueError(f"Sheet '{sheet_name}': {peta['alasan']}")
 
     laporan = []
+    _pulihkan_transparansi_gambar(ws, _media_warna_transparan(xlsx_bytes, sheet_name))
     offsets = [0] + ([peta["offset"]] if peta["offset"] else [])
 
     # Format tanggal mengikuti master bila ada; delivery memakai format production bila master kosong
