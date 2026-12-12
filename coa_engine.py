@@ -63,6 +63,17 @@ def _is_colon(v) -> bool:
     return s in (":", ": ") or s == ":"
 
 
+def _is_colon_gabung(v) -> bool:
+    """Sel berisi titik dua + teks sekaligus, mis. ': PT TIRTA ALAM SEGAR' (bukan rumus)."""
+    return isinstance(v, str) and not v.startswith("=") and v.strip().startswith(":") and len(v.strip()) > 1
+
+
+def _buang_colon_depan(v):
+    if isinstance(v, str) and v.strip().startswith(":"):
+        return v.strip()[1:].strip()
+    return v
+
+
 def _top_left(ws, row: int, col: int):
     """Mengembalikan sel kiri-atas bila (row, col) berada di dalam merged range."""
     cell = ws.cell(row=row, column=col)
@@ -104,6 +115,9 @@ def _target_setelah_titik_dua(ws, row: int, col_label: int, batas_kolom: int = 1
         v = ws.cell(row=row, column=col).value
         if _is_colon(v):
             return _top_left(ws, row, col + 1)
+        if _is_colon_gabung(v):
+            # Titik dua & isi dalam 1 sel, mis. ": PT TIRTA ALAM SEGAR" -> sel ini sendiri yang diisi
+            return _top_left(ws, row, col)
         # Bertemu label lain sebelum ':' -> label ini tidak punya sel isian
         n = _norm(v)
         if n and not _is_formula(v) and any(n.startswith(k) for ks in LABEL_KUNCI.values() for k in ks):
@@ -298,7 +312,7 @@ def daftar_sheet_coa(xlsx_bytes: bytes) -> list:
             continue  # bukan sheet COA sama sekali
         cust = ""
         if "customer" in peta["fields"]:
-            v = ws[peta["fields"]["customer"]].value
+            v = _buang_colon_depan(ws[peta["fields"]["customer"]].value)
             cust = "" if v is None or _is_formula(v) else str(v).strip()
         hasil.append({"sheet": ws.title, "didukung": peta["didukung"], "alasan": peta["alasan"], "customer_master": cust})
     return hasil
@@ -449,7 +463,7 @@ def baca_isian_master(xlsx_bytes: bytes, sheet_name: str) -> dict:
     peta = deteksi_peta_sheet(ws)
     out = {}
     for k, coord in peta["fields"].items():
-        v = ws[coord].value
+        v = _buang_colon_depan(ws[coord].value)
         if v is not None and not _is_formula(v) and str(v).strip():
             out[k] = v
     return out
@@ -464,7 +478,13 @@ def _isi(ws, row: int, col: int, nilai, laporan: list, nama: str, fmt: str | Non
         laporan.append(f"{nama} {cell.coordinate}: berisi rumus, tidak ditimpa")
         return
     fmt_asli = cell.number_format  # dibaca dulu: openpyxl otomatis mengganti format saat diisi tanggal
-    cell.value = nilai
+    if _is_colon_gabung(cell.value):
+        # Pertahankan gaya master ": isi" dalam satu sel
+        teks = nilai.strftime("%d-%b-%y") if isinstance(nilai, (date, datetime)) else ("" if nilai is None else str(nilai))
+        cell.value = f": {teks}" if teks else ":"
+        fmt = None
+    else:
+        cell.value = nilai
     if fmt and (fmt_asli in (None, "General")):
         cell.number_format = fmt
     if shrink:
