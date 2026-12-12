@@ -732,7 +732,7 @@ def buat_coa(xlsx_bytes: bytes, sheet_name: str, data: dict) -> tuple:
         base = ws[coord]
         for off in offsets:
             _isi(ws, base.row, base.column + off, nilai, laporan, nama, fmt,
-                 shrink=nama in ("delivery_date", "production_date", "customer"))
+                 shrink=nama in ("delivery_date", "production_date"))
 
     if data.get("note") and peta["note"]:
         nb = ws[peta["note"]]
@@ -813,3 +813,59 @@ def buat_coa(xlsx_bytes: bytes, sheet_name: str, data: dict) -> tuple:
     if n_grup:
         laporan.append(f"{n_grup} grup gambar/kotak teks disalin utuh dari master (mis. angka penunjuk di gambar teknik).")
     return hasil, laporan
+
+
+# ----------------------------------------------------------------------------
+# Konversi ke PDF (LibreOffice headless)
+# ----------------------------------------------------------------------------
+import os
+import shutil
+import subprocess
+import tempfile
+import threading
+
+_KUNCI_LO = threading.Lock()  # LibreOffice tidak bisa dipakai paralel dengan 1 profil -> antre
+
+
+def cari_libreoffice() -> str | None:
+    for nama in ("soffice", "libreoffice"):
+        p = shutil.which(nama)
+        if p:
+            return p
+    for p in ("/usr/bin/soffice", "/usr/lib/libreoffice/program/soffice", "/opt/libreoffice/program/soffice"):
+        if os.path.exists(p):
+            return p
+    return None
+
+
+def ke_pdf(xlsx_bytes: bytes, timeout_detik: int = 120) -> bytes:
+    """
+    Merender COA (.xlsx) menjadi PDF dengan LibreOffice. Rumus (Expired, sisi kanan, TOTAL) dihitung
+    saat render, sehingga PDF selalu menampilkan nilai yang benar. Ukuran ~100 KB per COA.
+    """
+    soffice = cari_libreoffice()
+    if not soffice:
+        raise RuntimeError(
+            "LibreOffice belum terpasang di server. Tambahkan `libreoffice-calc-nogui`, `fonts-liberation`, "
+            "dan `fonts-crosextra-carlito` ke packages.txt, lalu reboot aplikasi."
+        )
+    with _KUNCI_LO:
+        with tempfile.TemporaryDirectory(prefix="coa_pdf_") as tmp:
+            src = os.path.join(tmp, "coa.xlsx")
+            with open(src, "wb") as f:
+                f.write(xlsx_bytes)
+            profil = os.path.join(tempfile.gettempdir(), "coa_lo_profile")
+            cmd = [
+                soffice, f"-env:UserInstallation=file://{profil}", "--headless", "--norestore",
+                "--nolockcheck", "--convert-to", "pdf", "--outdir", tmp, src,
+            ]
+            try:
+                hasil = subprocess.run(cmd, capture_output=True, timeout=timeout_detik)
+            except subprocess.TimeoutExpired:
+                raise RuntimeError("LibreOffice terlalu lama merender PDF (timeout). Coba lagi.")
+            pdf = os.path.join(tmp, "coa.pdf")
+            if not os.path.exists(pdf):
+                pesan = (hasil.stderr or hasil.stdout or b"").decode("utf8", "ignore")[-400:]
+                raise RuntimeError(f"Gagal membuat PDF. {pesan}")
+            with open(pdf, "rb") as f:
+                return f.read()
