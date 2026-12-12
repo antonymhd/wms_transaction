@@ -157,22 +157,75 @@ def is_transaksi_pengiriman(row: dict) -> bool:
     if arus != "KELUAR":
         return False
 
+    # JADWAL = rencana PPIC dari rx_2d (log lama sempat tersimpan sebagai KELUAR), bukan barang terkirim.
     exclude_jenis = [
-        "WIP", "ERROR CORRECTION", "EC", "REVERSAL",
-        "KOREKSI", "BELUM TERJADWAL", "RELOKASI", "UNDO"
+        "WIP", "ERROR CORRECTION", "REVERSAL", "KOREKSI",
+        "BELUM TERJADWAL", "RELOKASI", "UNDO", "JADWAL"
     ]
     if any(kw in jenis for kw in exclude_jenis):
+        return False
+    # "EC" dicek sebagai kata utuh agar tidak salah menyaring jenis lain yang kebetulan mengandung huruf "EC"
+    if re.search(r'\bEC\b', jenis):
         return False
 
     if not tujuan_up or tujuan_up in ["-", "OUT", "WIP", "EC"]:
         return False
     invalid_tujuan_prefixes = (
-        "OUT (", "WIP", "EC:", "EC ", "KOREKSI", "REVERSAL", "POOL:"
+        "OUT (", "WIP", "EC:", "EC ", "KOREKSI", "REVERSAL", "POOL:",
+        "JADWAL", "BATAL JADWAL", "UNDO", "OKE SORTIR"
     )
     if tujuan_up.startswith(invalid_tujuan_prefixes):
         return False
 
     return True
+
+
+def bersihkan_nama_customer(tujuan: str, keterangan: str = "") -> str:
+    """`OUTBOUND: PT ABC` -> `PT ABC`. Outbound tanpa jadwal (LTOut) diberi label jelas + catatan operator."""
+    t = clean_str(tujuan)
+    if t.upper().startswith("OUTBOUND:"):
+        return clean_str(t.split(":", 1)[1]) or t
+    if t.upper().startswith("OUTBOUND LANGSUNG"):
+        m_cat = re.search(r'Catatan:\s*([^|\[]+)', clean_str(keterangan), flags=re.IGNORECASE)
+        cat_op = clean_str(m_cat.group(1)) if m_cat else ""
+        return f"Tanpa Jadwal (LTOut) — {cat_op}" if cat_op else "Tanpa Jadwal (LTOut)"
+    return t
+
+
+def tentukan_sumber_barang(row: dict) -> str:
+    lok = clean_str(row.get('lokasi_rak')).upper()
+    jenis = clean_str(row.get('jenis_transaksi')).upper()
+    return "Luar Rak" if (lok == "LUAR-RAK" or "LUAR RAK" in jenis) else "Rak"
+
+
+def _kunci_transaksi(waktu_wib_str: str, lokasi: str, pn: str, lot: str) -> tuple:
+    return (clean_str(waktu_wib_str), clean_str(lokasi).upper(), clean_str(pn).upper(), clean_str(lot) or "-")
+
+
+def ambil_kunci_outbound_direversal(start_utc: str) -> set:
+    """
+    rx_2d mencatat Reversal sebagai log baru (`REVERSAL OUTBOUND ...`, arus MASUK) yang merujuk
+    waktu transaksi asli di `detail_sistem`: "Membalikkan transaksi [YYYY-mm-dd HH:MM:SS] ...".
+    Transaksi KELUAR asli yang sudah dibalikkan tidak boleh ikut dihitung sebagai pengiriman.
+    """
+    kunci = set()
+    try:
+        res = (
+            supabase.table(TBL_LOG_MUTASI)
+            .select("lokasi_rak,part_number,lot_number,detail_sistem,keterangan,jenis_transaksi")
+            .ilike("jenis_transaksi", "REVERSAL OUTBOUND%")
+            .gte("waktu_transaksi", start_utc)
+            .limit(5000)
+            .execute()
+        )
+        for r in (res.data or []):
+            teks = f"{clean_str(r.get('detail_sistem'))} {clean_str(r.get('keterangan'))}"
+            m = re.search(r'Membalikkan transaksi \[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\]', teks)
+            if m:
+                kunci.add(_kunci_transaksi(m.group(1), r.get('lokasi_rak'), r.get('part_number'), r.get('lot_number')))
+    except Exception:
+        pass
+    return kunci
 
 
 def fetch_pengiriman_logs(tgl_mulai, tgl_selesai) -> list:
@@ -201,6 +254,7 @@ def fetch_pengiriman_logs(tgl_mulai, tgl_selesai) -> list:
         start += step
 
     df_master = load_master_produk()
+    kunci_direversal = ambil_kunci_outbound_direversal(start_utc)
     hasil = []
     for r in semua:
         if not is_transaksi_pengiriman(r):
@@ -211,15 +265,22 @@ def fetch_pengiriman_logs(tgl_mulai, tgl_selesai) -> list:
             tgl_str = dt_wib.strftime("%Y-%m-%d")
             jam_str = dt_wib.strftime("%H:%M:%S")
             ts_epoch = dt_wib.timestamp()
+            waktu_wib_full = dt_wib.strftime("%Y-%m-%d %H:%M:%S")
         else:
             tgl_str = ""
             jam_str = ""
             ts_epoch = 0.0
+            waktu_wib_full = ""
+
+        if waktu_wib_full and _kunci_transaksi(
+            waktu_wib_full, r.get('lokasi_rak'), r.get('part_number'), r.get('lot_number')
+        ) in kunci_direversal:
+            continue
 
         pn = clean_str(r.get('part_number')).upper()
         nama = clean_str(r.get('nama_produk'))
         lot = clean_str(r.get('lot_number')) or "-"
-        tujuan = clean_str(r.get('tujuan_kategori'))
+        tujuan = bersihkan_nama_customer(r.get('tujuan_kategori'), r.get('keterangan'))
         detail = clean_str(r.get('detail_sistem'))
         lok = clean_str(r.get('lokasi_rak'))
 
@@ -245,6 +306,7 @@ def fetch_pengiriman_logs(tgl_mulai, tgl_selesai) -> list:
             'Nama Produk': nama,
             'Lot Number': lot,
             'Lokasi Asal': lok,
+            'Sumber': tentukan_sumber_barang(r),
             'Pallet Utuh': m_pal,
             'Pecahan (Dus/Sak)': m_pec,
             'Total Pcs': int(tot_pcs),
@@ -394,6 +456,7 @@ for (tgl_k, cust_k, rit_k, pn_k, nama_k), grp in df_filtered.groupby(
     tot_pal = int(grp['Pallet Utuh'].sum())
     tot_pec = int(grp['Pecahan (Dus/Sak)'].sum())
     tot_pcs = int(grp['Total Pcs'].sum())
+    pcs_luar = int(grp.loc[grp['Sumber'] == "Luar Rak", 'Total Pcs'].sum())
     jml_lot_unik = grp['Lot Number'].nunique()
     jam_awal = grp['Jam Outbound'].min()
     jam_akhir = grp['Jam Outbound'].max()
@@ -409,6 +472,7 @@ for (tgl_k, cust_k, rit_k, pn_k, nama_k), grp in df_filtered.groupby(
         'Pallet Utuh': tot_pal,
         'Pecahan': f"{tot_pec} {sat_k}" if tot_pec > 0 else "-",
         'Total Terkirim (Pcs)': tot_pcs,
+        'Dari Luar Rak (Pcs)': pcs_luar,
         'Jumlah Lot': jml_lot_unik,
         'Baris Rak Diambil': ", ".join(sorted(grp['Lokasi Asal'].unique()))
     })
@@ -426,6 +490,7 @@ st.dataframe(
     use_container_width=True,
     column_config={
         'Total Terkirim (Pcs)': st.column_config.NumberColumn("Total Terkirim (Pcs)", format="%d"),
+        'Dari Luar Rak (Pcs)': st.column_config.NumberColumn("Dari Luar Rak (Pcs)", format="%d", help="Bagian dari Total Terkirim yang berasal dari barang treatment/sortir di luar racking."),
         'Pallet Utuh': st.column_config.NumberColumn("Pallet Utuh", format="%d"),
     }
 )
@@ -481,10 +546,10 @@ if mode_tarik_coa.startswith("📦"):
         'KeySuffix': f"{sel_meta['Tanggal Kirim']}_{sel_meta['Customer']}_{sel_meta['Rit']}_{sel_meta['Part Number']}"
     }
 else:
-    st.caption("Centang baris-baris mutasi rak yang masuk ke dalam **1 truk / 1 dokumen COA** yang sama:")
+    st.caption("Centang baris-baris mutasi (rak maupun luar rak) yang masuk ke dalam **1 truk / 1 dokumen COA** yang sama:")
     df_manual_pick = df_filtered[[
         'id', 'Tanggal Kirim', 'Jam Outbound', 'Customer', 'Part Number', 'Nama Produk',
-        'Lot Number', 'Lokasi Asal', 'Pallet Utuh', 'Pecahan (Dus/Sak)', 'Total Pcs'
+        'Lot Number', 'Lokasi Asal', 'Sumber', 'Pallet Utuh', 'Pecahan (Dus/Sak)', 'Total Pcs'
     ]].sort_values(['Tanggal Kirim', 'Jam Outbound'], ascending=[False, False]).copy()
     df_manual_pick.insert(0, 'Pilih COA', False)
 
@@ -502,6 +567,7 @@ else:
             'Nama Produk': st.column_config.TextColumn("Nama Produk", disabled=True),
             'Lot Number': st.column_config.TextColumn("Lot Number", disabled=True),
             'Lokasi Asal': st.column_config.TextColumn("Rak", disabled=True),
+            'Sumber': st.column_config.TextColumn("Sumber", disabled=True),
             'Pallet Utuh': st.column_config.NumberColumn("Palet", disabled=True),
             'Pecahan (Dus/Sak)': st.column_config.NumberColumn("Pecahan", disabled=True),
             'Total Pcs': st.column_config.NumberColumn("Total Pcs", format="%d", disabled=True),
@@ -579,6 +645,6 @@ if rows_for_coa:
 
         with st.expander("🔍 Lihat Detail Sumber Log Outbound (Audit Trail Rak)"):
             df_src_audit = pd.DataFrame(rows_for_coa)[
-                ['Tanggal Kirim', 'Jam Outbound', 'Rit', 'Lokasi Asal', 'Lot Number', 'Pallet Utuh', 'Pecahan (Dus/Sak)', 'Total Pcs', 'Detail Sistem']
+                ['Tanggal Kirim', 'Jam Outbound', 'Rit', 'Sumber', 'Lokasi Asal', 'Lot Number', 'Pallet Utuh', 'Pecahan (Dus/Sak)', 'Total Pcs', 'Detail Sistem']
             ]
             st.dataframe(df_src_audit, hide_index=True, use_container_width=True)
