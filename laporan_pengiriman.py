@@ -1,1026 +1,871 @@
-import streamlit as st
-import pandas as pd
-from supabase import create_client, Client
+# coa_engine.py
+"""
+Mesin pengisi COA resmi dari file master Excel QC (formulir F.QA.GNR.011).
+
+Tidak bergantung pada Streamlit / Supabase, sehingga bisa diuji terpisah.
+Prinsip kerja:
+  1. Label dicari otomatis ("Certificate No.", "Customer Name", "Delivery Date",
+     "Production date" / "Production / Expired date", "Note", tabel "Shift - Production Lot -
+     Delivery Quantity"). Sel isian = sel pertama setelah tanda ":" di kanan label.
+  2. Formulir berisi 2 salinan COA berdampingan (kiri & kanan). Peta sel sisi kiri dicari,
+     lalu sisi kanan dihitung dari jarak kolom antara label yang muncul dua kali.
+  3. Sel yang berisi RUMUS tidak pernah ditimpa (mis. sisi kanan `=+F9`, Expired `=+M11+8*30`,
+     TOTAL `=SUM(...)`), sehingga logika master QC tetap berjalan.
+  4. Sheet lain dihapus; hasilnya 1 sheet identik dengan master + isian.
+"""
+
+from __future__ import annotations
+
+import hashlib
 import io
 import re
 import zipfile
-from datetime import date, datetime, timedelta, timezone
+import warnings
+from collections import Counter
+from copy import copy
+from datetime import date, datetime
 
-try:
-    import coa_engine as ce
-except Exception as _e_coa:  # file coa_engine.py belum ada di repo / openpyxl belum terpasang
-    ce = None
-    _COA_IMPORT_ERROR = str(_e_coa)
+import openpyxl
+from openpyxl.cell.cell import MergedCell
+from openpyxl.styles import Alignment
 
-# ==========================================================
-# 1. KONFIGURASI HALAMAN & KONEKSI SUPABASE
-# ==========================================================
-st.set_page_config(
-    page_title="Laporan Pengiriman & Data COA - Hokkan Deltapack",
-    page_icon="🚚",
-    layout="wide"
-)
+SHIFT_ROMAWI = ("I", "II", "III")
+# Format pendek agar tidak tampil "###" di kolom sempit (dipakai bila sel master belum berformat tanggal)
+FORMAT_TANGGAL_DEFAULT = "d-mmm-yy"
+SHEET_DIABAIKAN = {"KODE MATERIAL", "OBSOLETE"}
 
-TBL_LOG_MUTASI = 'log_mutasi_rak'
-BUCKET_COA_MASTER = 'coa-master'      # Supabase Storage (private bucket) berisi file master COA QC (.xlsx)
-TBL_COA_SHEET_MAP = 'coa_sheet_map'   # pemetaan Part Number + Customer -> file & sheet master COA
+LABEL_KUNCI = {
+    "certificate_no": ("certificate no",),
+    "customer": ("customer name",),
+    "delivery_date": ("delivery date",),
+    "production_date": ("production / expired date", "production/expired date", "production date"),
+}
 
-
-@st.cache_resource
-def init_supabase() -> Client:
-    url = str(st.secrets["supabase"]["url"]).strip().rstrip("/")
-    key = str(st.secrets["supabase"]["key"]).strip()
-    return create_client(url, key)
+# Format baku lot: [Mesin 1-6][Grup A-D][Shift 1-3][DDMMYY]
+POLA_LOT = re.compile(r"^[1-6][A-D]([1-3])(\d{2})(\d{2})(\d{2})$")
 
 
-supabase = init_supabase()
+# ----------------------------------------------------------------------------
+# Utilitas dasar
+# ----------------------------------------------------------------------------
+def _norm(v) -> str:
+    if v is None:
+        return ""
+    return re.sub(r"\s+", " ", str(v)).strip().lower()
 
 
-# ==========================================================
-# 1b. MASTER COA RESMI (SUPABASE STORAGE) & PEMETAAN SHEET
-# ==========================================================
-def nama_file_aman(nama: str) -> str:
-    dasar = re.sub(r'[^A-Za-z0-9._-]+', '_', str(nama or '').strip()).strip('._') or 'master_coa'
-    return dasar if dasar.lower().endswith('.xlsx') else f"{dasar}.xlsx"
+def _is_formula(v) -> bool:
+    return isinstance(v, str) and v.startswith("=")
 
 
-@st.cache_data(ttl=600, show_spinner=False)
-def list_master_coa() -> list:
-    """Daftar file master COA di bucket: [{'name', 'versi', 'size_kb'}]."""
-    res = supabase.storage.from_(BUCKET_COA_MASTER).list("", {"limit": 500, "sortBy": {"column": "name", "order": "asc"}})
+def _is_colon(v) -> bool:
+    s = "" if v is None else str(v).strip()
+    return s in (":", ": ") or s == ":"
+
+
+def _is_colon_gabung(v) -> bool:
+    """Sel berisi titik dua + teks sekaligus, mis. ': PT TIRTA ALAM SEGAR' (bukan rumus)."""
+    return isinstance(v, str) and not v.startswith("=") and v.strip().startswith(":") and len(v.strip()) > 1
+
+
+def _buang_colon_depan(v):
+    if isinstance(v, str) and v.strip().startswith(":"):
+        return v.strip()[1:].strip()
+    return v
+
+
+def _top_left(ws, row: int, col: int):
+    """Mengembalikan sel kiri-atas bila (row, col) berada di dalam merged range."""
+    cell = ws.cell(row=row, column=col)
+    if isinstance(cell, MergedCell):
+        for rng in ws.merged_cells.ranges:
+            if rng.min_row <= row <= rng.max_row and rng.min_col <= col <= rng.max_col:
+                return ws.cell(row=rng.min_row, column=rng.min_col)
+    return cell
+
+
+def _merged_end_col(ws, row: int, col: int) -> int:
+    for rng in ws.merged_cells.ranges:
+        if rng.min_row <= row <= rng.max_row and rng.min_col <= col <= rng.max_col:
+            return rng.max_col
+    return col
+
+
+def _iter_label_cells(ws, max_row=70, max_col=60):
+    for row in ws.iter_rows(min_row=1, max_row=min(ws.max_row, max_row), max_col=min(ws.max_column, max_col)):
+        for c in row:
+            if isinstance(c.value, str) and not c.value.startswith("="):
+                yield c
+
+
+def _cari_label(ws, kunci: tuple):
+    """Semua sel yang teksnya diawali salah satu kunci label, urut (baris, kolom)."""
     hasil = []
-    for x in (res or []):
-        nm = x.get('name') or ''
-        if not nm.lower().endswith('.xlsx'):
+    for c in _iter_label_cells(ws):
+        n = _norm(c.value)
+        if any(n.startswith(k) for k in kunci):
+            hasil.append(c)
+    return sorted(hasil, key=lambda x: (x.row, x.column))
+
+
+def _target_setelah_titik_dua(ws, row: int, col_label: int, batas_kolom: int = 14):
+    """Sel isian = kolom pertama setelah ':' di kanan label (dibatasi agar tidak melompat ke label lain)."""
+    start = _merged_end_col(ws, row, col_label) + 1
+    for col in range(start, start + batas_kolom):
+        v = ws.cell(row=row, column=col).value
+        if _is_colon(v):
+            return _top_left(ws, row, col + 1)
+        if _is_colon_gabung(v):
+            # Titik dua & isi dalam 1 sel, mis. ": PT TIRTA ALAM SEGAR" -> sel ini sendiri yang diisi
+            return _top_left(ws, row, col)
+        # Bertemu label lain sebelum ':' -> label ini tidak punya sel isian
+        n = _norm(v)
+        if n and not _is_formula(v) and any(n.startswith(k) for ks in LABEL_KUNCI.values() for k in ks):
+            return None
+    return None
+
+
+# ----------------------------------------------------------------------------
+# Deteksi peta sel
+# ----------------------------------------------------------------------------
+def _hitung_offset_kanan(ws):
+    """Jarak kolom salinan COA kanan terhadap kiri (None bila hanya 1 salinan)."""
+    selisih = Counter()
+    kunci_semua = ("certificate no", "customer name", "product name", "product code",
+                   "composition", "colour", "note", "shift", "production lot", "certificate of analysis")
+    for k in kunci_semua:
+        per_baris = {}
+        for c in _cari_label(ws, (k,)):
+            per_baris.setdefault(c.row, []).append(c.column)
+        for cols in per_baris.values():
+            cols = sorted(set(cols))
+            if len(cols) >= 2:
+                selisih[cols[1] - cols[0]] += 1
+    if not selisih:
+        return None
+    off, _ = selisih.most_common(1)[0]
+    return off if off >= 8 else None
+
+
+def _deteksi_tabel_shift(ws):
+    """Mencari tabel Shift / Production Lot / Delivery Quantity sisi kiri."""
+    lot_hdrs = _cari_label(ws, ("production lot",))
+    if not lot_hdrs:
+        return None
+    hdr = lot_hdrs[0]
+    hr = hdr.row
+    shift_hdr = next((c for c in _cari_label(ws, ("shift",)) if c.row == hr and c.column < hdr.column), None)
+    qty_hdr = next((c for c in _cari_label(ws, ("delivery quantity",)) if c.row == hr and c.column > hdr.column), None)
+    if shift_hdr is None or qty_hdr is None:
+        return None
+
+    baris_shift = {}
+    total_row = None
+    for r in range(hr + 1, hr + 7):
+        v = _norm(ws.cell(row=r, column=shift_hdr.column).value).upper()
+        if v in SHIFT_ROMAWI:
+            baris_shift[v] = r
+        elif v == "TOTAL":
+            total_row = r
+            break
+    if set(baris_shift) != set(SHIFT_ROMAWI):
+        return None
+
+    # Kolom lot & qty ditentukan dari baris Shift I (baris II/III kadang berisi rumus '=+H40' alih-alih ':')
+    r1 = baris_shift["I"]
+    lot_col = qty_col = None
+    for col in range(shift_hdr.column + 1, qty_hdr.column):
+        if _is_colon(ws.cell(row=r1, column=col).value):
+            lot_col = _top_left(ws, r1, col + 1).column
+            break
+    for col in range(qty_hdr.column, qty_hdr.column + 4):
+        if _is_colon(ws.cell(row=r1, column=col).value):
+            qty_col = _top_left(ws, r1, col + 1).column
+            break
+    if lot_col is None:
+        lot_col = hdr.column
+    if qty_col is None:
+        return None
+
+    total_col = None
+    if total_row:
+        for col in range(qty_hdr.column, qty_hdr.column + 4):
+            if _is_colon(ws.cell(row=total_row, column=col).value):
+                total_col = _top_left(ws, total_row, col + 1).column
+                break
+    return {
+        "rows": baris_shift,
+        "lot_col": lot_col,
+        "qty_col": qty_col,
+        "total_row": total_row,
+        "total_col": total_col or qty_col,
+    }
+
+
+def deteksi_peta_sheet(ws) -> dict:
+    """
+    Mengembalikan peta sel isian sisi kiri + offset sisi kanan.
+    `didukung` False bila sheet bukan formulir COA standar (mis. format AWI).
+    """
+    peta = {"fields": {}, "tabel": None, "offset": None, "note": None, "didukung": False, "alasan": ""}
+    for nama, kunci in LABEL_KUNCI.items():
+        lbls = _cari_label(ws, kunci)
+        if not lbls:
             continue
-        meta = x.get('metadata') or {}
-        hasil.append({
-            'name': nm,
-            'versi': str(x.get('updated_at') or x.get('created_at') or ''),
-            'size_kb': int((meta.get('size') or 0) / 1024),
-        })
-    return hasil
+        lbl = lbls[0]
+        tgt = _target_setelah_titik_dua(ws, lbl.row, lbl.column)
+        if tgt is not None:
+            peta["fields"][nama] = tgt.coordinate
+
+    notes = _cari_label(ws, ("note",))
+    notes = [c for c in notes if _norm(c.value).rstrip(" :") == "note"]
+    if notes:
+        n = notes[0]
+        peta["note"] = _top_left(ws, n.row, _merged_end_col(ws, n.row, n.column) + 1).coordinate
+
+    peta["tabel"] = _deteksi_tabel_shift(ws)
+    peta["offset"] = _hitung_offset_kanan(ws)
+
+    wajib = ("certificate_no", "customer", "delivery_date")
+    kurang = [k for k in wajib if k not in peta["fields"]]
+    if kurang or peta["tabel"] is None:
+        alasan = []
+        if kurang:
+            alasan.append("label tidak ditemukan: " + ", ".join(kurang))
+        if peta["tabel"] is None:
+            alasan.append("tabel Shift/Production Lot tidak standar")
+        peta["alasan"] = "; ".join(alasan) + " (format khusus, belum didukung)"
+    else:
+        peta["didukung"] = True
+    return peta
 
 
-@st.cache_data(ttl=6 * 3600, show_spinner=False, max_entries=12)
-def download_master_coa(nama: str, versi: str) -> bytes:
-    """Unduh sekali lalu di-cache; `versi` (updated_at) membuat cache otomatis diperbarui saat QC mengganti file."""
-    return supabase.storage.from_(BUCKET_COA_MASTER).download(nama)
-
-
-@st.cache_data(ttl=6 * 3600, show_spinner=False, max_entries=12)
-def indeks_sheet_master(nama: str, versi: str) -> list:
-    return ce.daftar_sheet_coa(download_master_coa(nama, versi))
-
-
-@st.cache_data(ttl=6 * 3600, show_spinner=False, max_entries=64)
-def isian_master_cached(nama: str, versi: str, sheet: str) -> dict:
-    """Nilai bawaan master (mis. nama customer resmi). Membuka file Excel utuh (beberapa detik) -> di-cache."""
-    return ce.baca_isian_master(download_master_coa(nama, versi), sheet)
-
-
-@st.cache_data(ttl=6 * 3600, show_spinner=False, max_entries=64)
-def risiko_sheet_cached(nama: str, versi: str, sheet: str) -> list:
-    return ce.cek_risiko_sheet(download_master_coa(nama, versi), sheet)
-
-
-def unggah_master_coa(nama: str, data: bytes):
-    supabase.storage.from_(BUCKET_COA_MASTER).upload(
-        path=nama,
-        file=data,
-        file_options={
-            "content-type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            "upsert": "true",
-        },
-    )
-    list_master_coa.clear()
-
-
-def hapus_master_coa(nama: str):
-    supabase.storage.from_(BUCKET_COA_MASTER).remove([nama])
-    list_master_coa.clear()
-
-
-def kunci_customer(nama: str) -> str:
-    return re.sub(r'\s+', ' ', clean_str(nama)).upper()
-
-
-@st.cache_data(ttl=600, show_spinner=False)
-def ambil_peta_sheet(part_number: str, customer: str):
-    """Pemetaan tersimpan untuk Part+Customer; bila belum ada, saran dari Part yang sama (customer lain)."""
-    pn = clean_str(part_number).upper()
-    try:
-        res = (
-            supabase.table(TBL_COA_SHEET_MAP).select("*")
-            .eq("part_number", pn).eq("customer", kunci_customer(customer)).limit(1).execute()
-        )
-        if res.data:
-            return res.data[0], "tersimpan"
-        res2 = (
-            supabase.table(TBL_COA_SHEET_MAP).select("*")
-            .eq("part_number", pn).order("updated_at", desc=True).limit(1).execute()
-        )
-        if res2.data:
-            return res2.data[0], "saran"
-    except Exception:
-        pass
-    return None, ""
-
-
-def simpan_peta_sheet(part_number: str, customer: str, file_master: str, sheet_name: str):
-    supabase.table(TBL_COA_SHEET_MAP).upsert({
-        "part_number": clean_str(part_number).upper(),
-        "customer": kunci_customer(customer),
-        "file_master": file_master,
-        "sheet_name": sheet_name,
-        "updated_at": datetime.now(timezone.utc).isoformat(),
-    }, on_conflict="part_number,customer").execute()
-    ambil_peta_sheet.clear()
-
-# ==========================================================
-# 2. FUNGSI SANITASI, MASTER PRODUK & PARSING LOT / SHIFT
-# ==========================================================
-def get_waktu_jkt():
-    return datetime.now(timezone.utc) + timedelta(hours=7)
-
-
-def clean_str(val):
-    if val is None or (isinstance(val, float) and pd.isna(val)):
-        return ""
-    s = str(val).strip()
-    if s.lower() in ["nan", "none", "<na>"]:
-        return ""
-    return re.sub(r'(\s*\|\s*nan\b|\bnan\s*\|\s*)', '', s, flags=re.IGNORECASE).strip()
-
-
-def safe_float(val, default=0.0):
-    if val is None or isinstance(val, bool):
-        return float(default)
-    num = pd.to_numeric(val, errors='coerce')
-    return float(default) if pd.isna(num) else float(num)
-
-
-def safe_int(val, default=0):
-    return int(round(safe_float(val, float(default))))
-
-
-@st.cache_data(ttl=300)
-def load_master_produk():
-    try:
-        try:
-            df = pd.read_csv("Master_Produk.csv", sep=";", encoding='utf-8-sig')
-        except Exception:
-            df = pd.read_csv("Master_Produk.csv", sep=",", encoding='utf-8-sig')
-        df.columns = df.columns.str.strip()
-        if 'Part Number' in df.columns:
-            df['Part Number Clean'] = df['Part Number'].apply(clean_str).str.upper()
-        return df
-    except Exception as e:
-        st.toast(f"Gagal memuat Master_Produk.csv: {e}", icon="🚨")
-        return pd.DataFrame()
-
-
-def get_master_konversi(df_master, part_num):
-    pn = clean_str(part_num).upper()
-    if df_master.empty or 'Part Number Clean' not in df_master.columns or pn not in df_master['Part Number Clean'].values:
-        return 0, 0
-    m_row = df_master[df_master['Part Number Clean'] == pn].iloc[0]
-    isi_pallet = safe_int(m_row.get('Isi 1 Pallet (pcs)'), 0)
-    col_satuan = 'Sac / Pallet' if pn.endswith('C') else 'Box / Pallet'
-    pcs_per_satuan = safe_int(m_row.get(col_satuan), 0)
-    return isi_pallet, pcs_per_satuan
-
-
-def get_satuan_kemasan(part_number):
-    pn = clean_str(part_number).upper()
-    if pn.endswith(('D', 'G')):
-        return "dus"
-    if pn.endswith('C'):
-        return "sak"
-    if pn.endswith('A'):
-        return "nictainer"
-    return "qty"
-
-
-def parse_shift_romawi(lot_str: str) -> str:
-    """Mengekstrak Shift (I, II, III) secara otomatis dari nomor lot produksi Hokkan."""
-    s = clean_str(lot_str).upper()
-    if not s or s == "-":
-        return "-"
-    m_mid = re.search(r'([123])(\d{6})$', s)
-    if m_mid:
-        sh = m_mid.group(1)
-        return {"1": "I", "2": "II", "3": "III"}.get(sh, "-")
-    if s[0] in ["1", "2", "3"]:
-        return {"1": "I", "2": "II", "3": "III"}.get(s[0], "-")
+# ----------------------------------------------------------------------------
+# Data tabel shift
+# ----------------------------------------------------------------------------
+def shift_dari_lot(lot: str) -> str:
+    """Shift dari digit ke-3 lot baku (1A1201221 -> I). Fallback: digit sebelum DDMMYY."""
+    s = re.sub(r"\s+", "", str(lot or "")).upper()
+    m = POLA_LOT.match(s)
+    if m:
+        return SHIFT_ROMAWI[int(m.group(1)) - 1]
+    m2 = re.search(r"([123])\d{6}$", s)
+    if m2:
+        return SHIFT_ROMAWI[int(m2.group(1)) - 1]
     return "-"
 
 
-def parse_fifo_lot_key(lot_str: str) -> str:
-    """Kunci urut kronologis berdasarkan tanggal DDMMYY + Shift."""
-    s = clean_str(lot_str).upper()
-    m_sh = re.search(r'([123])(\d{2})(\d{2})(\d{2})$', s)
-    if m_sh:
-        sh, dd, mm, yy = m_sh.groups()
-        return f"{yy}{mm}{dd}{sh}"
-    m_dt = re.search(r'(\d{2})(\d{2})(\d{2})$', s)
-    if m_dt:
-        dd, mm, yy = m_dt.groups()
-        return f"{yy}{mm}{dd}0"
-    return "9999999"
-
-
-def parse_campur_dari_detail(detail_str: str) -> list:
-    """Mengekstrak komposisi 2 lot dari detail_sistem log mutasi."""
-    s = clean_str(detail_str)
-    if not s:
-        return []
-    m1 = re.search(
-        r'Campur:\s*([^(\|]+?)\s*\((\d+)\s*(?:Dus|Sak|Box|Sac|Nictainer|Qty)\)\s*\+\s*([^(\|]+?)\s*\((\d+)\s*(?:Dus|Sak|Box|Sac|Nictainer|Qty)\)',
-        s,
-        flags=re.IGNORECASE,
-    )
-    if m1:
-        return [
-            (clean_str(m1.group(1)), safe_int(m1.group(2), 0)),
-            (clean_str(m1.group(3)), safe_int(m1.group(4), 0)),
-        ]
-    m2 = re.search(
-        r'\[CAMPUR 2 LOT:\s*([^=\]]+)=\s*(\d+)\s*\+\s*([^=\]]+)=\s*(\d+)\s*\]',
-        s,
-        flags=re.IGNORECASE,
-    )
-    if m2:
-        return [
-            (clean_str(m2.group(1)), safe_int(m2.group(2), 0)),
-            (clean_str(m2.group(3)), safe_int(m2.group(4), 0)),
-        ]
-    return []
-
-
-def is_transaksi_pengiriman(row: dict) -> bool:
-    """Menyaring ketat hanya transaksi pengiriman yang terikat dengan jadwal / nama Customer."""
-    arus = clean_str(row.get('arus')).upper()
-    jenis = clean_str(row.get('jenis_transaksi')).upper()
-    tujuan = clean_str(row.get('tujuan_kategori'))
-    tujuan_up = tujuan.upper()
-
-    if arus != "KELUAR":
-        return False
-
-    # JADWAL = rencana PPIC dari rx_2d (log lama sempat tersimpan sebagai KELUAR), bukan barang terkirim.
-    exclude_jenis = [
-        "WIP", "ERROR CORRECTION", "REVERSAL", "KOREKSI",
-        "BELUM TERJADWAL", "RELOKASI", "UNDO", "JADWAL"
-    ]
-    if any(kw in jenis for kw in exclude_jenis):
-        return False
-    # "EC" dicek sebagai kata utuh agar tidak salah menyaring jenis lain yang kebetulan mengandung huruf "EC"
-    if re.search(r'\bEC\b', jenis):
-        return False
-
-    if not tujuan_up or tujuan_up in ["-", "OUT", "WIP", "EC"]:
-        return False
-    invalid_tujuan_prefixes = (
-        "OUT (", "WIP", "EC:", "EC ", "KOREKSI", "REVERSAL", "POOL:",
-        "JADWAL", "BATAL JADWAL", "UNDO", "OKE SORTIR"
-    )
-    if tujuan_up.startswith(invalid_tujuan_prefixes):
-        return False
-
-    return True
-
-
-def bersihkan_nama_customer(tujuan: str, keterangan: str = "") -> str:
-    """`OUTBOUND: PT ABC` -> `PT ABC`. Outbound tanpa jadwal (LTOut) diberi label jelas + catatan operator."""
-    t = clean_str(tujuan)
-    if t.upper().startswith("OUTBOUND:"):
-        return clean_str(t.split(":", 1)[1]) or t
-    if t.upper().startswith("OUTBOUND LANGSUNG"):
-        m_cat = re.search(r'Catatan:\s*([^|\[]+)', clean_str(keterangan), flags=re.IGNORECASE)
-        cat_op = clean_str(m_cat.group(1)) if m_cat else ""
-        return f"Tanpa Jadwal (LTOut) — {cat_op}" if cat_op else "Tanpa Jadwal (LTOut)"
-    return t
-
-
-def tentukan_sumber_barang(row: dict) -> str:
-    lok = clean_str(row.get('lokasi_rak')).upper()
-    jenis = clean_str(row.get('jenis_transaksi')).upper()
-    return "Luar Rak" if (lok == "LUAR-RAK" or "LUAR RAK" in jenis) else "Rak"
-
-
-def _kunci_transaksi(waktu_wib_str: str, lokasi: str, pn: str, lot: str) -> tuple:
-    return (clean_str(waktu_wib_str), clean_str(lokasi).upper(), clean_str(pn).upper(), clean_str(lot) or "-")
-
-
-def ambil_kunci_outbound_direversal(start_utc: str) -> set:
-    """
-    rx_2d mencatat Reversal sebagai log baru (`REVERSAL OUTBOUND ...`, arus MASUK) yang merujuk
-    waktu transaksi asli di `detail_sistem`: "Membalikkan transaksi [YYYY-mm-dd HH:MM:SS] ...".
-    Transaksi KELUAR asli yang sudah dibalikkan tidak boleh ikut dihitung sebagai pengiriman.
-    """
-    kunci = set()
+def tanggal_dari_lot(lot: str):
+    s = re.sub(r"\s+", "", str(lot or "")).upper()
+    m = re.search(r"(\d{2})(\d{2})(\d{2})$", s)
+    if not m:
+        return None
+    dd, mm, yy = (int(x) for x in m.groups())
     try:
-        res = (
-            supabase.table(TBL_LOG_MUTASI)
-            .select("lokasi_rak,part_number,lot_number,detail_sistem,keterangan,jenis_transaksi")
-            .ilike("jenis_transaksi", "REVERSAL OUTBOUND%")
-            .gte("waktu_transaksi", start_utc)
-            .limit(5000)
-            .execute()
-        )
-        for r in (res.data or []):
-            teks = f"{clean_str(r.get('detail_sistem'))} {clean_str(r.get('keterangan'))}"
-            m = re.search(r'Membalikkan transaksi \[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\]', teks)
-            if m:
-                kunci.add(_kunci_transaksi(m.group(1), r.get('lokasi_rak'), r.get('part_number'), r.get('lot_number')))
-    except Exception:
-        pass
-    return kunci
+        return date(2000 + yy, mm, dd)
+    except ValueError:
+        return None
 
 
-def fetch_pengiriman_logs(tgl_mulai, tgl_selesai) -> list:
-    """Mengambil catatan pengiriman Customer selesai dari Supabase pada rentang tanggal WIB."""
-    start_utc = (datetime.combine(tgl_mulai, datetime.min.time(), tzinfo=timezone.utc) - timedelta(hours=7)).isoformat()
-    end_utc = (datetime.combine(tgl_selesai, datetime.max.time(), tzinfo=timezone.utc) - timedelta(hours=7)).isoformat()
+def kelompokkan_per_tanggal_produksi(lot_qty: list) -> list:
+    """
+    1 COA = 1 tanggal produksi. Mengelompokkan [(lot, qty), ...] menurut tanggal DDMMYY di akhir lot.
+    Return [(tanggal | None, [(lot, qty), ...]), ...] urut tanggal terlama; lot tanpa tanggal terbaca -> grup None (terakhir).
+    """
+    grup = {}
+    for lot, qty in lot_qty:
+        grup.setdefault(tanggal_dari_lot(lot), []).append((lot, qty))
+    kunci = sorted([k for k in grup if k is not None]) + ([None] if None in grup else [])
+    return [(k, grup[k]) for k in kunci]
 
-    semua = []
-    step = 1000
-    start = 0
-    while True:
-        res = (
-            supabase.table(TBL_LOG_MUTASI)
-            .select("*")
-            .eq("arus", "KELUAR")
-            .gte("waktu_transaksi", start_utc)
-            .lte("waktu_transaksi", end_utc)
-            .order("waktu_transaksi", desc=False)
-            .range(start, start + step - 1)
-            .execute()
-        )
-        batch = res.data or []
-        semua.extend(batch)
-        if len(batch) < step:
-            break
-        start += step
 
-    df_master = load_master_produk()
-    kunci_direversal = ambil_kunci_outbound_direversal(start_utc)
+def susun_tabel_shift(lot_qty: list) -> tuple:
+    """
+    lot_qty: [(lot, qty_pcs), ...] (urutan dipertahankan: sebaiknya sudah FIFO).
+    Return (tabel, lot_tanpa_shift):
+      tabel = {"I": {"lots": [...], "qty": int}, "II": ..., "III": ...}
+      Beberapa lot di shift yang sama digabung 1 sel (dipisah koma), qty dijumlah.
+    """
+    tabel = {s: {"lots": [], "qty": 0} for s in SHIFT_ROMAWI}
+    tanpa_shift = []
+    for lot, qty in lot_qty:
+        lot_s = re.sub(r"\s+", "", str(lot or "")).upper()
+        q = int(qty or 0)
+        if q <= 0:
+            continue
+        sh = shift_dari_lot(lot_s)
+        if sh == "-":
+            tanpa_shift.append((lot_s or "-", q))
+            continue
+        if lot_s not in tabel[sh]["lots"]:
+            tabel[sh]["lots"].append(lot_s)
+        tabel[sh]["qty"] += q
+    return tabel, tanpa_shift
+
+
+# ----------------------------------------------------------------------------
+# Inspeksi workbook
+# ----------------------------------------------------------------------------
+def _muat_wb(xlsx_bytes: bytes):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return openpyxl.load_workbook(io.BytesIO(xlsx_bytes))
+
+
+def daftar_sheet_coa(xlsx_bytes: bytes) -> list:
+    """[{'sheet', 'didukung', 'alasan', 'customer_master'}] untuk semua sheet COA di file master."""
+    wb = _muat_wb(xlsx_bytes)
     hasil = []
-    for r in semua:
-        if not is_transaksi_pengiriman(r):
+    for ws in wb.worksheets:
+        if ws.title.strip().upper() in SHEET_DIABAIKAN or ws.sheet_state != "visible":
             continue
-        dt_utc = pd.to_datetime(r.get('waktu_transaksi'), utc=True, errors='coerce')
-        if pd.notna(dt_utc):
-            dt_wib = dt_utc + timedelta(hours=7)
-            tgl_str = dt_wib.strftime("%Y-%m-%d")
-            jam_str = dt_wib.strftime("%H:%M:%S")
-            ts_epoch = dt_wib.timestamp()
-            waktu_wib_full = dt_wib.strftime("%Y-%m-%d %H:%M:%S")
-        else:
-            tgl_str = ""
-            jam_str = ""
-            ts_epoch = 0.0
-            waktu_wib_full = ""
-
-        if waktu_wib_full and _kunci_transaksi(
-            waktu_wib_full, r.get('lokasi_rak'), r.get('part_number'), r.get('lot_number')
-        ) in kunci_direversal:
-            continue
-
-        pn = clean_str(r.get('part_number')).upper()
-        nama = clean_str(r.get('nama_produk'))
-        lot = clean_str(r.get('lot_number')) or "-"
-        tujuan = bersihkan_nama_customer(r.get('tujuan_kategori'), r.get('keterangan'))
-        detail = clean_str(r.get('detail_sistem'))
-        lok = clean_str(r.get('lokasi_rak'))
-
-        m_pal = safe_int(r.get('mutasi_pallet'), 0)
-        m_pec = safe_int(r.get('mutasi_pecahan'), 0)
-        m_ec = safe_int(r.get('mutasi_eceran'), 0)
-        raw_tot_pcs = safe_int(r.get('total_pcs'), 0)
-
-        isi_p, pcs_s = get_master_konversi(df_master, pn)
-        if isi_p > 0 and (m_pal > 0 or m_pec > 0):
-            rem_ec = m_ec if m_ec < pcs_s else 0
-            tot_pcs = (m_pal * isi_p) + (m_pec * pcs_s) + rem_ec
-        else:
-            tot_pcs = raw_tot_pcs if raw_tot_pcs > 0 else m_ec
-
-        hasil.append({
-            'id': r.get('id'),
-            'ts_epoch': ts_epoch,
-            'Tanggal Kirim': tgl_str,
-            'Jam Outbound': jam_str,
-            'Customer': tujuan,
-            'Part Number': pn,
-            'Nama Produk': nama,
-            'Lot Number': lot,
-            'Lokasi Asal': lok,
-            'Sumber': tentukan_sumber_barang(r),
-            'Pallet Utuh': m_pal,
-            'Pecahan (Dus/Sak)': m_pec,
-            'Total Pcs': int(tot_pcs),
-            'Detail Sistem': detail,
-            'Jenis Transaksi': clean_str(r.get('jenis_transaksi')),
-        })
+        peta = deteksi_peta_sheet(ws)
+        if not peta["didukung"] and not peta["fields"] and peta["tabel"] is None:
+            continue  # bukan sheet COA sama sekali
+        cust = ""
+        if "customer" in peta["fields"]:
+            v = _buang_colon_depan(ws[peta["fields"]["customer"]].value)
+            cust = "" if v is None or _is_formula(v) else str(v).strip()
+        hasil.append({"sheet": ws.title, "didukung": peta["didukung"], "alasan": peta["alasan"], "customer_master": cust})
     return hasil
 
 
-def assign_rit_pengiriman(df_logs: pd.DataFrame, gap_menit: int = 30) -> pd.DataFrame:
+def _drawing_milik_sheet(z: zipfile.ZipFile, sheet_name: str) -> list:
+    """Nama file drawing (mis. 'drawing3.xml') yang dipakai sebuah sheet."""
+    wbxml = z.read("xl/workbook.xml").decode("utf8", "ignore")
+    rels = z.read("xl/_rels/workbook.xml.rels").decode("utf8", "ignore")
+    rid = None
+    for m in re.finditer(r'<sheet [^>]*name="([^"]+)"[^>]*r:id="([^"]+)"', wbxml):
+        nm = m.group(1).replace("&amp;", "&").replace("&quot;", '"').replace("&#39;", "'").replace("&apos;", "'")
+        if nm == sheet_name:
+            rid = m.group(2)
+    if not rid:
+        return []
+    m = re.search(rf'Id="{re.escape(rid)}"[^>]*Target="([^"]+)"', rels) or re.search(
+        rf'Target="([^"]+)"[^>]*Id="{re.escape(rid)}"', rels)
+    if not m:
+        return []
+    sheet_path = "xl/" + m.group(1).lstrip("/").replace("xl/", "")
+    sheet_rels = sheet_path.replace("worksheets/", "worksheets/_rels/") + ".rels"
+    if sheet_rels not in z.namelist():
+        return []
+    srels = z.read(sheet_rels).decode("utf8", "ignore")
+    return re.findall(r'Target="\.\./drawings/(drawing\d+\.xml)"', srels)
+
+
+def _media_warna_transparan(xlsx_bytes: bytes, sheet_name: str) -> dict:
     """
-    Memisahkan pengiriman ke Customer & Produk yang sama dalam 1 hari menjadi Rit/Trip terpisah
-    (Rit #1, Rit #2, dst.) apabila selisih waktu eksekusi outbound melebihi `gap_menit`.
+    Gambar yang di master diberi efek Excel "Set Transparent Color" (`<a:clrChange>`), biasanya
+    stempel & tanda tangan JPEG berlatar putih. openpyxl tidak menyimpan efek ini, jadi dicatat di sini:
+    {md5_bytes_gambar: (r, g, b) warna yang dibuat transparan}.
     """
-    df = df_logs.sort_values('ts_epoch', ascending=True).copy()
-    rit_labels = {}
-
-    for (tgl_k, cust_k, pn_k), grp in df.groupby(['Tanggal Kirim', 'Customer', 'Part Number'], sort=False):
-        grp_sorted = grp.sort_values('ts_epoch', ascending=True)
-        rit_no = 1
-        prev_ts = None
-        for idx, row in grp_sorted.iterrows():
-            cur_ts = float(row['ts_epoch'])
-            if prev_ts is not None and (cur_ts - prev_ts) > (gap_menit * 60):
-                rit_no += 1
-            rit_labels[idx] = f"Rit #{rit_no}"
-            prev_ts = cur_ts
-
-    df['Rit'] = df.index.map(rit_labels)
-    return df
-
-
-def generate_coa_breakdown(rows_selected: list, df_master: pd.DataFrame) -> pd.DataFrame:
-    """Memecah transaksi pengiriman terpilih menjadi tabel COA per (Shift, Production Lot)."""
-    lot_qty_map = {}
-
-    for r in rows_selected:
-        pn = clean_str(r.get('Part Number')).upper()
-        lot_raw = clean_str(r.get('Lot Number'))
-        detail_raw = clean_str(r.get('Detail Sistem'))
-        tot_pcs_row = safe_int(r.get('Total Pcs'), 0)
-
-        _, pcs_s = get_master_konversi(df_master, pn)
-        pairs_campur = parse_campur_dari_detail(detail_raw)
-
-        if len(pairs_campur) == 2 and pcs_s > 0:
-            (l1, q_dus1), (l2, q_dus2) = pairs_campur
-            pcs_1 = q_dus1 * pcs_s
-            pcs_2 = q_dus2 * pcs_s
-
-            sisa_pcs_utuh = max(0, tot_pcs_row - (pcs_1 + pcs_2))
-            if sisa_pcs_utuh > 0:
-                pcs_1 += sisa_pcs_utuh
-
-            lot_qty_map[l1] = lot_qty_map.get(l1, 0) + pcs_1
-            lot_qty_map[l2] = lot_qty_map.get(l2, 0) + pcs_2
-
-        elif "+" in lot_raw and len([x.strip() for x in lot_raw.split("+") if x.strip()]) == 2:
-            parts = [x.strip() for x in lot_raw.split("+") if x.strip()]
-            half_1 = tot_pcs_row // 2
-            half_2 = tot_pcs_row - half_1
-            lot_qty_map[parts[0]] = lot_qty_map.get(parts[0], 0) + half_1
-            lot_qty_map[parts[1]] = lot_qty_map.get(parts[1], 0) + half_2
-
-        else:
-            lot_clean = lot_raw if lot_raw else "-"
-            lot_qty_map[lot_clean] = lot_qty_map.get(lot_clean, 0) + tot_pcs_row
-
-    coa_records = []
-    for lot_k in sorted(lot_qty_map.keys(), key=parse_fifo_lot_key):
-        qty_pcs = int(lot_qty_map[lot_k])
-        if qty_pcs <= 0:
-            continue
-        coa_records.append({
-            'Shift': parse_shift_romawi(lot_k),
-            'Production Lot': lot_k,
-            'Delivery Quantity (Pcs)': qty_pcs,
-            'Delivery Quantity': f"{qty_pcs:,} pcs",
-            'Water Content %': ""
-        })
-
-    return pd.DataFrame(coa_records)
+    hasil = {}
+    try:
+        z = zipfile.ZipFile(io.BytesIO(xlsx_bytes))
+        for dname in _drawing_milik_sheet(z, sheet_name):
+            dxml = z.read(f"xl/drawings/{dname}").decode("utf8", "ignore")
+            drel_path = f"xl/drawings/_rels/{dname}.rels"
+            if drel_path not in z.namelist():
+                continue
+            drel = z.read(drel_path).decode("utf8", "ignore")
+            target_rid = {}
+            for m in re.finditer(r'<Relationship [^>]*>', drel):
+                tag = m.group(0)
+                i = re.search(r'Id="([^"]+)"', tag)
+                t = re.search(r'Target="([^"]+)"', tag)
+                if i and t:
+                    target_rid[i.group(1)] = t.group(1)
+            for pic in re.findall(r"<xdr:pic>.*?</xdr:pic>", dxml, re.S):
+                cc = re.search(r'<a:clrChange>\s*<a:clrFrom>\s*<a:srgbClr val="([0-9A-Fa-f]{6})"', pic)
+                emb = re.search(r'r:embed="([^"]+)"', pic)
+                if not cc or not emb or emb.group(1) not in target_rid:
+                    continue
+                media_path = "xl/" + target_rid[emb.group(1)].replace("../", "")
+                if media_path not in z.namelist():
+                    continue
+                hx = cc.group(1)
+                hasil[hashlib.md5(z.read(media_path)).hexdigest()] = (int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16))
+    except Exception:
+        pass
+    return hasil
 
 
-# ==========================================================
-# 3. ANTARMUKA UTAMA LAPORAN PENGIRIMAN & TARIK DATA COA
-# ==========================================================
-st.title("🚚 Laporan Pengiriman Selesai & Data COA (QC)")
-st.caption("Rekap jadwal pengiriman Customer yang telah selesai dieksekusi Outbound serta generator rincian Lot untuk **Certificate of Analysis (COA)**.")
+def _png_transparan(data: bytes, rgb: tuple, toleransi: int = 28) -> bytes:
+    """Mengubah gambar menjadi PNG; piksel yang mendekati warna `rgb` dibuat transparan (JPEG punya noise)."""
+    from PIL import Image as PILImage
+    im = PILImage.open(io.BytesIO(data)).convert("RGBA")
+    r0, g0, b0 = rgb
+    px = im.load()
+    w, h = im.size
+    for y in range(h):
+        for x in range(w):
+            r, g, b, a = px[x, y]
+            jarak = max(abs(r - r0), abs(g - g0), abs(b - b0))
+            if jarak <= toleransi:
+                px[x, y] = (r, g, b, 0)
+            elif jarak <= toleransi * 2:
+                # tepi halus agar garis stempel tidak bergerigi
+                px[x, y] = (r, g, b, int(a * (jarak - toleransi) / toleransi))
+    out = io.BytesIO()
+    im.save(out, format="PNG", optimize=True)
+    return out.getvalue()
 
-hari_ini_wib = get_waktu_jkt().date()
 
-with st.container(border=True):
-    f_col1, f_col2, f_col3, f_col4, f_col5 = st.columns([1.0, 1.0, 1.4, 0.9, 0.9])
-    with f_col1:
-        tgl_awal = st.date_input("Dari Tanggal Kirim", value=hari_ini_wib, max_value=hari_ini_wib)
-    with f_col2:
-        tgl_akhir = st.date_input("Sampai Tanggal Kirim", value=hari_ini_wib, min_value=tgl_awal, max_value=hari_ini_wib)
-    with f_col3:
-        cari_teks = st.text_input("Filter Customer / Produk / Lot", placeholder="Ketik nama customer / item...")
-    with f_col4:
-        gap_rit_menit = st.number_input("Jeda Rit (Menit)", min_value=5, max_value=240, value=30, step=5)
-    with f_col5:
-        st.write("")
-        st.write("")
-        btn_muat = st.button("🔄 Muat Data", type="primary", use_container_width=True)
-
-if btn_muat or 'pengiriman_logs_cache' not in st.session_state or st.session_state.get('pengiriman_range') != (tgl_awal, tgl_akhir):
-    with st.spinner("Mengambil data pengiriman Customer dari Supabase..."):
-        st.session_state['pengiriman_logs_cache'] = fetch_pengiriman_logs(tgl_awal, tgl_akhir)
-        st.session_state['pengiriman_range'] = (tgl_awal, tgl_akhir)
-
-raw_logs = st.session_state.get('pengiriman_logs_cache', [])
-
-if not raw_logs:
-    st.info("Belum ada jadwal pengiriman Customer yang selesai Outbound pada rentang tanggal tersebut.")
-    st.stop()
-
-df_all = assign_rit_pengiriman(pd.DataFrame(raw_logs), gap_menit=int(gap_rit_menit))
-
-if clean_str(cari_teks):
-    kw = clean_str(cari_teks).lower()
-    mask = (
-        df_all['Customer'].str.lower().str.contains(kw, na=False)
-        | df_all['Nama Produk'].str.lower().str.contains(kw, na=False)
-        | df_all['Part Number'].str.lower().str.contains(kw, na=False)
-        | df_all['Lot Number'].str.lower().str.contains(kw, na=False)
-    )
-    df_filtered = df_all[mask].copy()
-else:
-    df_filtered = df_all.copy()
-
-if df_filtered.empty:
-    st.warning("Tidak ada pengiriman yang cocok dengan kata kunci filter Anda.")
-    st.stop()
-
-# ==========================================================
-# 4. TABEL REKAP PENGIRIMAN PER JADWAL & RIT
-# ==========================================================
-st.subheader("1. Daftar Jadwal Pengiriman Customer Selesai Outbound")
-
-grouped_list = []
-for (tgl_k, cust_k, rit_k, pn_k, nama_k), grp in df_filtered.groupby(
-    ['Tanggal Kirim', 'Customer', 'Rit', 'Part Number', 'Nama Produk'], sort=False
-):
-    sat_k = get_satuan_kemasan(pn_k)
-    tot_pal = int(grp['Pallet Utuh'].sum())
-    tot_pec = int(grp['Pecahan (Dus/Sak)'].sum())
-    tot_pcs = int(grp['Total Pcs'].sum())
-    pcs_luar = int(grp.loc[grp['Sumber'] == "Luar Rak", 'Total Pcs'].sum())
-    jml_lot_unik = grp['Lot Number'].nunique()
-    jam_awal = grp['Jam Outbound'].min()
-    jam_akhir = grp['Jam Outbound'].max()
-    rentang_jam = jam_awal if jam_awal == jam_akhir else f"{jam_awal} - {jam_akhir}"
-
-    grouped_list.append({
-        'Tanggal Kirim': tgl_k,
-        'Rit': rit_k,
-        'Waktu Outbound': rentang_jam,
-        'Customer': cust_k,
-        'Part Number': pn_k,
-        'Nama Produk': nama_k,
-        'Pallet Utuh': tot_pal,
-        'Pecahan': f"{tot_pec} {sat_k}" if tot_pec > 0 else "-",
-        'Total Terkirim (Pcs)': tot_pcs,
-        'Dari Luar Rak (Pcs)': pcs_luar,
-        'Jumlah Lot': jml_lot_unik,
-        'Baris Rak Diambil': ", ".join(sorted(grp['Lokasi Asal'].unique()))
-    })
-
-df_rekap_kirim = pd.DataFrame(grouped_list).sort_values(['Tanggal Kirim', 'Waktu Outbound'], ascending=[False, False]).reset_index(drop=True)
-
-m1, m2, m3 = st.columns(3)
-m1.metric("Total Rit / Jadwal Terkirim", f"{len(df_rekap_kirim)} Pengiriman")
-m2.metric("Total Pallet Utuh Terkirim", f"{int(df_rekap_kirim['Pallet Utuh'].sum()):,} Pallet")
-m3.metric("Grand Total Terkirim", f"{int(df_rekap_kirim['Total Terkirim (Pcs)'].sum()):,} Pcs")
-
-st.dataframe(
-    df_rekap_kirim,
-    hide_index=True,
-    use_container_width=True,
-    column_config={
-        'Total Terkirim (Pcs)': st.column_config.NumberColumn("Total Terkirim (Pcs)", format="%d"),
-        'Dari Luar Rak (Pcs)': st.column_config.NumberColumn("Dari Luar Rak (Pcs)", format="%d", help="Bagian dari Total Terkirim yang berasal dari barang treatment/sortir di luar racking."),
-        'Pallet Utuh': st.column_config.NumberColumn("Pallet Utuh", format="%d"),
-    }
-)
-
-# ==========================================================
-# 5. TARIK DATA UNTUK COA (PER RIT / PILIH MANUAL PER BARIS)
-# ==========================================================
-st.divider()
-st.subheader("2. Pilih Pengiriman untuk COA (QC)")
-
-mode_tarik_coa = st.radio(
-    "Mode Penarikan COA:",
-    [
-        "📦 Per Jadwal / Rit Pengiriman (Otomatis)",
-        "☑️ Pilih Manual per Baris Mutasi Rak (Untuk 2 Truk Muat Bersamaan)"
-    ],
-    horizontal=True,
-    key="mode_tarik_coa"
-)
-
-rows_for_coa = []
-coa_header_info = {}
-
-if mode_tarik_coa.startswith("📦"):
-    opsi_pengiriman = []
-    for _, r in df_rekap_kirim.iterrows():
-        lbl = (
-            f"[{r['Tanggal Kirim']} • {r['Rit']} ({r['Waktu Outbound']})] {r['Customer']} — "
-            f"{r['Nama Produk']} ({r['Part Number']}) | Total: {r['Total Terkirim (Pcs)']:,} pcs"
-        )
-        opsi_pengiriman.append((lbl, r))
-
-    pilih_lbl = st.selectbox(
-        "Pilih Jadwal / Rit Pengiriman Customer:",
-        options=[x[0] for x in opsi_pengiriman],
-        key="sel_jadwal_coa"
-    )
-    sel_meta = next(x[1] for x in opsi_pengiriman if x[0] == pilih_lbl)
-
-    rows_for_coa = df_filtered[
-        (df_filtered['Tanggal Kirim'] == sel_meta['Tanggal Kirim'])
-        & (df_filtered['Customer'] == sel_meta['Customer'])
-        & (df_filtered['Rit'] == sel_meta['Rit'])
-        & (df_filtered['Part Number'] == sel_meta['Part Number'])
-        & (df_filtered['Nama Produk'] == sel_meta['Nama Produk'])
-    ].to_dict('records')
-
-    coa_header_info = {
-        'Customer': sel_meta['Customer'],
-        'Tanggal': f"{sel_meta['Tanggal Kirim']} ({sel_meta['Rit']})",
-        'Produk': sel_meta['Nama Produk'],
-        'Part Number': sel_meta['Part Number'],
-        'KeySuffix': f"{sel_meta['Tanggal Kirim']}_{sel_meta['Customer']}_{sel_meta['Rit']}_{sel_meta['Part Number']}"
-    }
-else:
-    st.caption("Centang baris-baris mutasi (rak maupun luar rak) yang masuk ke dalam **1 truk / 1 dokumen COA** yang sama:")
-    df_manual_pick = df_filtered[[
-        'id', 'Tanggal Kirim', 'Jam Outbound', 'Customer', 'Part Number', 'Nama Produk',
-        'Lot Number', 'Lokasi Asal', 'Sumber', 'Pallet Utuh', 'Pecahan (Dus/Sak)', 'Total Pcs'
-    ]].sort_values(['Tanggal Kirim', 'Jam Outbound'], ascending=[False, False]).copy()
-    df_manual_pick.insert(0, 'Pilih COA', False)
-
-    edited_pick = st.data_editor(
-        df_manual_pick,
-        hide_index=True,
-        use_container_width=True,
-        column_config={
-            'id': None,
-            'Pilih COA': st.column_config.CheckboxColumn("Pilih COA", default=False),
-            'Tanggal Kirim': st.column_config.TextColumn("Tanggal", disabled=True),
-            'Jam Outbound': st.column_config.TextColumn("Jam", disabled=True),
-            'Customer': st.column_config.TextColumn("Customer", disabled=True),
-            'Part Number': st.column_config.TextColumn("Part Number", disabled=True),
-            'Nama Produk': st.column_config.TextColumn("Nama Produk", disabled=True),
-            'Lot Number': st.column_config.TextColumn("Lot Number", disabled=True),
-            'Lokasi Asal': st.column_config.TextColumn("Rak", disabled=True),
-            'Sumber': st.column_config.TextColumn("Sumber", disabled=True),
-            'Pallet Utuh': st.column_config.NumberColumn("Palet", disabled=True),
-            'Pecahan (Dus/Sak)': st.column_config.NumberColumn("Pecahan", disabled=True),
-            'Total Pcs': st.column_config.NumberColumn("Total Pcs", format="%d", disabled=True),
-        },
-        key="editor_manual_pick_coa"
-    )
-
-    picked_ids = edited_pick[edited_pick['Pilih COA'] == True]['id'].tolist()
-    if picked_ids:
-        rows_for_coa = df_filtered[df_filtered['id'].isin(picked_ids)].to_dict('records')
-        first_r = rows_for_coa[0]
-        coa_header_info = {
-            'Customer': ", ".join(sorted({clean_str(x['Customer']) for x in rows_for_coa})),
-            'Tanggal': ", ".join(sorted({clean_str(x['Tanggal Kirim']) for x in rows_for_coa})),
-            'Produk': ", ".join(sorted({clean_str(x['Nama Produk']) for x in rows_for_coa})),
-            'Part Number': ", ".join(sorted({clean_str(x['Part Number']) for x in rows_for_coa})),
-            'KeySuffix': f"manual_{'_'.join(str(i) for i in sorted(picked_ids))}"
-        }
-    else:
-        st.info("Centang minimal 1 baris transaksi di atas untuk menyusun tabel COA.")
-
-if rows_for_coa:
-    df_master_coa = load_master_produk()
-    df_coa = generate_coa_breakdown(rows_for_coa, df_master_coa)
-
-    with st.container(border=True):
-        h_c1, h_c2, h_c3, h_c4 = st.columns(4)
-        h_c1.markdown(f"**Customer:**\n\n{coa_header_info['Customer']}")
-        h_c2.markdown(f"**Tanggal / Rit Kirim:**\n\n{coa_header_info['Tanggal']}")
-        h_c3.markdown(f"**Produk / Part Number:**\n\n{coa_header_info['Produk']} (`{coa_header_info['Part Number']}`)")
-        h_c4.markdown(f"**Total Delivery Quantity:**\n\n**{int(df_coa['Delivery Quantity (Pcs)'].sum()):,} pcs**")
-
-        with st.expander("🔍 Lihat Detail Sumber Log Outbound (Audit Trail Rak)"):
-            df_src_audit = pd.DataFrame(rows_for_coa)[
-                ['Tanggal Kirim', 'Jam Outbound', 'Rit', 'Sumber', 'Lokasi Asal', 'Lot Number', 'Pallet Utuh', 'Pecahan (Dus/Sak)', 'Total Pcs', 'Detail Sistem']
-            ]
-            st.dataframe(df_src_audit, hide_index=True, use_container_width=True)
-
-    # ======================================================
-    # 6. CETAK COA RESMI (FORMAT MASTER EXCEL QC)
-    # ======================================================
-    st.divider()
-    st.subheader("3. Cetak COA Resmi (Format Master QC)")
-
-    if ce is None:
-        st.error(
-            "Modul `coa_engine.py` belum bisa dimuat. Pastikan file `coa_engine.py` ada di folder yang sama "
-            f"dan `openpyxl` tercantum di `requirements.txt`. Detail: {_COA_IMPORT_ERROR}"
-        )
-    else:
-        # ---------- Kelola file master (QC) ----------
+def _pulihkan_transparansi_gambar(ws, peta_warna: dict) -> int:
+    """Ganti gambar ber-efek 'Set Transparent Color' dengan PNG transparan sungguhan (anchor & ukuran sama)."""
+    if not peta_warna:
+        return 0
+    from openpyxl.drawing.image import Image as XLImage
+    diganti = 0
+    for i, img in enumerate(list(ws._images)):
+        # Baca bytes tanpa img._data(): fungsi itu menutup file sumber sehingga gambar gagal disimpan nanti
+        ref = getattr(img, "ref", None)
         try:
-            files_master = list_master_coa()
-            err_storage = ""
-        except Exception as e_ls:
-            files_master, err_storage = [], str(e_ls)
-
-        with st.expander(f"⚙️ Kelola File Master COA (QC) — {len(files_master)} file tersimpan", expanded=not files_master):
-            if err_storage:
-                st.error(
-                    f"Tidak bisa membaca bucket Storage `{BUCKET_COA_MASTER}`. Pastikan bucket & policy sudah dibuat "
-                    f"(lihat SQL setup). Detail: {err_storage}"
-                )
-            if files_master:
-                st.dataframe(
-                    pd.DataFrame([{"File Master": f["name"], "Ukuran (KB)": f["size_kb"], "Diperbarui": f["versi"][:19].replace("T", " ")} for f in files_master]),
-                    hide_index=True, use_container_width=True,
-                )
-            up_files = st.file_uploader(
-                "Unggah / ganti file master COA (.xlsx). Nama file sama = menggantikan versi lama.",
-                type=["xlsx"], accept_multiple_files=True, key="up_master_coa",
-            )
-            if up_files and st.button("⬆️ Simpan ke Supabase Storage", type="primary", key="btn_up_master_coa"):
-                for uf in up_files:
-                    data_up = uf.getvalue()
-                    try:
-                        lst_cek = ce.daftar_sheet_coa(data_up)
-                        n_ok = sum(1 for x in lst_cek if x["didukung"])
-                        if n_ok == 0:
-                            st.error(f"❌ `{uf.name}`: tidak ditemukan sheet COA standar yang aktif (visible). Tidak diunggah.")
-                            continue
-                        nm_simpan = nama_file_aman(uf.name)
-                        unggah_master_coa(nm_simpan, data_up)
-                        st.success(f"✅ `{nm_simpan}` tersimpan — {n_ok} sheet COA siap pakai (dari {len(lst_cek)} sheet aktif).")
-                    except Exception as e_up:
-                        st.error(f"❌ Gagal mengunggah `{uf.name}`: {e_up}")
-            if files_master:
-                c_del1, c_del2 = st.columns([3, 1])
-                with c_del1:
-                    f_hapus = st.selectbox("Hapus file master:", ["-"] + [f["name"] for f in files_master], key="sel_hapus_master_coa")
-                with c_del2:
-                    st.write("")
-                    st.write("")
-                    if st.button("🗑️ Hapus", key="btn_hapus_master_coa", disabled=(f_hapus == "-"), use_container_width=True):
-                        try:
-                            hapus_master_coa(f_hapus)
-                            st.success(f"`{f_hapus}` dihapus.")
-                            st.rerun()
-                        except Exception as e_del:
-                            st.error(f"Gagal menghapus: {e_del}")
-
-        if not ce.cari_libreoffice():
-            st.error(
-                "❌ LibreOffice belum terpasang di server, sehingga COA PDF belum bisa dibuat. "
-                "Tambahkan file `packages.txt` berisi `libreoffice-calc-nogui`, `fonts-liberation`, "
-                "`fonts-crosextra-carlito` di repo, lalu reboot aplikasi dari menu Manage app."
-            )
-
-        # ---------- Validasi pilihan pengiriman ----------
-        parts_coa = sorted({clean_str(x.get('Part Number')).upper() for x in rows_for_coa})
-        custs_coa = sorted({clean_str(x.get('Customer')) for x in rows_for_coa})
-        if not files_master:
-            st.info("Unggah minimal 1 file master COA di panel ⚙️ di atas untuk mulai mencetak COA resmi.")
-        elif len(parts_coa) != 1 or len(custs_coa) != 1:
-            st.warning("COA resmi dibuat untuk **1 produk & 1 customer**. Pilih baris dari satu produk dan satu customer saja.")
-        else:
-            pn_coa = parts_coa[0]
-            cust_coa = custs_coa[0]
-
-            peta_db, status_peta = ambil_peta_sheet(pn_coa, cust_coa)
-            cust_up = kunci_customer(cust_coa)
-
-            st.markdown(f"**Produk:** `{pn_coa}`  |  **Customer (data kirim):** {cust_coa}")
-            if status_peta == "tersimpan":
-                st.caption("📌 Format COA untuk produk & customer ini sudah pernah dipilih — otomatis terpilih (tetap bisa diganti).")
-            elif status_peta == "saran":
-                st.caption(f"💡 Belum ada pilihan untuk customer ini. Saran dari pengiriman produk yang sama: `{peta_db.get('sheet_name')}`.")
+            if hasattr(ref, "getvalue"):
+                data = ref.getvalue()
+            elif hasattr(ref, "read"):
+                pos = ref.tell()
+                ref.seek(0)
+                data = ref.read()
+                ref.seek(pos)
             else:
-                st.caption("🆕 Pertama kali untuk produk & customer ini — pilih File Master lalu Sheet format COA yang sesuai.")
+                continue
+        except Exception:
+            continue
+        rgb = peta_warna.get(hashlib.md5(data).hexdigest())
+        if not rgb:
+            continue
+        baru = XLImage(io.BytesIO(_png_transparan(data, rgb)))
+        baru.anchor = img.anchor
+        baru.width, baru.height = img.width, img.height
+        ws._images[i] = baru
+        diganti += 1
+    return diganti
 
-            # ---------- Dropdown 1: File Master ----------
-            nama_files = [f["name"] for f in files_master]
-            idx_file_def = nama_files.index(peta_db["file_master"]) if (peta_db and peta_db.get("file_master") in nama_files) else 0
-            c_f1, c_f2 = st.columns([1, 1])
-            with c_f1:
-                file_pilih_nm = st.selectbox(
-                    "1️⃣ File Master COA", nama_files, index=idx_file_def,
-                    key=f"sel_file_coa_{pn_coa}_{cust_up}",
+
+# ----------------------------------------------------------------------------
+# Pemulihan shape / kotak teks (mis. angka penunjuk titik ukur di gambar teknik botol/preform)
+# openpyxl membuang shape saat menyimpan; shape diambil dari master lalu disisipkan kembali.
+# ----------------------------------------------------------------------------
+_RE_ANCHOR = re.compile(r"<xdr:(twoCellAnchor|oneCellAnchor|absoluteAnchor)\b.*?</xdr:\1>", re.S)
+_RE_SP = re.compile(r"<xdr:sp\b.*?</xdr:sp>", re.S)
+
+
+_CT_GAMBAR = {
+    "png": "image/png", "jpeg": "image/jpeg", "jpg": "image/jpeg", "gif": "image/gif",
+    "emf": "image/x-emf", "wmf": "image/x-wmf", "bmp": "image/bmp", "tif": "image/tiff", "tiff": "image/tiff",
+    "wdp": "image/vnd.ms-photo",
+}
+
+
+def _rels_map(xml_rels: str) -> dict:
+    out = {}
+    for m in re.finditer(r"<Relationship [^>]*>", xml_rels):
+        tag = m.group(0)
+        i = re.search(r'Id="([^"]+)"', tag)
+        t = re.search(r'Target="([^"]+)"', tag)
+        if i and t:
+            out[i.group(1)] = t.group(1)
+    return out
+
+
+def _pulihkan_shape_dan_grup(xlsx_master: bytes, sheet_name: str, xlsx_out: bytes) -> tuple:
+    """
+    openpyxl membuang shape/kotak teks dan grup gambar (mis. gambar teknik botol + angka penunjuk 1-9).
+    Anchor tersebut disalin UTUH dari master (posisi sel sama persis), gambar di dalam grup ikut disalin
+    beserta efek transparannya, lalu salinan gambar ganda yang sempat dibuat openpyxl dihapus.
+    Return (bytes_hasil, jumlah_anchor_dipulihkan).
+    """
+    try:
+        zm = zipfile.ZipFile(io.BytesIO(xlsx_master))
+        anchors, media_baru, md5_grup = [], [], set()
+        akar_ns = {}
+        for dname in _drawing_milik_sheet(zm, sheet_name):
+            xo = zm.read(f"xl/drawings/{dname}").decode("utf8", "ignore")
+            m_root = re.search(r"<xdr:wsDr\b[^>]*>", xo)
+            if m_root:
+                for ns in re.finditer(r'xmlns:(\w+)="([^"]+)"', m_root.group(0)):
+                    akar_ns[ns.group(1)] = ns.group(2)
+            rel_path = f"xl/drawings/_rels/{dname}.rels"
+            rels = _rels_map(zm.read(rel_path).decode("utf8", "ignore")) if rel_path in zm.namelist() else {}
+            for m in _RE_ANCHOR.finditer(xo):
+                a = m.group(0)
+                punya_grup = "<xdr:grpSp>" in a or "<xdr:grpSp " in a
+                punya_sp = bool(_RE_SP.search(a))
+                # Gambar EMF/WMF berdiri sendiri juga dibuang openpyxl -> ikut disalin
+                emb_vec = any(
+                    rels.get(e, "").lower().endswith((".emf", ".wmf"))
+                    for e in re.findall(r'r:embed="([^"]+)"', a)
                 )
-            file_pilih = next(f for f in files_master if f["name"] == file_pilih_nm)
+                if not (punya_grup or emb_vec or (punya_sp and "<xdr:pic" not in a)):
+                    continue  # gambar JPEG/PNG biasa: sudah ditangani openpyxl
+                # Salin gambar yang dirujuk anchor ini dengan Id relasi baru
+                for emb in sorted(set(re.findall(r'r:embed="([^"]+)"', a))):
+                    tgt = rels.get(emb)
+                    if not tgt:
+                        continue
+                    src = "xl/" + tgt.replace("../", "")
+                    if src not in zm.namelist():
+                        continue
+                    data = zm.read(src)
+                    md5_grup.add(hashlib.md5(data).hexdigest())
+                    ext = src.rsplit(".", 1)[-1].lower()
+                    rid = f"rIdCoa{len(media_baru) + 1}"
+                    media_baru.append((rid, f"xl/media/coa_grup_{len(media_baru) + 1}.{ext}", ext, data))
+                    a = a.replace(f'r:embed="{emb}"', f'r:embed="{rid}"')
+                anchors.append(a)
+        if not anchors:
+            return xlsx_out, 0
 
-            # Hanya file terpilih yang dibaca (cepat; hasil tersimpan di cache sampai file diganti QC)
-            with st.spinner(f"Membaca daftar sheet `{file_pilih_nm}`..."):
-                try:
-                    indeks = [{**x, "file": file_pilih["name"], "versi": file_pilih["versi"]}
-                              for x in indeks_sheet_master(file_pilih["name"], file_pilih["versi"])]
-                except Exception as e_idx:
-                    indeks = []
-                    st.error(f"File `{file_pilih_nm}` tidak bisa dibaca: {e_idx}")
-            indeks_ok = [x for x in indeks if x["didukung"]]
-            n_tidak = len(indeks) - len(indeks_ok)
+        zin = zipfile.ZipFile(io.BytesIO(xlsx_out))
+        names = zin.namelist()
+        drawings = sorted(n for n in names if re.match(r"xl/drawings/drawing\d+\.xml$", n))
+        if not drawings:
+            return xlsx_out, 0  # sheet tanpa drawing sama sekali (jarang) -> lewati
+        target = drawings[0]
+        target_rels = target.replace("drawings/", "drawings/_rels/") + ".rels"
+        xml = zin.read(target).decode("utf8")
+        rels_out = zin.read(target_rels).decode("utf8") if target_rels in names else (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>')
+        rmap_out = _rels_map(rels_out)
 
-            def _lbl_sheet(x):
-                cm = f"  —  {x['customer_master']}" if x.get('customer_master') else ""
-                return f"{x['sheet'].strip()}{cm}"
+        # Hapus gambar ganda openpyxl (gambar yang sebenarnya bagian dari grup)
+        def _buang_duplikat(mm):
+            blok = mm.group(0)
+            e = re.search(r'r:embed="([^"]+)"', blok)
+            if e and e.group(1) in rmap_out:
+                path = "xl/" + rmap_out[e.group(1)].replace("../", "").lstrip("/").replace("xl/", "")
+                if path in names and hashlib.md5(zin.read(path)).hexdigest() in md5_grup:
+                    return ""
+            return blok
+        xml = re.sub(r"<(\w+:)?(twoCellAnchor|oneCellAnchor|absoluteAnchor)\b.*?</(\w+:)?\2>", _buang_duplikat, xml, flags=re.S)
 
-            # Urutan sheet: pilihan tersimpan dulu, lalu yang nama customer di master-nya mirip, lalu sisanya (A-Z)
-            def _skor(x):
-                if peta_db and x["file"] == peta_db.get("file_master") and x["sheet"] == peta_db.get("sheet_name"):
-                    return 0
-                cm = kunci_customer(x.get("customer_master"))
-                if cm and (cm in cust_up or cust_up in cm or any(t in cm for t in cust_up.split() if len(t) > 3 and t not in ("PT.", "PT"))):
-                    return 1
-                return 2
-            indeks_ok = sorted(indeks_ok, key=lambda x: (_skor(x), x["sheet"].strip().upper()))
+        # Deklarasi namespace dari root master (xdr, a, r, dll.) ditambahkan ke root hasil
+        m_root = re.search(r"<(\w+:)?wsDr\b[^>]*>", xml)
+        root = m_root.group(0)
+        tambah = ""
+        akar_ns.setdefault("xdr", "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing")
+        akar_ns.setdefault("a", "http://schemas.openxmlformats.org/drawingml/2006/main")
+        akar_ns.setdefault("r", "http://schemas.openxmlformats.org/officeDocument/2006/relationships")
+        for pfx, uri in akar_ns.items():
+            if f"xmlns:{pfx}=" not in root:
+                tambah += f' xmlns:{pfx}="{uri}"'
+        xml = xml[:m_root.end() - 1] + tambah + xml[m_root.end() - 1:]
 
-            if not indeks_ok:
-                st.error(f"Tidak ada sheet COA standar yang bisa dipakai di `{file_pilih_nm}`. Pilih file master lain.")
+        # ID objek unik
+        anchors_fix = []
+        for i, a in enumerate(anchors):
+            n = [0]
+            def _id(mm):
+                n[0] += 1
+                return f'{mm.group(1)}id="{6000 + i * 100 + n[0]}"'
+            anchors_fix.append(re.sub(r'(<xdr:cNvPr [^>]*?)id="\d+"', _id, a))
+        m_end = re.search(r"</(\w+:)?wsDr>\s*$", xml)
+        xml = xml[:m_end.start()] + "".join(anchors_fix) + xml[m_end.start():]
+
+        # Relasi gambar baru
+        rel_tambah = "".join(
+            f'<Relationship Id="{rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" '
+            f'Target="../media/{path.rsplit("/", 1)[-1]}"/>'
+            for rid, path, _, _ in media_baru)
+        rels_out = rels_out.replace("</Relationships>", rel_tambah + "</Relationships>")
+
+        # Content type untuk ekstensi gambar yang belum terdaftar
+        ct = zin.read("[Content_Types].xml").decode("utf8")
+        for ext in sorted({e for _, _, e, _ in media_baru}):
+            if f'Extension="{ext}"' not in ct and ext in _CT_GAMBAR:
+                ct = ct.replace("<Default ", f'<Default Extension="{ext}" ContentType="{_CT_GAMBAR[ext]}"/><Default ', 1)
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zout:
+            for item in zin.infolist():
+                if item.filename == target:
+                    zout.writestr(item, xml.encode("utf8"))
+                elif item.filename == target_rels:
+                    zout.writestr(item, rels_out.encode("utf8"))
+                elif item.filename == "[Content_Types].xml":
+                    zout.writestr(item, ct.encode("utf8"))
+                else:
+                    zout.writestr(item, zin.read(item.filename))
+            if target_rels not in names:
+                zout.writestr(target_rels, rels_out.encode("utf8"))
+            for _, path, _, data in media_baru:
+                zout.writestr(path, data)
+        return buf.getvalue(), len(anchors)
+    except Exception:
+        return xlsx_out, 0
+
+
+def cek_risiko_sheet(xlsx_bytes: bytes, sheet_name: str) -> list:
+    """
+    Peringatan objek yang belum bisa dipertahankan. Gambar JPEG/PNG, efek transparan stempel,
+    grup gambar teknik, kotak teks/shape, dan gambar EMF/WMF sudah dipulihkan otomatis.
+    Yang tersisa: grafik (chart) dan objek tertanam (OLE), yang jarang ada di formulir COA.
+    """
+    peringatan = []
+    try:
+        z = zipfile.ZipFile(io.BytesIO(xlsx_bytes))
+        for dname in _drawing_milik_sheet(z, sheet_name):
+            dxml = z.read(f"xl/drawings/{dname}").decode("utf8", "ignore")
+            n_chart = dxml.count("<c:chart ") + dxml.count("drawingml/2006/chart")
+            if n_chart:
+                peringatan.append("Sheet berisi grafik (chart) yang tidak ikut tercetak di hasil COA.")
+            if "<xdr:graphicFrame" in dxml and "oleObj" in dxml:
+                peringatan.append("Sheet berisi objek tertanam (OLE) yang tidak ikut tercetak di hasil COA.")
+    except Exception:
+        pass
+    return peringatan
+
+
+def baca_isian_master(xlsx_bytes: bytes, sheet_name: str) -> dict:
+    """Nilai yang sudah tertulis di master (mis. nama customer resmi) untuk dijadikan default isian."""
+    wb = _muat_wb(xlsx_bytes)
+    ws = wb[sheet_name]
+    peta = deteksi_peta_sheet(ws)
+    out = {}
+    for k, coord in peta["fields"].items():
+        v = _buang_colon_depan(ws[coord].value)
+        if v is not None and not _is_formula(v) and str(v).strip():
+            out[k] = v
+    return out
+
+
+# ----------------------------------------------------------------------------
+# Pengisian
+# ----------------------------------------------------------------------------
+def _isi(ws, row: int, col: int, nilai, laporan: list, nama: str, fmt: str | None = None, shrink=False):
+    cell = _top_left(ws, row, col)
+    if _is_formula(cell.value):
+        laporan.append(f"{nama} {cell.coordinate}: berisi rumus, tidak ditimpa")
+        return
+    fmt_asli = cell.number_format  # dibaca dulu: openpyxl otomatis mengganti format saat diisi tanggal
+    if _is_colon_gabung(cell.value):
+        # Pertahankan gaya master ": isi" dalam satu sel
+        teks = nilai.strftime("%d-%b-%y") if isinstance(nilai, (date, datetime)) else ("" if nilai is None else str(nilai))
+        cell.value = f": {teks}" if teks else ":"
+        fmt = None
+    else:
+        cell.value = nilai
+    if fmt and (fmt_asli in (None, "General")):
+        cell.number_format = fmt
+    if shrink:
+        al = copy(cell.alignment) if cell.alignment else Alignment()
+        cell.alignment = Alignment(
+            horizontal=al.horizontal or "center", vertical=al.vertical or "center",
+            wrap_text=False, shrink_to_fit=True, indent=al.indent, text_rotation=al.text_rotation,
+        )
+
+
+def _atur_lot_banyak_baris(ws, row: int, col: int, teks: str) -> bool:
+    """
+    Bila daftar lot tidak muat 1 baris, sel dibuat bertingkat (wrap) dengan ukuran huruf normal
+    alih-alih huruf dikecilkan sampai sulit dibaca saat dicetak. Return True bila tinggi baris diubah.
+    """
+    import math
+    cell = _top_left(ws, row, col)
+    c1 = c2 = cell.column
+    for rng in ws.merged_cells.ranges:
+        if rng.min_row <= row <= rng.max_row and rng.min_col <= cell.column <= rng.max_col:
+            c1, c2 = rng.min_col, rng.max_col
+            break
+    lebar = 0.0
+    for c in range(c1, c2 + 1):
+        w = ws.column_dimensions[openpyxl.utils.get_column_letter(c)].width
+        lebar += w if w else 8.43
+    ukuran = float(cell.font.sz or 11) if cell.font else 11.0
+    kapasitas = max(6, int(lebar * (11.0 / ukuran) * 0.92))  # perkiraan jumlah karakter per baris
+    if len(teks) <= kapasitas * 1.15:
+        return False  # cukup dikecilkan sedikit (shrink-to-fit) dalam 1 baris
+    n_baris = min(3, math.ceil(len(teks) / kapasitas))
+    al = copy(cell.alignment) if cell.alignment else Alignment()
+    cell.alignment = Alignment(
+        horizontal=al.horizontal or "center", vertical="center",
+        wrap_text=True, shrink_to_fit=False, indent=al.indent, text_rotation=al.text_rotation,
+    )
+    tinggi_lama = ws.row_dimensions[row].height or 15.0
+    tinggi_baru = max(tinggi_lama, round(ukuran * 1.3 * n_baris + 3, 1))
+    if tinggi_baru > tinggi_lama:
+        ws.row_dimensions[row].height = tinggi_baru
+        return True
+    return False
+
+
+def buat_coa(xlsx_bytes: bytes, sheet_name: str, data: dict) -> tuple:
+    """
+    data = {
+      'certificate_no': str, 'customer': str, 'delivery_date': date, 'production_date': date|None,
+      'note': str, 'tabel_shift': output susun_tabel_shift()[0]
+    }
+    Return (bytes_xlsx_hasil, laporan_list).
+    """
+    wb = _muat_wb(xlsx_bytes)
+    if sheet_name not in wb.sheetnames:
+        raise ValueError(f"Sheet '{sheet_name}' tidak ada di file master.")
+    ws = wb[sheet_name]
+    peta = deteksi_peta_sheet(ws)
+    if not peta["didukung"]:
+        raise ValueError(f"Sheet '{sheet_name}': {peta['alasan']}")
+
+    laporan = []
+    _pulihkan_transparansi_gambar(ws, _media_warna_transparan(xlsx_bytes, sheet_name))
+    offsets = [0] + ([peta["offset"]] if peta["offset"] else [])
+
+    # Format tanggal mengikuti master bila ada; delivery memakai format production bila master kosong
+    fmt_prod = None
+    if "production_date" in peta["fields"]:
+        f0 = ws[peta["fields"]["production_date"]].number_format
+        fmt_prod = f0 if f0 and f0 != "General" else None
+
+    nilai_field = {
+        "certificate_no": (data.get("certificate_no") or "", None),
+        "customer": (data.get("customer") or "", None),
+        "delivery_date": (data.get("delivery_date"), fmt_prod or FORMAT_TANGGAL_DEFAULT),
+        "production_date": (data.get("production_date"), fmt_prod or FORMAT_TANGGAL_DEFAULT),
+    }
+    for nama, coord in peta["fields"].items():
+        nilai, fmt = nilai_field.get(nama, (None, None))
+        if nilai in (None, ""):
+            continue
+        if isinstance(nilai, datetime):
+            nilai = nilai.date()
+        base = ws[coord]
+        for off in offsets:
+            _isi(ws, base.row, base.column + off, nilai, laporan, nama, fmt,
+                 shrink=nama in ("delivery_date", "production_date"))
+
+    if data.get("note") and peta["note"]:
+        nb = ws[peta["note"]]
+        for off in offsets:
+            _isi(ws, nb.row, nb.column + off, data["note"], laporan, "note")
+
+    tab = peta["tabel"]
+    tabel_shift = data.get("tabel_shift") or {}
+    total = 0
+    baris_dipertinggi = False
+    for sh in SHIFT_ROMAWI:
+        isi_sh = tabel_shift.get(sh) or {"lots": [], "qty": 0}
+        r = tab["rows"][sh]
+        lot_txt = ", ".join(isi_sh["lots"]) if isi_sh["lots"] else ""
+        qty = int(isi_sh["qty"] or 0)
+        total += qty
+        for off in offsets:
+            _isi(ws, r, tab["lot_col"] + off, lot_txt if lot_txt else None, laporan, f"lot {sh}", shrink=True)
+            _isi(ws, r, tab["qty_col"] + off, qty if qty > 0 else None, laporan, f"qty {sh}", fmt="#,##0")
+            if lot_txt and _atur_lot_banyak_baris(ws, r, tab["lot_col"] + off, lot_txt):
+                baris_dipertinggi = True
+    if baris_dipertinggi:
+        # Baris lot dipertinggi -> kunci cetak tetap 1 lembar (diskalakan sedikit bila perlu)
+        try:
+            from openpyxl.worksheet.properties import PageSetupProperties
+            if ws.sheet_properties.pageSetUpPr is None:
+                ws.sheet_properties.pageSetUpPr = PageSetupProperties(fitToPage=True)
             else:
-                # ---------- Dropdown 2: Sheet / format COA ----------
-                with c_f2:
-                    opsi_lbl = [_lbl_sheet(x) for x in indeks_ok]
-                    sel_lbl = st.selectbox(
-                        "2️⃣ Sheet / Format COA", opsi_lbl, index=0,
-                        help="Bisa diketik untuk mencari. Nama setelah tanda — adalah customer yang sudah tertulis di master.",
-                        key=f"sel_sheet_coa_{pn_coa}_{cust_up}_{file_pilih_nm}",
-                    )
-                    if n_tidak:
-                        st.caption(f"{len(indeks_ok)} sheet siap pakai • {n_tidak} sheet format khusus (mis. AWI) belum didukung.")
-                sheet_pilih = indeks_ok[opsi_lbl.index(sel_lbl)]
+                ws.sheet_properties.pageSetUpPr.fitToPage = True
+            ws.page_setup.fitToWidth = 1
+            ws.page_setup.fitToHeight = 1
+        except Exception:
+            pass
+    if tab["total_row"]:
+        for off in offsets:
+            c = _top_left(ws, tab["total_row"], tab["total_col"] + off)
+            if not _is_formula(c.value):
+                c.value = total
+                if c.number_format in (None, "General"):
+                    c.number_format = "#,##0"
 
-                with st.container(border=True):
-                    st.markdown(f"📄 **Format terpilih:** `{sheet_pilih['sheet'].strip()}`  dari  `{file_pilih_nm}`")
-                    ingat_peta = st.checkbox(
-                        f"Ingat pilihan ini untuk `{pn_coa}` → {cust_coa}", value=True, key=f"chk_ingat_coa_{pn_coa}_{cust_up}"
-                    )
+    # Hanya sisakan sheet terpilih
+    for nm in list(wb.sheetnames):
+        if nm != sheet_name:
+            del wb[nm]
+    # Bersihkan nama terdefinisi yang merujuk sheet lain (mencegah peringatan "repair" di Excel)
+    try:
+        for dn in list(wb.defined_names.keys()):
+            txt = str(wb.defined_names[dn].attr_text or "")
+            if "!" in txt and sheet_name not in txt:
+                del wb.defined_names[dn]
+    except Exception:
+        pass
+    # Peringatan rumus yang merujuk sheet lain (akan menjadi #REF!)
+    for row in ws.iter_rows():
+        for c in row:
+            if _is_formula(c.value) and "!" in c.value and sheet_name not in c.value:
+                laporan.append(f"Rumus {c.coordinate} merujuk sheet lain ({c.value[:40]}) dan mungkin menjadi #REF!")
+    ws.sheet_state = "visible"
+    wb.active = 0
+    ws.sheet_view.tabSelected = True
+    try:
+        for v in wb.views:
+            v.activeTab = 0
+            v.firstSheet = 0
+            v.visibility = "visible"
+    except Exception:
+        pass
+    try:
+        wb.calculation.fullCalcOnLoad = True
+    except Exception:
+        pass
 
-                    for w_r in risiko_sheet_cached(sheet_pilih["file"], sheet_pilih["versi"], sheet_pilih["sheet"]):
-                        st.warning(f"⚠️ {w_r} Cek ulang hasilnya sebelum dikirim.")
-                    with st.spinner("Membaca isian bawaan master (sekali saja per sheet)..."):
-                        isian_master = isian_master_cached(sheet_pilih["file"], sheet_pilih["versi"], sheet_pilih["sheet"])
+    out = io.BytesIO()
+    wb.save(out)
+    hasil = out.getvalue()
+    hasil, n_grup = _pulihkan_shape_dan_grup(xlsx_bytes, sheet_name, hasil)
+    if n_grup:
+        laporan.append(f"{n_grup} grup gambar/kotak teks disalin utuh dari master (mis. angka penunjuk di gambar teknik).")
+    return hasil, laporan
 
-                    # ---------- Data lot dari laporan: 1 COA per tanggal produksi ----------
-                    lot_qty_coa = [
-                        (r_c['Production Lot'], int(r_c['Delivery Quantity (Pcs)']))
-                        for _, r_c in df_coa.iterrows()
-                    ]
-                    grup_tanggal = ce.kelompokkan_per_tanggal_produksi(lot_qty_coa)
-                    total_kirim = int(df_coa['Delivery Quantity (Pcs)'].sum()) if not df_coa.empty else 0
-                    ks = coa_header_info['KeySuffix']
 
-                    with st.form(key=f"form_coa_{ks}_{sheet_pilih['sheet']}", border=False):
-                        # ---------- Isian bersama (berlaku untuk semua COA pengiriman ini) ----------
-                        tgl_kirim_opsi = sorted({clean_str(x.get('Tanggal Kirim')) for x in rows_for_coa if clean_str(x.get('Tanggal Kirim'))}, reverse=True)
-                        c_i1, c_i2, c_i3 = st.columns([1.4, 0.8, 1.2])
-                        with c_i1:
-                            cust_default = clean_str(isian_master.get("customer")) or cust_coa
-                            cust_cetak = st.text_input(
-                                "Customer Name (tercetak)", value=cust_default,
-                                help="Default memakai nama resmi yang sudah tertulis di master (bila ada), selain itu nama dari data kirim.",
-                                key=f"coa_cust_{ks}_{sheet_pilih['sheet']}",
-                            )
-                        with c_i2:
-                            tgl_kirim_lbl = st.selectbox("Delivery Date", tgl_kirim_opsi or [get_waktu_jkt().strftime("%Y-%m-%d")], key=f"coa_deliv_{ks}")
-                            tgl_kirim_val = datetime.strptime(tgl_kirim_lbl, "%Y-%m-%d").date()
-                        with c_i3:
-                            note_coa = st.text_input("Note (opsional, untuk semua COA)", key=f"coa_note_{ks}")
+# ----------------------------------------------------------------------------
+# Konversi ke PDF (LibreOffice headless)
+# ----------------------------------------------------------------------------
+import os
+import shutil
+import subprocess
+import tempfile
+import threading
 
-                        n_coa = len(grup_tanggal)
-                        if n_coa > 1:
-                            st.info(f"📑 Pengiriman ini berisi lot dari **{n_coa} tanggal produksi** → dibuat **{n_coa} COA** terpisah.")
+_KUNCI_LO = threading.Lock()  # LibreOffice tidak bisa dipakai paralel dengan 1 profil -> antre
 
-                        # ---------- Kartu per tanggal produksi ----------
-                        rencana_coa = []
-                        for i_g, (tgl_g, lots_g) in enumerate(grup_tanggal, start=1):
-                            tabel_g, tanpa_shift_g = ce.susun_tabel_shift(lots_g)
-                            total_g = sum(v["qty"] for v in tabel_g.values())
-                            tak_baku_g = [
-                                (re.sub(r'\s+', '', str(lt)).upper(), ce.shift_dari_lot(lt))
-                                for lt, _ in lots_g
-                                if not ce.POLA_LOT.match(re.sub(r'\s+', '', str(lt)).upper()) and ce.shift_dari_lot(lt) != "-"
-                            ]
-                            with st.container(border=True):
-                                if tgl_g is not None:
-                                    st.markdown(f"**COA {i_g} dari {n_coa}** — Production Date **{tgl_g.strftime('%d-%m-%Y')}**  |  {total_g:,} pcs")
-                                    tgl_prod_g = tgl_g
-                                else:
-                                    st.markdown(f"**COA {i_g} dari {n_coa}** — ⚠️ tanggal produksi tidak terbaca dari No. Lot")
-                                    tgl_prod_g = st.date_input("Tentukan Production Date untuk lot ini:", value=tgl_kirim_val, key=f"coa_prod_manual_{ks}_{i_g}")
-                                c_g1, c_g2 = st.columns([1, 2])
-                                with c_g1:
-                                    cert_g = st.text_input(
-                                        "Certificate No. *", placeholder="Diketik QC",
-                                        key=f"coa_cert_{ks}_{tgl_g.isoformat() if tgl_g else 'x'}",
-                                    )
-                                with c_g2:
-                                    st.dataframe(
-                                        pd.DataFrame([
-                                            {"Shift": sh, "Production Lot": ", ".join(v["lots"]) or "-",
-                                             "Delivery Quantity": f"{v['qty']:,} pcs" if v["qty"] else "-"}
-                                            for sh, v in tabel_g.items()
-                                        ] + [{"Shift": "TOTAL", "Production Lot": "", "Delivery Quantity": f"{total_g:,} pcs"}]),
-                                        hide_index=True, use_container_width=True,
-                                    )
-                                if tak_baku_g:
-                                    st.warning(
-                                        "⚠️ Lot tidak sesuai format baku 9 karakter (Mesin 1–6, Grup A–D, Shift 1–3, DDMMYY), "
-                                        "kemungkinan salah ketik saat inbound — cek label fisik: "
-                                        + ", ".join(f"`{l}` → Shift {sh}" for l, sh in tak_baku_g)
-                                    )
-                                if tanpa_shift_g:
-                                    st.error(
-                                        "❌ Shift tidak terbaca, lot TIDAK masuk tabel COA: "
-                                        + ", ".join(f"`{l}` ({q:,} pcs)" for l, q in tanpa_shift_g)
-                                    )
-                            rencana_coa.append({"tgl": tgl_prod_g, "cert": clean_str(cert_g), "tabel": tabel_g, "total": total_g})
 
-                        total_semua = sum(x["total"] for x in rencana_coa)
-                        if total_semua != total_kirim:
-                            st.error(f"❌ Total di COA {total_semua:,} pcs ≠ total terkirim {total_kirim:,} pcs. Periksa lot yang ditandai di atas.")
+def cari_libreoffice() -> str | None:
+    for nama in ("soffice", "libreoffice"):
+        p = shutil.which(nama)
+        if p:
+            return p
+    for p in ("/usr/bin/soffice", "/usr/lib/libreoffice/program/soffice", "/opt/libreoffice/program/soffice"):
+        if os.path.exists(p):
+            return p
+    return None
 
-                        st.caption("Isian di atas baru diproses saat tombol ditekan, jadi mengetik tidak membuat halaman memuat ulang.")
-                        btn_kirim = st.form_submit_button(
-                            f"🧾 Buat {n_coa} COA Resmi (PDF)" if n_coa > 1 else "🧾 Buat COA Resmi (PDF)",
-                            type="primary", use_container_width=True,
-                        )
 
-                    certs = [x["cert"] for x in rencana_coa]
-                    cert_kosong = any(not c for c in certs)
-                    cert_dobel = len(set(c for c in certs if c)) < len([c for c in certs if c])
-                    btn_buat = False
-                    if btn_kirim:
-                        if cert_kosong:
-                            st.error("❌ Isi **Certificate No.** di setiap COA terlebih dahulu.")
-                        elif cert_dobel:
-                            st.error("❌ Certificate No. tidak boleh sama antar COA.")
-                        else:
-                            btn_buat = True
-
-                    key_hasil = f"coa_hasil_{ks}"
-                    if btn_buat:
-                        hasil_list = []
-                        fn_cust = re.sub(r'[^A-Za-z0-9_-]+', '_', clean_str(cust_cetak)).strip('_')
-                        master_bytes_gen = download_master_coa(sheet_pilih["file"], sheet_pilih["versi"])
-                        with st.spinner(f"Membuat {n_coa} COA..."):
-                            for rc in rencana_coa:
-                                try:
-                                    xlsx_bytes, lap_coa = ce.buat_coa(master_bytes_gen, sheet_pilih["sheet"], {
-                                        "certificate_no": rc["cert"],
-                                        "customer": clean_str(cust_cetak),
-                                        "delivery_date": tgl_kirim_val,
-                                        "production_date": rc["tgl"],
-                                        "note": clean_str(note_coa),
-                                        "tabel_shift": rc["tabel"],
-                                    })
-                                    # Render ke PDF (LibreOffice): ringan (~100 KB), tidak bisa diubah, rumus sudah terhitung
-                                    hasil_bytes = ce.ke_pdf(xlsx_bytes)
-                                    fn_cert = re.sub(r'[^A-Za-z0-9_-]+', '_', rc["cert"]).strip('_')
-                                    hasil_list.append({
-                                        "bytes": hasil_bytes,
-                                        "nama": f"COA_{fn_cert}_{fn_cust}_prod{rc['tgl'].strftime('%Y%m%d')}.pdf",
-                                        "label": f"{rc['cert']} — produksi {rc['tgl'].strftime('%d-%m-%Y')}",
-                                        "catatan": [x for x in lap_coa if "berisi rumus" not in x and "disalin utuh" not in x],
-                                    })
-                                except Exception as e_coa:
-                                    st.error(f"❌ Gagal membuat COA {rc['cert']}: {e_coa}")
-                        if hasil_list:
-                            st.session_state[key_hasil] = hasil_list
-                            if ingat_peta:
-                                try:
-                                    simpan_peta_sheet(pn_coa, cust_coa, sheet_pilih["file"], sheet_pilih["sheet"])
-                                except Exception as e_map:
-                                    st.warning(f"COA jadi, tetapi pemetaan sheet gagal disimpan (cek tabel `{TBL_COA_SHEET_MAP}`): {e_map}")
-
-                    hasil_list = st.session_state.get(key_hasil)
-                    if hasil_list:
-                        st.success(f"✅ {len(hasil_list)} COA resmi (PDF) siap cetak & arsip. Format, hasil uji, tanda tangan & stempel mengikuti master QC.")
-                        for i_h, h in enumerate(hasil_list):
-                            for cat in h["catatan"]:
-                                st.warning(f"⚠️ {h['label']}: {cat}")
-                            st.download_button(
-                                f"⬇️ Unduh COA {h['label']} (PDF, {len(h['bytes']) // 1024} KB)", data=h["bytes"], file_name=h["nama"],
-                                mime="application/pdf",
-                                use_container_width=True, key=f"dl_{key_hasil}_{i_h}",
-                            )
-                        if len(hasil_list) > 1:
-                            buf_zip = io.BytesIO()
-                            with zipfile.ZipFile(buf_zip, "w", zipfile.ZIP_DEFLATED) as zf:
-                                for h in hasil_list:
-                                    zf.writestr(h["nama"], h["bytes"])
-                            st.download_button(
-                                f"📦 Unduh Semua {len(hasil_list)} COA PDF (.zip)", data=buf_zip.getvalue(),
-                                file_name=f"COA_{re.sub(r'[^A-Za-z0-9_-]+', '_', clean_str(cust_cetak)).strip('_') or 'pengiriman'}_{tgl_kirim_val.strftime('%Y%m%d')}.zip",
-                                mime="application/zip", use_container_width=True, key=f"dlzip_{key_hasil}",
-                            )
+def ke_pdf(xlsx_bytes: bytes, timeout_detik: int = 120) -> bytes:
+    """
+    Merender COA (.xlsx) menjadi PDF dengan LibreOffice. Rumus (Expired, sisi kanan, TOTAL) dihitung
+    saat render, sehingga PDF selalu menampilkan nilai yang benar. Ukuran ~100 KB per COA.
+    """
+    soffice = cari_libreoffice()
+    if not soffice:
+        raise RuntimeError(
+            "LibreOffice belum terpasang di server. Tambahkan `libreoffice-calc-nogui`, `fonts-liberation`, "
+            "dan `fonts-crosextra-carlito` ke packages.txt, lalu reboot aplikasi."
+        )
+    with _KUNCI_LO:
+        with tempfile.TemporaryDirectory(prefix="coa_pdf_") as tmp:
+            src = os.path.join(tmp, "coa.xlsx")
+            with open(src, "wb") as f:
+                f.write(xlsx_bytes)
+            profil = os.path.join(tempfile.gettempdir(), "coa_lo_profile")
+            cmd = [
+                soffice, f"-env:UserInstallation=file://{profil}", "--headless", "--norestore",
+                "--nolockcheck", "--convert-to", "pdf", "--outdir", tmp, src,
+            ]
+            try:
+                hasil = subprocess.run(cmd, capture_output=True, timeout=timeout_detik)
+            except subprocess.TimeoutExpired:
+                raise RuntimeError("LibreOffice terlalu lama merender PDF (timeout). Coba lagi.")
+            pdf = os.path.join(tmp, "coa.pdf")
+            if not os.path.exists(pdf):
+                pesan = (hasil.stderr or hasil.stdout or b"").decode("utf8", "ignore")[-400:]
+                raise RuntimeError(f"Gagal membuat PDF. {pesan}")
+            with open(pdf, "rb") as f:
+                return f.read()
