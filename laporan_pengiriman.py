@@ -3,6 +3,7 @@ import pandas as pd
 from supabase import create_client, Client
 import io
 import re
+import zipfile
 from datetime import date, datetime, timedelta, timezone
 
 try:
@@ -850,113 +851,148 @@ if rows_for_coa:
                         st.warning(f"⚠️ {w_r} Cek ulang hasilnya sebelum dikirim.")
                     isian_master = ce.baca_isian_master(master_bytes, sheet_pilih["sheet"])
 
-                    # ---------- Data tabel shift dari laporan ----------
+                    # ---------- Data lot dari laporan: 1 COA per tanggal produksi ----------
                     lot_qty_coa = [
                         (r_c['Production Lot'], int(r_c['Delivery Quantity (Pcs)']))
                         for _, r_c in df_coa.iterrows()
                     ]
-                    tabel_shift, lot_tanpa_shift = ce.susun_tabel_shift(lot_qty_coa)
-                    # Lot yang tidak persis format baku (mis. kelebihan/kurang digit) tetap dibaca shift-nya dari
-                    # 7 digit terakhir, tetapi QC wajib mengecek karena bisa salah ketik saat inbound.
-                    lot_tak_baku = [
-                        (re.sub(r'\s+', '', str(lt)).upper(), ce.shift_dari_lot(lt))
-                        for lt, _ in lot_qty_coa
-                        if not ce.POLA_LOT.match(re.sub(r'\s+', '', str(lt)).upper())
-                        and ce.shift_dari_lot(lt) != "-"
-                    ]
-                    total_tabel = sum(v["qty"] for v in tabel_shift.values())
+                    grup_tanggal = ce.kelompokkan_per_tanggal_produksi(lot_qty_coa)
                     total_kirim = int(df_coa['Delivery Quantity (Pcs)'].sum()) if not df_coa.empty else 0
+                    ks = coa_header_info['KeySuffix']
 
-                    # ---------- Isian QC ----------
+                    # ---------- Isian bersama (berlaku untuk semua COA pengiriman ini) ----------
                     tgl_kirim_opsi = sorted({clean_str(x.get('Tanggal Kirim')) for x in rows_for_coa if clean_str(x.get('Tanggal Kirim'))}, reverse=True)
-                    c_i1, c_i2 = st.columns(2)
+                    c_i1, c_i2, c_i3 = st.columns([1.4, 0.8, 1.2])
                     with c_i1:
-                        cert_no = st.text_input("Certificate No. *", placeholder="Diketik QC", key=f"coa_cert_{coa_header_info['KeySuffix']}")
                         cust_default = clean_str(isian_master.get("customer")) or cust_coa
                         cust_cetak = st.text_input(
                             "Customer Name (tercetak)", value=cust_default,
                             help="Default memakai nama resmi yang sudah tertulis di master (bila ada), selain itu nama dari data kirim.",
-                            key=f"coa_cust_{coa_header_info['KeySuffix']}_{sheet_pilih['sheet']}",
+                            key=f"coa_cust_{ks}_{sheet_pilih['sheet']}",
                         )
-                        tgl_kirim_lbl = st.selectbox("Delivery Date", tgl_kirim_opsi or [get_waktu_jkt().strftime("%Y-%m-%d")], key=f"coa_deliv_{coa_header_info['KeySuffix']}")
-                        tgl_kirim_val = datetime.strptime(tgl_kirim_lbl, "%Y-%m-%d").date()
                     with c_i2:
-                        tgl_lot = {}
-                        for lt, _ in lot_qty_coa:
-                            d_l = ce.tanggal_dari_lot(lt)
-                            if d_l:
-                                tgl_lot.setdefault(d_l, []).append(re.sub(r'\s+', '', str(lt)).upper())
-                        opsi_prod = [f"{d.strftime('%d-%m-%Y')}  (lot {', '.join(v)})" for d, v in sorted(tgl_lot.items())]
-                        opsi_prod.append("📅 Pilih tanggal lain...")
-                        sel_prod = st.selectbox("Production Date", opsi_prod, key=f"coa_prod_{coa_header_info['KeySuffix']}")
-                        if sel_prod.startswith("📅"):
-                            tgl_prod_val = st.date_input("Tanggal produksi:", value=tgl_kirim_val, key=f"coa_prod_manual_{coa_header_info['KeySuffix']}")
-                        else:
-                            tgl_prod_val = sorted(tgl_lot.keys())[opsi_prod.index(sel_prod)]
-                        note_coa = st.text_input("Note (opsional)", key=f"coa_note_{coa_header_info['KeySuffix']}")
+                        tgl_kirim_lbl = st.selectbox("Delivery Date", tgl_kirim_opsi or [get_waktu_jkt().strftime("%Y-%m-%d")], key=f"coa_deliv_{ks}")
+                        tgl_kirim_val = datetime.strptime(tgl_kirim_lbl, "%Y-%m-%d").date()
+                    with c_i3:
+                        note_coa = st.text_input("Note (opsional, untuk semua COA)", key=f"coa_note_{ks}")
 
-                    st.markdown("**Tabel Production Lot yang akan tercetak:**")
-                    st.dataframe(
-                        pd.DataFrame([
-                            {"Shift": sh, "Production Lot": ", ".join(v["lots"]) or "-",
-                             "Delivery Quantity": f"{v['qty']:,} pcs" if v["qty"] else "-"}
-                            for sh, v in tabel_shift.items()
-                        ] + [{"Shift": "TOTAL", "Production Lot": "", "Delivery Quantity": f"{total_tabel:,} pcs"}]),
-                        hide_index=True, use_container_width=True,
-                    )
-                    if lot_tak_baku:
-                        st.warning(
-                            "⚠️ Lot berikut tidak sesuai format baku 9 karakter (Mesin 1–6, Grup A–D, Shift 1–3, DDMMYY), "
-                            "kemungkinan salah ketik saat inbound. Shift dibaca dari 7 digit terakhir — cek label fisik sebelum mencetak: "
-                            + ", ".join(f"`{l}` → Shift {sh}" for l, sh in lot_tak_baku)
-                        )
-                    if lot_tanpa_shift:
-                        st.error(
-                            "❌ Lot berikut tidak sesuai format baku (Mesin-Grup-Shift-DDMMYY), sehingga shift-nya tidak terbaca "
-                            "dan TIDAK masuk tabel COA: " + ", ".join(f"`{l}` ({q:,} pcs)" for l, q in lot_tanpa_shift)
-                            + f". TOTAL COA {total_tabel:,} pcs ≠ terkirim {total_kirim:,} pcs."
-                        )
+                    n_coa = len(grup_tanggal)
+                    if n_coa > 1:
+                        st.info(f"📑 Pengiriman ini berisi lot dari **{n_coa} tanggal produksi** → dibuat **{n_coa} COA** terpisah.")
+
+                    # ---------- Kartu per tanggal produksi ----------
+                    rencana_coa = []
+                    for i_g, (tgl_g, lots_g) in enumerate(grup_tanggal, start=1):
+                        tabel_g, tanpa_shift_g = ce.susun_tabel_shift(lots_g)
+                        total_g = sum(v["qty"] for v in tabel_g.values())
+                        tak_baku_g = [
+                            (re.sub(r'\s+', '', str(lt)).upper(), ce.shift_dari_lot(lt))
+                            for lt, _ in lots_g
+                            if not ce.POLA_LOT.match(re.sub(r'\s+', '', str(lt)).upper()) and ce.shift_dari_lot(lt) != "-"
+                        ]
+                        with st.container(border=True):
+                            if tgl_g is not None:
+                                st.markdown(f"**COA {i_g} dari {n_coa}** — Production Date **{tgl_g.strftime('%d-%m-%Y')}**  |  {total_g:,} pcs")
+                                tgl_prod_g = tgl_g
+                            else:
+                                st.markdown(f"**COA {i_g} dari {n_coa}** — ⚠️ tanggal produksi tidak terbaca dari No. Lot")
+                                tgl_prod_g = st.date_input("Tentukan Production Date untuk lot ini:", value=tgl_kirim_val, key=f"coa_prod_manual_{ks}_{i_g}")
+                            c_g1, c_g2 = st.columns([1, 2])
+                            with c_g1:
+                                cert_g = st.text_input(
+                                    "Certificate No. *", placeholder="Diketik QC",
+                                    key=f"coa_cert_{ks}_{tgl_g.isoformat() if tgl_g else 'x'}",
+                                )
+                            with c_g2:
+                                st.dataframe(
+                                    pd.DataFrame([
+                                        {"Shift": sh, "Production Lot": ", ".join(v["lots"]) or "-",
+                                         "Delivery Quantity": f"{v['qty']:,} pcs" if v["qty"] else "-"}
+                                        for sh, v in tabel_g.items()
+                                    ] + [{"Shift": "TOTAL", "Production Lot": "", "Delivery Quantity": f"{total_g:,} pcs"}]),
+                                    hide_index=True, use_container_width=True,
+                                )
+                            if tak_baku_g:
+                                st.warning(
+                                    "⚠️ Lot tidak sesuai format baku 9 karakter (Mesin 1–6, Grup A–D, Shift 1–3, DDMMYY), "
+                                    "kemungkinan salah ketik saat inbound — cek label fisik: "
+                                    + ", ".join(f"`{l}` → Shift {sh}" for l, sh in tak_baku_g)
+                                )
+                            if tanpa_shift_g:
+                                st.error(
+                                    "❌ Shift tidak terbaca, lot TIDAK masuk tabel COA: "
+                                    + ", ".join(f"`{l}` ({q:,} pcs)" for l, q in tanpa_shift_g)
+                                )
+                        rencana_coa.append({"tgl": tgl_prod_g, "cert": clean_str(cert_g), "tabel": tabel_g, "total": total_g})
+
+                    total_semua = sum(x["total"] for x in rencana_coa)
+                    if total_semua != total_kirim:
+                        st.error(f"❌ Total di COA {total_semua:,} pcs ≠ total terkirim {total_kirim:,} pcs. Periksa lot yang ditandai di atas.")
+
+                    certs = [x["cert"] for x in rencana_coa]
+                    cert_kosong = any(not c for c in certs)
+                    cert_dobel = len(set(c for c in certs if c)) < len([c for c in certs if c])
+                    if cert_dobel:
+                        st.error("❌ Certificate No. tidak boleh sama antar COA.")
 
                     btn_buat = st.button(
-                        "🧾 Buat COA Resmi (.xlsx)", type="primary", use_container_width=True,
-                        disabled=not clean_str(cert_no), key=f"btn_buat_coa_{coa_header_info['KeySuffix']}",
+                        f"🧾 Buat {n_coa} COA Resmi (.xlsx)" if n_coa > 1 else "🧾 Buat COA Resmi (.xlsx)",
+                        type="primary", use_container_width=True,
+                        disabled=cert_kosong or cert_dobel, key=f"btn_buat_coa_{ks}",
                     )
-                    if not clean_str(cert_no):
-                        st.caption("Isi **Certificate No.** untuk mengaktifkan tombol.")
+                    if cert_kosong:
+                        st.caption("Isi **Certificate No.** di setiap COA untuk mengaktifkan tombol.")
 
-                    key_hasil = f"coa_hasil_{coa_header_info['KeySuffix']}"
+                    key_hasil = f"coa_hasil_{ks}"
                     if btn_buat:
-                        try:
-                            hasil_bytes, lap_coa = ce.buat_coa(master_bytes, sheet_pilih["sheet"], {
-                                "certificate_no": clean_str(cert_no),
-                                "customer": clean_str(cust_cetak),
-                                "delivery_date": tgl_kirim_val,
-                                "production_date": tgl_prod_val,
-                                "note": clean_str(note_coa),
-                                "tabel_shift": tabel_shift,
-                            })
+                        hasil_list = []
+                        fn_cust = re.sub(r'[^A-Za-z0-9_-]+', '_', clean_str(cust_cetak)).strip('_')
+                        with st.spinner(f"Membuat {n_coa} COA..."):
+                            for rc in rencana_coa:
+                                try:
+                                    hasil_bytes, lap_coa = ce.buat_coa(master_bytes, sheet_pilih["sheet"], {
+                                        "certificate_no": rc["cert"],
+                                        "customer": clean_str(cust_cetak),
+                                        "delivery_date": tgl_kirim_val,
+                                        "production_date": rc["tgl"],
+                                        "note": clean_str(note_coa),
+                                        "tabel_shift": rc["tabel"],
+                                    })
+                                    fn_cert = re.sub(r'[^A-Za-z0-9_-]+', '_', rc["cert"]).strip('_')
+                                    hasil_list.append({
+                                        "bytes": hasil_bytes,
+                                        "nama": f"COA_{fn_cert}_{fn_cust}_prod{rc['tgl'].strftime('%Y%m%d')}.xlsx",
+                                        "label": f"{rc['cert']} — produksi {rc['tgl'].strftime('%d-%m-%Y')}",
+                                        "catatan": [x for x in lap_coa if "berisi rumus" not in x and "disalin utuh" not in x],
+                                    })
+                                except Exception as e_coa:
+                                    st.error(f"❌ Gagal membuat COA {rc['cert']}: {e_coa}")
+                        if hasil_list:
+                            st.session_state[key_hasil] = hasil_list
                             if ingat_peta:
                                 try:
                                     simpan_peta_sheet(pn_coa, cust_coa, sheet_pilih["file"], sheet_pilih["sheet"])
                                 except Exception as e_map:
                                     st.warning(f"COA jadi, tetapi pemetaan sheet gagal disimpan (cek tabel `{TBL_COA_SHEET_MAP}`): {e_map}")
-                            fn_cert = re.sub(r'[^A-Za-z0-9_-]+', '_', clean_str(cert_no)).strip('_')
-                            fn_cust = re.sub(r'[^A-Za-z0-9_-]+', '_', clean_str(cust_cetak)).strip('_')
-                            st.session_state[key_hasil] = {
-                                "bytes": hasil_bytes,
-                                "nama": f"COA_{fn_cert}_{fn_cust}_{tgl_kirim_val.strftime('%Y%m%d')}.xlsx",
-                                "catatan": [x for x in lap_coa if "berisi rumus" not in x and "disalin utuh" not in x],
-                            }
-                        except Exception as e_coa:
-                            st.error(f"❌ Gagal membuat COA: {e_coa}")
 
-                    hasil_coa = st.session_state.get(key_hasil)
-                    if hasil_coa:
-                        for cat in hasil_coa["catatan"]:
-                            st.warning(f"⚠️ {cat}")
-                        st.success("✅ COA resmi siap. Format, hasil uji, tanda tangan & stempel mengikuti master QC.")
-                        st.download_button(
-                            "⬇️ Unduh COA Resmi (.xlsx)", data=hasil_coa["bytes"], file_name=hasil_coa["nama"],
-                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                            use_container_width=True, key=f"dl_{key_hasil}",
-                        )
+                    hasil_list = st.session_state.get(key_hasil)
+                    if hasil_list:
+                        st.success(f"✅ {len(hasil_list)} COA resmi siap. Format, hasil uji, tanda tangan & stempel mengikuti master QC.")
+                        for i_h, h in enumerate(hasil_list):
+                            for cat in h["catatan"]:
+                                st.warning(f"⚠️ {h['label']}: {cat}")
+                            st.download_button(
+                                f"⬇️ Unduh COA {h['label']}", data=h["bytes"], file_name=h["nama"],
+                                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                use_container_width=True, key=f"dl_{key_hasil}_{i_h}",
+                            )
+                        if len(hasil_list) > 1:
+                            buf_zip = io.BytesIO()
+                            with zipfile.ZipFile(buf_zip, "w", zipfile.ZIP_DEFLATED) as zf:
+                                for h in hasil_list:
+                                    zf.writestr(h["nama"], h["bytes"])
+                            st.download_button(
+                                f"📦 Unduh Semua {len(hasil_list)} COA (.zip)", data=buf_zip.getvalue(),
+                                file_name=f"COA_{re.sub(r'[^A-Za-z0-9_-]+', '_', clean_str(cust_cetak)).strip('_') or 'pengiriman'}_{tgl_kirim_val.strftime('%Y%m%d')}.zip",
+                                mime="application/zip", use_container_width=True, key=f"dlzip_{key_hasil}",
+                            )
