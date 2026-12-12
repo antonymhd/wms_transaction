@@ -267,6 +267,18 @@ def tanggal_dari_lot(lot: str):
         return None
 
 
+def kelompokkan_per_tanggal_produksi(lot_qty: list) -> list:
+    """
+    1 COA = 1 tanggal produksi. Mengelompokkan [(lot, qty), ...] menurut tanggal DDMMYY di akhir lot.
+    Return [(tanggal | None, [(lot, qty), ...]), ...] urut tanggal terlama; lot tanpa tanggal terbaca -> grup None (terakhir).
+    """
+    grup = {}
+    for lot, qty in lot_qty:
+        grup.setdefault(tanggal_dari_lot(lot), []).append((lot, qty))
+    kunci = sorted([k for k in grup if k is not None]) + ([None] if None in grup else [])
+    return [(k, grup[k]) for k in kunci]
+
+
 def susun_tabel_shift(lot_qty: list) -> tuple:
     """
     lot_qty: [(lot, qty_pcs), ...] (urutan dipertahankan: sebaiknya sudah FIFO).
