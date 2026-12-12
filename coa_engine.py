@@ -431,26 +431,176 @@ def _pulihkan_transparansi_gambar(ws, peta_warna: dict) -> int:
     return diganti
 
 
+# ----------------------------------------------------------------------------
+# Pemulihan shape / kotak teks (mis. angka penunjuk titik ukur di gambar teknik botol/preform)
+# openpyxl membuang shape saat menyimpan; shape diambil dari master lalu disisipkan kembali.
+# ----------------------------------------------------------------------------
+_RE_ANCHOR = re.compile(r"<xdr:(twoCellAnchor|oneCellAnchor|absoluteAnchor)\b.*?</xdr:\1>", re.S)
+_RE_SP = re.compile(r"<xdr:sp\b.*?</xdr:sp>", re.S)
+
+
+_CT_GAMBAR = {
+    "png": "image/png", "jpeg": "image/jpeg", "jpg": "image/jpeg", "gif": "image/gif",
+    "emf": "image/x-emf", "wmf": "image/x-wmf", "bmp": "image/bmp", "tif": "image/tiff", "tiff": "image/tiff",
+    "wdp": "image/vnd.ms-photo",
+}
+
+
+def _rels_map(xml_rels: str) -> dict:
+    out = {}
+    for m in re.finditer(r"<Relationship [^>]*>", xml_rels):
+        tag = m.group(0)
+        i = re.search(r'Id="([^"]+)"', tag)
+        t = re.search(r'Target="([^"]+)"', tag)
+        if i and t:
+            out[i.group(1)] = t.group(1)
+    return out
+
+
+def _pulihkan_shape_dan_grup(xlsx_master: bytes, sheet_name: str, xlsx_out: bytes) -> tuple:
+    """
+    openpyxl membuang shape/kotak teks dan grup gambar (mis. gambar teknik botol + angka penunjuk 1-9).
+    Anchor tersebut disalin UTUH dari master (posisi sel sama persis), gambar di dalam grup ikut disalin
+    beserta efek transparannya, lalu salinan gambar ganda yang sempat dibuat openpyxl dihapus.
+    Return (bytes_hasil, jumlah_anchor_dipulihkan).
+    """
+    try:
+        zm = zipfile.ZipFile(io.BytesIO(xlsx_master))
+        anchors, media_baru, md5_grup = [], [], set()
+        akar_ns = {}
+        for dname in _drawing_milik_sheet(zm, sheet_name):
+            xo = zm.read(f"xl/drawings/{dname}").decode("utf8", "ignore")
+            m_root = re.search(r"<xdr:wsDr\b[^>]*>", xo)
+            if m_root:
+                for ns in re.finditer(r'xmlns:(\w+)="([^"]+)"', m_root.group(0)):
+                    akar_ns[ns.group(1)] = ns.group(2)
+            rel_path = f"xl/drawings/_rels/{dname}.rels"
+            rels = _rels_map(zm.read(rel_path).decode("utf8", "ignore")) if rel_path in zm.namelist() else {}
+            for m in _RE_ANCHOR.finditer(xo):
+                a = m.group(0)
+                punya_grup = "<xdr:grpSp>" in a or "<xdr:grpSp " in a
+                punya_sp = bool(_RE_SP.search(a))
+                # Gambar EMF/WMF berdiri sendiri juga dibuang openpyxl -> ikut disalin
+                emb_vec = any(
+                    rels.get(e, "").lower().endswith((".emf", ".wmf"))
+                    for e in re.findall(r'r:embed="([^"]+)"', a)
+                )
+                if not (punya_grup or emb_vec or (punya_sp and "<xdr:pic" not in a)):
+                    continue  # gambar JPEG/PNG biasa: sudah ditangani openpyxl
+                # Salin gambar yang dirujuk anchor ini dengan Id relasi baru
+                for emb in sorted(set(re.findall(r'r:embed="([^"]+)"', a))):
+                    tgt = rels.get(emb)
+                    if not tgt:
+                        continue
+                    src = "xl/" + tgt.replace("../", "")
+                    if src not in zm.namelist():
+                        continue
+                    data = zm.read(src)
+                    md5_grup.add(hashlib.md5(data).hexdigest())
+                    ext = src.rsplit(".", 1)[-1].lower()
+                    rid = f"rIdCoa{len(media_baru) + 1}"
+                    media_baru.append((rid, f"xl/media/coa_grup_{len(media_baru) + 1}.{ext}", ext, data))
+                    a = a.replace(f'r:embed="{emb}"', f'r:embed="{rid}"')
+                anchors.append(a)
+        if not anchors:
+            return xlsx_out, 0
+
+        zin = zipfile.ZipFile(io.BytesIO(xlsx_out))
+        names = zin.namelist()
+        drawings = sorted(n for n in names if re.match(r"xl/drawings/drawing\d+\.xml$", n))
+        if not drawings:
+            return xlsx_out, 0  # sheet tanpa drawing sama sekali (jarang) -> lewati
+        target = drawings[0]
+        target_rels = target.replace("drawings/", "drawings/_rels/") + ".rels"
+        xml = zin.read(target).decode("utf8")
+        rels_out = zin.read(target_rels).decode("utf8") if target_rels in names else (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>')
+        rmap_out = _rels_map(rels_out)
+
+        # Hapus gambar ganda openpyxl (gambar yang sebenarnya bagian dari grup)
+        def _buang_duplikat(mm):
+            blok = mm.group(0)
+            e = re.search(r'r:embed="([^"]+)"', blok)
+            if e and e.group(1) in rmap_out:
+                path = "xl/" + rmap_out[e.group(1)].replace("../", "").lstrip("/").replace("xl/", "")
+                if path in names and hashlib.md5(zin.read(path)).hexdigest() in md5_grup:
+                    return ""
+            return blok
+        xml = re.sub(r"<(\w+:)?(twoCellAnchor|oneCellAnchor|absoluteAnchor)\b.*?</(\w+:)?\2>", _buang_duplikat, xml, flags=re.S)
+
+        # Deklarasi namespace dari root master (xdr, a, r, dll.) ditambahkan ke root hasil
+        m_root = re.search(r"<(\w+:)?wsDr\b[^>]*>", xml)
+        root = m_root.group(0)
+        tambah = ""
+        akar_ns.setdefault("xdr", "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing")
+        akar_ns.setdefault("a", "http://schemas.openxmlformats.org/drawingml/2006/main")
+        akar_ns.setdefault("r", "http://schemas.openxmlformats.org/officeDocument/2006/relationships")
+        for pfx, uri in akar_ns.items():
+            if f"xmlns:{pfx}=" not in root:
+                tambah += f' xmlns:{pfx}="{uri}"'
+        xml = xml[:m_root.end() - 1] + tambah + xml[m_root.end() - 1:]
+
+        # ID objek unik
+        anchors_fix = []
+        for i, a in enumerate(anchors):
+            n = [0]
+            def _id(mm):
+                n[0] += 1
+                return f'{mm.group(1)}id="{6000 + i * 100 + n[0]}"'
+            anchors_fix.append(re.sub(r'(<xdr:cNvPr [^>]*?)id="\d+"', _id, a))
+        m_end = re.search(r"</(\w+:)?wsDr>\s*$", xml)
+        xml = xml[:m_end.start()] + "".join(anchors_fix) + xml[m_end.start():]
+
+        # Relasi gambar baru
+        rel_tambah = "".join(
+            f'<Relationship Id="{rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" '
+            f'Target="../media/{path.rsplit("/", 1)[-1]}"/>'
+            for rid, path, _, _ in media_baru)
+        rels_out = rels_out.replace("</Relationships>", rel_tambah + "</Relationships>")
+
+        # Content type untuk ekstensi gambar yang belum terdaftar
+        ct = zin.read("[Content_Types].xml").decode("utf8")
+        for ext in sorted({e for _, _, e, _ in media_baru}):
+            if f'Extension="{ext}"' not in ct and ext in _CT_GAMBAR:
+                ct = ct.replace("<Default ", f'<Default Extension="{ext}" ContentType="{_CT_GAMBAR[ext]}"/><Default ', 1)
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zout:
+            for item in zin.infolist():
+                if item.filename == target:
+                    zout.writestr(item, xml.encode("utf8"))
+                elif item.filename == target_rels:
+                    zout.writestr(item, rels_out.encode("utf8"))
+                elif item.filename == "[Content_Types].xml":
+                    zout.writestr(item, ct.encode("utf8"))
+                else:
+                    zout.writestr(item, zin.read(item.filename))
+            if target_rels not in names:
+                zout.writestr(target_rels, rels_out.encode("utf8"))
+            for _, path, _, data in media_baru:
+                zout.writestr(path, data)
+        return buf.getvalue(), len(anchors)
+    except Exception:
+        return xlsx_out, 0
+
+
 def cek_risiko_sheet(xlsx_bytes: bytes, sheet_name: str) -> list:
     """
-    Peringatan objek yang tidak bisa dipertahankan openpyxl: shape/text box Excel dan gambar EMF/WMF.
-    Gambar JPEG/PNG (logo, tanda tangan, stempel) aman; efek transparan stempel dipulihkan otomatis.
+    Peringatan objek yang belum bisa dipertahankan. Gambar JPEG/PNG, efek transparan stempel,
+    grup gambar teknik, kotak teks/shape, dan gambar EMF/WMF sudah dipulihkan otomatis.
+    Yang tersisa: grafik (chart) dan objek tertanam (OLE), yang jarang ada di formulir COA.
     """
     peringatan = []
     try:
         z = zipfile.ZipFile(io.BytesIO(xlsx_bytes))
         for dname in _drawing_milik_sheet(z, sheet_name):
-            dm_name = dname
-            dxml = z.read(f"xl/drawings/{dm_name}").decode("utf8", "ignore")
-            n_sp = dxml.count("<xdr:sp>") + dxml.count("<xdr:sp ")
-            if n_sp:
-                peringatan.append(f"Sheet berisi {n_sp} shape/text box Excel yang akan hilang di hasil COA.")
-            drel = f"xl/drawings/_rels/{dm_name}.rels"
-            if drel in z.namelist():
-                dr = z.read(drel).decode("utf8", "ignore").lower()
-                n_vec = dr.count(".emf") + dr.count(".wmf")
-                if n_vec:
-                    peringatan.append(f"Sheet berisi {n_vec} gambar EMF/WMF yang akan hilang di hasil COA.")
+            dxml = z.read(f"xl/drawings/{dname}").decode("utf8", "ignore")
+            n_chart = dxml.count("<c:chart ") + dxml.count("drawingml/2006/chart")
+            if n_chart:
+                peringatan.append("Sheet berisi grafik (chart) yang tidak ikut tercetak di hasil COA.")
+            if "<xdr:graphicFrame" in dxml and "oleObj" in dxml:
+                peringatan.append("Sheet berisi objek tertanam (OLE) yang tidak ikut tercetak di hasil COA.")
     except Exception:
         pass
     return peringatan
@@ -597,4 +747,8 @@ def buat_coa(xlsx_bytes: bytes, sheet_name: str, data: dict) -> tuple:
 
     out = io.BytesIO()
     wb.save(out)
-    return out.getvalue(), laporan
+    hasil = out.getvalue()
+    hasil, n_grup = _pulihkan_shape_dan_grup(xlsx_bytes, sheet_name, hasil)
+    if n_grup:
+        laporan.append(f"{n_grup} grup gambar/kotak teks disalin utuh dari master (mis. angka penunjuk di gambar teknik).")
+    return hasil, laporan
