@@ -645,6 +645,40 @@ def _isi(ws, row: int, col: int, nilai, laporan: list, nama: str, fmt: str | Non
         )
 
 
+def _atur_lot_banyak_baris(ws, row: int, col: int, teks: str) -> bool:
+    """
+    Bila daftar lot tidak muat 1 baris, sel dibuat bertingkat (wrap) dengan ukuran huruf normal
+    alih-alih huruf dikecilkan sampai sulit dibaca saat dicetak. Return True bila tinggi baris diubah.
+    """
+    import math
+    cell = _top_left(ws, row, col)
+    c1 = c2 = cell.column
+    for rng in ws.merged_cells.ranges:
+        if rng.min_row <= row <= rng.max_row and rng.min_col <= cell.column <= rng.max_col:
+            c1, c2 = rng.min_col, rng.max_col
+            break
+    lebar = 0.0
+    for c in range(c1, c2 + 1):
+        w = ws.column_dimensions[openpyxl.utils.get_column_letter(c)].width
+        lebar += w if w else 8.43
+    ukuran = float(cell.font.sz or 11) if cell.font else 11.0
+    kapasitas = max(6, int(lebar * (11.0 / ukuran) * 0.92))  # perkiraan jumlah karakter per baris
+    if len(teks) <= kapasitas * 1.15:
+        return False  # cukup dikecilkan sedikit (shrink-to-fit) dalam 1 baris
+    n_baris = min(3, math.ceil(len(teks) / kapasitas))
+    al = copy(cell.alignment) if cell.alignment else Alignment()
+    cell.alignment = Alignment(
+        horizontal=al.horizontal or "center", vertical="center",
+        wrap_text=True, shrink_to_fit=False, indent=al.indent, text_rotation=al.text_rotation,
+    )
+    tinggi_lama = ws.row_dimensions[row].height or 15.0
+    tinggi_baru = max(tinggi_lama, round(ukuran * 1.3 * n_baris + 3, 1))
+    if tinggi_baru > tinggi_lama:
+        ws.row_dimensions[row].height = tinggi_baru
+        return True
+    return False
+
+
 def buat_coa(xlsx_bytes: bytes, sheet_name: str, data: dict) -> tuple:
     """
     data = {
@@ -696,6 +730,7 @@ def buat_coa(xlsx_bytes: bytes, sheet_name: str, data: dict) -> tuple:
     tab = peta["tabel"]
     tabel_shift = data.get("tabel_shift") or {}
     total = 0
+    baris_dipertinggi = False
     for sh in SHIFT_ROMAWI:
         isi_sh = tabel_shift.get(sh) or {"lots": [], "qty": 0}
         r = tab["rows"][sh]
@@ -705,6 +740,20 @@ def buat_coa(xlsx_bytes: bytes, sheet_name: str, data: dict) -> tuple:
         for off in offsets:
             _isi(ws, r, tab["lot_col"] + off, lot_txt if lot_txt else None, laporan, f"lot {sh}", shrink=True)
             _isi(ws, r, tab["qty_col"] + off, qty if qty > 0 else None, laporan, f"qty {sh}", fmt="#,##0")
+            if lot_txt and _atur_lot_banyak_baris(ws, r, tab["lot_col"] + off, lot_txt):
+                baris_dipertinggi = True
+    if baris_dipertinggi:
+        # Baris lot dipertinggi -> kunci cetak tetap 1 lembar (diskalakan sedikit bila perlu)
+        try:
+            from openpyxl.worksheet.properties import PageSetupProperties
+            if ws.sheet_properties.pageSetUpPr is None:
+                ws.sheet_properties.pageSetUpPr = PageSetupProperties(fitToPage=True)
+            else:
+                ws.sheet_properties.pageSetUpPr.fitToPage = True
+            ws.page_setup.fitToWidth = 1
+            ws.page_setup.fitToHeight = 1
+        except Exception:
+            pass
     if tab["total_row"]:
         for off in offsets:
             c = _top_left(ws, tab["total_row"], tab["total_col"] + off)
