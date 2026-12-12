@@ -3,7 +3,13 @@ import pandas as pd
 from supabase import create_client, Client
 import io
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+
+try:
+    import coa_engine as ce
+except Exception as _e_coa:  # file coa_engine.py belum ada di repo / openpyxl belum terpasang
+    ce = None
+    _COA_IMPORT_ERROR = str(_e_coa)
 
 # ==========================================================
 # 1. KONFIGURASI HALAMAN & KONEKSI SUPABASE
@@ -15,6 +21,8 @@ st.set_page_config(
 )
 
 TBL_LOG_MUTASI = 'log_mutasi_rak'
+BUCKET_COA_MASTER = 'coa-master'      # Supabase Storage (private bucket) berisi file master COA QC (.xlsx)
+TBL_COA_SHEET_MAP = 'coa_sheet_map'   # pemetaan Part Number + Customer -> file & sheet master COA
 
 
 @st.cache_resource
@@ -25,6 +33,95 @@ def init_supabase() -> Client:
 
 
 supabase = init_supabase()
+
+
+# ==========================================================
+# 1b. MASTER COA RESMI (SUPABASE STORAGE) & PEMETAAN SHEET
+# ==========================================================
+def nama_file_aman(nama: str) -> str:
+    dasar = re.sub(r'[^A-Za-z0-9._-]+', '_', str(nama or '').strip()).strip('._') or 'master_coa'
+    return dasar if dasar.lower().endswith('.xlsx') else f"{dasar}.xlsx"
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def list_master_coa() -> list:
+    """Daftar file master COA di bucket: [{'name', 'versi', 'size_kb'}]."""
+    res = supabase.storage.from_(BUCKET_COA_MASTER).list("", {"limit": 500, "sortBy": {"column": "name", "order": "asc"}})
+    hasil = []
+    for x in (res or []):
+        nm = x.get('name') or ''
+        if not nm.lower().endswith('.xlsx'):
+            continue
+        meta = x.get('metadata') or {}
+        hasil.append({
+            'name': nm,
+            'versi': str(x.get('updated_at') or x.get('created_at') or ''),
+            'size_kb': int((meta.get('size') or 0) / 1024),
+        })
+    return hasil
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False, max_entries=12)
+def download_master_coa(nama: str, versi: str) -> bytes:
+    """Unduh sekali lalu di-cache; `versi` (updated_at) membuat cache otomatis diperbarui saat QC mengganti file."""
+    return supabase.storage.from_(BUCKET_COA_MASTER).download(nama)
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False, max_entries=12)
+def indeks_sheet_master(nama: str, versi: str) -> list:
+    return ce.daftar_sheet_coa(download_master_coa(nama, versi))
+
+
+def unggah_master_coa(nama: str, data: bytes):
+    supabase.storage.from_(BUCKET_COA_MASTER).upload(
+        path=nama,
+        file=data,
+        file_options={
+            "content-type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "upsert": "true",
+        },
+    )
+    list_master_coa.clear()
+
+
+def hapus_master_coa(nama: str):
+    supabase.storage.from_(BUCKET_COA_MASTER).remove([nama])
+    list_master_coa.clear()
+
+
+def kunci_customer(nama: str) -> str:
+    return re.sub(r'\s+', ' ', clean_str(nama)).upper()
+
+
+def ambil_peta_sheet(part_number: str, customer: str):
+    """Pemetaan tersimpan untuk Part+Customer; bila belum ada, saran dari Part yang sama (customer lain)."""
+    pn = clean_str(part_number).upper()
+    try:
+        res = (
+            supabase.table(TBL_COA_SHEET_MAP).select("*")
+            .eq("part_number", pn).eq("customer", kunci_customer(customer)).limit(1).execute()
+        )
+        if res.data:
+            return res.data[0], "tersimpan"
+        res2 = (
+            supabase.table(TBL_COA_SHEET_MAP).select("*")
+            .eq("part_number", pn).order("updated_at", desc=True).limit(1).execute()
+        )
+        if res2.data:
+            return res2.data[0], "saran"
+    except Exception:
+        pass
+    return None, ""
+
+
+def simpan_peta_sheet(part_number: str, customer: str, file_master: str, sheet_name: str):
+    supabase.table(TBL_COA_SHEET_MAP).upsert({
+        "part_number": clean_str(part_number).upper(),
+        "customer": kunci_customer(customer),
+        "file_master": file_master,
+        "sheet_name": sheet_name,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }, on_conflict="part_number,customer").execute()
 
 # ==========================================================
 # 2. FUNGSI SANITASI, MASTER PRODUK & PARSING LOT / SHIFT
@@ -648,3 +745,229 @@ if rows_for_coa:
                 ['Tanggal Kirim', 'Jam Outbound', 'Rit', 'Sumber', 'Lokasi Asal', 'Lot Number', 'Pallet Utuh', 'Pecahan (Dus/Sak)', 'Total Pcs', 'Detail Sistem']
             ]
             st.dataframe(df_src_audit, hide_index=True, use_container_width=True)
+
+    # ======================================================
+    # 6. CETAK COA RESMI (FORMAT MASTER EXCEL QC)
+    # ======================================================
+    st.divider()
+    st.subheader("3. Cetak COA Resmi (Format Master QC)")
+
+    if ce is None:
+        st.error(
+            "Modul `coa_engine.py` belum bisa dimuat. Pastikan file `coa_engine.py` ada di folder yang sama "
+            f"dan `openpyxl` tercantum di `requirements.txt`. Detail: {_COA_IMPORT_ERROR}"
+        )
+    else:
+        # ---------- Kelola file master (QC) ----------
+        try:
+            files_master = list_master_coa()
+            err_storage = ""
+        except Exception as e_ls:
+            files_master, err_storage = [], str(e_ls)
+
+        with st.expander(f"⚙️ Kelola File Master COA (QC) — {len(files_master)} file tersimpan", expanded=not files_master):
+            if err_storage:
+                st.error(
+                    f"Tidak bisa membaca bucket Storage `{BUCKET_COA_MASTER}`. Pastikan bucket & policy sudah dibuat "
+                    f"(lihat SQL setup). Detail: {err_storage}"
+                )
+            if files_master:
+                st.dataframe(
+                    pd.DataFrame([{"File Master": f["name"], "Ukuran (KB)": f["size_kb"], "Diperbarui": f["versi"][:19].replace("T", " ")} for f in files_master]),
+                    hide_index=True, use_container_width=True,
+                )
+            up_files = st.file_uploader(
+                "Unggah / ganti file master COA (.xlsx). Nama file sama = menggantikan versi lama.",
+                type=["xlsx"], accept_multiple_files=True, key="up_master_coa",
+            )
+            if up_files and st.button("⬆️ Simpan ke Supabase Storage", type="primary", key="btn_up_master_coa"):
+                for uf in up_files:
+                    data_up = uf.getvalue()
+                    try:
+                        lst_cek = ce.daftar_sheet_coa(data_up)
+                        n_ok = sum(1 for x in lst_cek if x["didukung"])
+                        if n_ok == 0:
+                            st.error(f"❌ `{uf.name}`: tidak ditemukan sheet COA standar yang aktif (visible). Tidak diunggah.")
+                            continue
+                        nm_simpan = nama_file_aman(uf.name)
+                        unggah_master_coa(nm_simpan, data_up)
+                        st.success(f"✅ `{nm_simpan}` tersimpan — {n_ok} sheet COA siap pakai (dari {len(lst_cek)} sheet aktif).")
+                    except Exception as e_up:
+                        st.error(f"❌ Gagal mengunggah `{uf.name}`: {e_up}")
+            if files_master:
+                c_del1, c_del2 = st.columns([3, 1])
+                with c_del1:
+                    f_hapus = st.selectbox("Hapus file master:", ["-"] + [f["name"] for f in files_master], key="sel_hapus_master_coa")
+                with c_del2:
+                    st.write("")
+                    st.write("")
+                    if st.button("🗑️ Hapus", key="btn_hapus_master_coa", disabled=(f_hapus == "-"), use_container_width=True):
+                        try:
+                            hapus_master_coa(f_hapus)
+                            st.success(f"`{f_hapus}` dihapus.")
+                            st.rerun()
+                        except Exception as e_del:
+                            st.error(f"Gagal menghapus: {e_del}")
+
+        # ---------- Validasi pilihan pengiriman ----------
+        parts_coa = sorted({clean_str(x.get('Part Number')).upper() for x in rows_for_coa})
+        custs_coa = sorted({clean_str(x.get('Customer')) for x in rows_for_coa})
+        if not files_master:
+            st.info("Unggah minimal 1 file master COA di panel ⚙️ di atas untuk mulai mencetak COA resmi.")
+        elif len(parts_coa) != 1 or len(custs_coa) != 1:
+            st.warning("COA resmi dibuat untuk **1 produk & 1 customer**. Pilih baris dari satu produk dan satu customer saja.")
+        else:
+            pn_coa = parts_coa[0]
+            cust_coa = custs_coa[0]
+
+            # ---------- Indeks seluruh sheet dari semua file master ----------
+            with st.spinner("Membaca daftar sheet master COA (pertama kali agak lama, selanjutnya tersimpan di cache)..."):
+                indeks = []
+                for fm in files_master:
+                    try:
+                        for x in indeks_sheet_master(fm["name"], fm["versi"]):
+                            indeks.append({**x, "file": fm["name"], "versi": fm["versi"]})
+                    except Exception as e_idx:
+                        st.warning(f"File `{fm['name']}` tidak bisa dibaca: {e_idx}")
+            indeks_ok = [x for x in indeks if x["didukung"]]
+
+            peta_db, status_peta = ambil_peta_sheet(pn_coa, cust_coa)
+
+            def _lbl_sheet(x):
+                cm = f" — {x['customer_master']}" if x.get('customer_master') else ""
+                return f"{x['sheet'].strip()}{cm}  [{x['file']}]"
+
+            # Urutkan: hasil pemetaan dulu, lalu sheet yang customer-nya mirip, lalu sisanya
+            cust_up = kunci_customer(cust_coa)
+            def _skor(x):
+                if peta_db and x["file"] == peta_db.get("file_master") and x["sheet"] == peta_db.get("sheet_name"):
+                    return 0
+                cm = kunci_customer(x.get("customer_master"))
+                if cm and (cm in cust_up or cust_up in cm or any(t in cm for t in cust_up.split() if len(t) > 3 and t not in ("PT.", "PT"))):
+                    return 1
+                return 2
+            indeks_ok = sorted(indeks_ok, key=lambda x: (_skor(x), x["file"], x["sheet"]))
+
+            if not indeks_ok:
+                st.error("Belum ada sheet COA standar yang bisa dipakai di file master yang tersimpan.")
+            else:
+                with st.container(border=True):
+                    st.markdown(f"**Produk:** `{pn_coa}`  |  **Customer (data kirim):** {cust_coa}")
+                    if status_peta == "tersimpan":
+                        st.caption("📌 Sheet master untuk produk & customer ini sudah pernah dipilih — otomatis terpilih.")
+                    elif status_peta == "saran":
+                        st.caption(f"💡 Belum ada pemetaan untuk customer ini. Saran dari pengiriman produk yang sama: `{peta_db.get('sheet_name')}`.")
+                    else:
+                        st.caption("🆕 Pertama kali untuk produk & customer ini — pilih sheet master COA yang sesuai (bisa diketik untuk mencari).")
+
+                    opsi_lbl = [_lbl_sheet(x) for x in indeks_ok]
+                    sel_lbl = st.selectbox(
+                        "Sheet Master COA:", opsi_lbl, index=0,
+                        key=f"sel_sheet_coa_{pn_coa}_{cust_up}",
+                    )
+                    sheet_pilih = indeks_ok[opsi_lbl.index(sel_lbl)]
+                    ingat_peta = st.checkbox(
+                        f"Ingat pilihan ini untuk `{pn_coa}` → {cust_coa}", value=True, key=f"chk_ingat_coa_{pn_coa}_{cust_up}"
+                    )
+
+                    master_bytes = download_master_coa(sheet_pilih["file"], sheet_pilih["versi"])
+                    for w_r in ce.cek_risiko_sheet(master_bytes, sheet_pilih["sheet"]):
+                        st.warning(f"⚠️ {w_r} Cek ulang hasilnya sebelum dikirim.")
+                    isian_master = ce.baca_isian_master(master_bytes, sheet_pilih["sheet"])
+
+                    # ---------- Data tabel shift dari laporan ----------
+                    lot_qty_coa = [
+                        (r_c['Production Lot'], int(r_c['Delivery Quantity (Pcs)']))
+                        for _, r_c in df_coa.iterrows()
+                    ]
+                    tabel_shift, lot_tanpa_shift = ce.susun_tabel_shift(lot_qty_coa)
+                    total_tabel = sum(v["qty"] for v in tabel_shift.values())
+                    total_kirim = int(df_coa['Delivery Quantity (Pcs)'].sum()) if not df_coa.empty else 0
+
+                    # ---------- Isian QC ----------
+                    tgl_kirim_opsi = sorted({clean_str(x.get('Tanggal Kirim')) for x in rows_for_coa if clean_str(x.get('Tanggal Kirim'))}, reverse=True)
+                    c_i1, c_i2 = st.columns(2)
+                    with c_i1:
+                        cert_no = st.text_input("Certificate No. *", placeholder="Diketik QC", key=f"coa_cert_{coa_header_info['KeySuffix']}")
+                        cust_default = clean_str(isian_master.get("customer")) or cust_coa
+                        cust_cetak = st.text_input(
+                            "Customer Name (tercetak)", value=cust_default,
+                            help="Default memakai nama resmi yang sudah tertulis di master (bila ada), selain itu nama dari data kirim.",
+                            key=f"coa_cust_{coa_header_info['KeySuffix']}_{sheet_pilih['sheet']}",
+                        )
+                        tgl_kirim_lbl = st.selectbox("Delivery Date", tgl_kirim_opsi or [get_waktu_jkt().strftime("%Y-%m-%d")], key=f"coa_deliv_{coa_header_info['KeySuffix']}")
+                        tgl_kirim_val = datetime.strptime(tgl_kirim_lbl, "%Y-%m-%d").date()
+                    with c_i2:
+                        tgl_lot = {}
+                        for lt, _ in lot_qty_coa:
+                            d_l = ce.tanggal_dari_lot(lt)
+                            if d_l:
+                                tgl_lot.setdefault(d_l, []).append(re.sub(r'\s+', '', str(lt)).upper())
+                        opsi_prod = [f"{d.strftime('%d-%m-%Y')}  (lot {', '.join(v)})" for d, v in sorted(tgl_lot.items())]
+                        opsi_prod.append("📅 Pilih tanggal lain...")
+                        sel_prod = st.selectbox("Production Date", opsi_prod, key=f"coa_prod_{coa_header_info['KeySuffix']}")
+                        if sel_prod.startswith("📅"):
+                            tgl_prod_val = st.date_input("Tanggal produksi:", value=tgl_kirim_val, key=f"coa_prod_manual_{coa_header_info['KeySuffix']}")
+                        else:
+                            tgl_prod_val = sorted(tgl_lot.keys())[opsi_prod.index(sel_prod)]
+                        note_coa = st.text_input("Note (opsional)", key=f"coa_note_{coa_header_info['KeySuffix']}")
+
+                    st.markdown("**Tabel Production Lot yang akan tercetak:**")
+                    st.dataframe(
+                        pd.DataFrame([
+                            {"Shift": sh, "Production Lot": ", ".join(v["lots"]) or "-",
+                             "Delivery Quantity": f"{v['qty']:,} pcs" if v["qty"] else "-"}
+                            for sh, v in tabel_shift.items()
+                        ] + [{"Shift": "TOTAL", "Production Lot": "", "Delivery Quantity": f"{total_tabel:,} pcs"}]),
+                        hide_index=True, use_container_width=True,
+                    )
+                    if lot_tanpa_shift:
+                        st.error(
+                            "❌ Lot berikut tidak sesuai format baku (Mesin-Grup-Shift-DDMMYY), sehingga shift-nya tidak terbaca "
+                            "dan TIDAK masuk tabel COA: " + ", ".join(f"`{l}` ({q:,} pcs)" for l, q in lot_tanpa_shift)
+                            + f". TOTAL COA {total_tabel:,} pcs ≠ terkirim {total_kirim:,} pcs."
+                        )
+
+                    btn_buat = st.button(
+                        "🧾 Buat COA Resmi (.xlsx)", type="primary", use_container_width=True,
+                        disabled=not clean_str(cert_no), key=f"btn_buat_coa_{coa_header_info['KeySuffix']}",
+                    )
+                    if not clean_str(cert_no):
+                        st.caption("Isi **Certificate No.** untuk mengaktifkan tombol.")
+
+                    key_hasil = f"coa_hasil_{coa_header_info['KeySuffix']}"
+                    if btn_buat:
+                        try:
+                            hasil_bytes, lap_coa = ce.buat_coa(master_bytes, sheet_pilih["sheet"], {
+                                "certificate_no": clean_str(cert_no),
+                                "customer": clean_str(cust_cetak),
+                                "delivery_date": tgl_kirim_val,
+                                "production_date": tgl_prod_val,
+                                "note": clean_str(note_coa),
+                                "tabel_shift": tabel_shift,
+                            })
+                            if ingat_peta:
+                                try:
+                                    simpan_peta_sheet(pn_coa, cust_coa, sheet_pilih["file"], sheet_pilih["sheet"])
+                                except Exception as e_map:
+                                    st.warning(f"COA jadi, tetapi pemetaan sheet gagal disimpan (cek tabel `{TBL_COA_SHEET_MAP}`): {e_map}")
+                            fn_cert = re.sub(r'[^A-Za-z0-9_-]+', '_', clean_str(cert_no)).strip('_')
+                            fn_cust = re.sub(r'[^A-Za-z0-9_-]+', '_', clean_str(cust_cetak)).strip('_')
+                            st.session_state[key_hasil] = {
+                                "bytes": hasil_bytes,
+                                "nama": f"COA_{fn_cert}_{fn_cust}_{tgl_kirim_val.strftime('%Y%m%d')}.xlsx",
+                                "catatan": [x for x in lap_coa if "berisi rumus" not in x],
+                            }
+                        except Exception as e_coa:
+                            st.error(f"❌ Gagal membuat COA: {e_coa}")
+
+                    hasil_coa = st.session_state.get(key_hasil)
+                    if hasil_coa:
+                        for cat in hasil_coa["catatan"]:
+                            st.warning(f"⚠️ {cat}")
+                        st.success("✅ COA resmi siap. Format, hasil uji, tanda tangan & stempel mengikuti master QC.")
+                        st.download_button(
+                            "⬇️ Unduh COA Resmi (.xlsx)", data=hasil_coa["bytes"], file_name=hasil_coa["nama"],
+                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                            use_container_width=True, key=f"dl_{key_hasil}",
+                        )
