@@ -596,7 +596,7 @@ st.dataframe(
 # 5. TARIK DATA UNTUK COA (PER RIT / PILIH MANUAL PER BARIS)
 # ==========================================================
 st.divider()
-st.subheader("2. Tarik Data Rincian Lot untuk COA (QC)")
+st.subheader("2. Pilih Pengiriman untuk COA (QC)")
 
 mode_tarik_coa = st.radio(
     "Mode Penarikan COA:",
@@ -696,49 +696,6 @@ if rows_for_coa:
         h_c2.markdown(f"**Tanggal / Rit Kirim:**\n\n{coa_header_info['Tanggal']}")
         h_c3.markdown(f"**Produk / Part Number:**\n\n{coa_header_info['Produk']} (`{coa_header_info['Part Number']}`)")
         h_c4.markdown(f"**Total Delivery Quantity:**\n\n**{int(df_coa['Delivery Quantity (Pcs)'].sum()):,} pcs**")
-
-        st.divider()
-        st.markdown("**Tabel Rincian Lot Produksi untuk COA** *(Shift otomatis mengikuti No. Lot; isi Water Content % sebelum disalin atau diunduh)*")
-
-        df_coa_view = df_coa[['Shift', 'Production Lot', 'Delivery Quantity', 'Water Content %']].copy()
-        edited_coa = st.data_editor(
-            df_coa_view,
-            hide_index=True,
-            use_container_width=True,
-            num_rows="fixed",
-            column_config={
-                'Shift': st.column_config.TextColumn("Shift", disabled=True),
-                'Production Lot': st.column_config.TextColumn("Production Lot", disabled=True),
-                'Delivery Quantity': st.column_config.TextColumn("Delivery Quantity", disabled=True),
-                'Water Content %': st.column_config.TextColumn("Water Content % (Isi QC)")
-            },
-            key=f"editor_coa_{coa_header_info['KeySuffix']}"
-        )
-
-        tsv_lines = ["Shift\tProduction Lot\tDelivery Quantity\tWater Content %"]
-        for _, r_c in edited_coa.iterrows():
-            tsv_lines.append(
-                f"{clean_str(r_c['Shift'])}\t{clean_str(r_c['Production Lot'])}\t{clean_str(r_c['Delivery Quantity'])}\t{clean_str(r_c['Water Content %'])}"
-            )
-        tsv_text = "\n".join(tsv_lines)
-
-        b_col1, b_col2 = st.columns([1, 1])
-        with b_col1:
-            with st.expander("📋 Copy-Paste Cepat ke Excel / Word Template COA"):
-                st.caption("Klik ikon copy di pojok kanan atas kotak di bawah, lalu tempel (`Ctrl+V`) langsung di tabel COA:")
-                st.code(tsv_text, language="text")
-        with b_col2:
-            csv_coa_buf = io.StringIO()
-            edited_coa.to_csv(csv_coa_buf, index=False, sep=";")
-            safe_cust_fn = re.sub(r'[^A-Za-z0-9_-]+', '_', coa_header_info['Customer'])
-            safe_pn_fn = re.sub(r'[^A-Za-z0-9_-]+', '_', coa_header_info['Part Number'])
-            st.download_button(
-                label="⬇️ Unduh Data COA (.CSV)",
-                data=csv_coa_buf.getvalue(),
-                file_name=f"COA_{safe_cust_fn}_{safe_pn_fn}_{coa_header_info['Tanggal'].split(' ')[0]}.csv",
-                mime="text/csv",
-                use_container_width=True
-            )
 
         with st.expander("🔍 Lihat Detail Sumber Log Outbound (Audit Trail Rak)"):
             df_src_audit = pd.DataFrame(rows_for_coa)[
@@ -899,6 +856,14 @@ if rows_for_coa:
                         for _, r_c in df_coa.iterrows()
                     ]
                     tabel_shift, lot_tanpa_shift = ce.susun_tabel_shift(lot_qty_coa)
+                    # Lot yang tidak persis format baku (mis. kelebihan/kurang digit) tetap dibaca shift-nya dari
+                    # 7 digit terakhir, tetapi QC wajib mengecek karena bisa salah ketik saat inbound.
+                    lot_tak_baku = [
+                        (re.sub(r'\s+', '', str(lt)).upper(), ce.shift_dari_lot(lt))
+                        for lt, _ in lot_qty_coa
+                        if not ce.POLA_LOT.match(re.sub(r'\s+', '', str(lt)).upper())
+                        and ce.shift_dari_lot(lt) != "-"
+                    ]
                     total_tabel = sum(v["qty"] for v in tabel_shift.values())
                     total_kirim = int(df_coa['Delivery Quantity (Pcs)'].sum()) if not df_coa.empty else 0
 
@@ -939,6 +904,12 @@ if rows_for_coa:
                         ] + [{"Shift": "TOTAL", "Production Lot": "", "Delivery Quantity": f"{total_tabel:,} pcs"}]),
                         hide_index=True, use_container_width=True,
                     )
+                    if lot_tak_baku:
+                        st.warning(
+                            "⚠️ Lot berikut tidak sesuai format baku 9 karakter (Mesin 1–6, Grup A–D, Shift 1–3, DDMMYY), "
+                            "kemungkinan salah ketik saat inbound. Shift dibaca dari 7 digit terakhir — cek label fisik sebelum mencetak: "
+                            + ", ".join(f"`{l}` → Shift {sh}" for l, sh in lot_tak_baku)
+                        )
                     if lot_tanpa_shift:
                         st.error(
                             "❌ Lot berikut tidak sesuai format baku (Mesin-Grup-Shift-DDMMYY), sehingga shift-nya tidak terbaca "
