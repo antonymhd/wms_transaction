@@ -374,6 +374,7 @@ def upsert_jadwal_pengiriman_ppic(
         new_qpcs = safe_int(row_old.get("qty_pcs"), 0) + safe_int(qty_pcs, 0)
         cat_old = clean_str(row_old.get("catatan"))
         cat_new = f"{cat_old} | {clean_str(catatan)}".strip(" |") if clean_str(catatan) else cat_old
+        status_upd = status_awal_jadwal(new_qp, new_qd, cat_new)
 
         supabase.table(TBL_JADWAL_PENGIRIMAN).update({
             "jadwal_kirim": jk,
@@ -384,7 +385,7 @@ def upsert_jadwal_pengiriman_ppic(
             "qty_pallet": new_qp,
             "qty_pecahan": new_qd,
             "qty_pcs": new_qpcs,
-            "status": "PLOTTED",
+            "status": status_upd,
             "catatan": cat_new,
             "updated_at": now_iso,
         }).eq("id", j_id).execute()
@@ -406,7 +407,7 @@ def upsert_jadwal_pengiriman_ppic(
             "realisasi_pcs": 0,
             "approved_lots": [],
             "skipped_lots": [],
-            "status": "PLOTTED",
+            "status": status_awal_jadwal(qty_pallet, qty_pecahan, catatan),
             "catatan": clean_str(catatan),
             "created_by": "Admin PPIC",
             "updated_at": now_iso,
@@ -439,6 +440,59 @@ def extract_tag_luar_rak(catatan_str: str) -> list:
             "satuan": clean_str(m.group(2)).lower() or "dus",
             "lot": clean_str(m.group(3)) or "-",
         })
+    return hasil
+
+def status_awal_jadwal(qty_pallet, qty_pecahan, catatan_str: str) -> str:
+    """
+    Jadwal yang 100% dipenuhi dari luar rak (target rak 0) tidak butuh release lot di RQC,
+    jadi langsung QC_APPROVED agar LTOut2 bisa menampilkannya sebagai "Siap Muat".
+    Selain itu tetap PLOTTED seperti biasa.
+    """
+    if safe_int(qty_pallet, 0) == 0 and safe_int(qty_pecahan, 0) == 0 and extract_tag_luar_rak(catatan_str):
+        return "QC_APPROVED"
+    return "PLOTTED"
+
+# Format baku Lot Produksi: [Mesin 1-6][Grup A-D][Shift 1-3][DDMMYY]  -> contoh: 1A1201221
+POLA_LOT_PRODUKSI = re.compile(r'^([1-6])([A-D])([1-3])(\d{2})(\d{2})(\d{2})$')
+
+def validasi_format_lot(lot_str: str) -> dict:
+    """
+    Memeriksa No. Lot sesuai format baku: 1 digit mesin (1-6), 1 huruf grup (A-D),
+    1 digit shift (1-3), lalu tanggal produksi DDMMYY yang valid dan tidak di masa depan.
+    Return: {'valid', 'lot' (huruf besar, tanpa spasi), 'pesan', 'info'}.
+    """
+    lot = re.sub(r'\s+', '', clean_str(lot_str)).upper()
+    hasil = {"valid": False, "lot": lot, "pesan": "", "info": ""}
+    if not lot:
+        hasil["pesan"] = "No. Lot kosong."
+        return hasil
+    m = POLA_LOT_PRODUKSI.match(lot)
+    if not m:
+        if len(lot) != 9:
+            hasil["pesan"] = f"`{lot}` harus 9 karakter (sekarang {len(lot)}). Contoh benar: `1A1201221`."
+        elif lot[0] not in "123456":
+            hasil["pesan"] = f"`{lot}`: digit ke-1 (No. Mesin) harus 1–6."
+        elif lot[1] not in "ABCD":
+            hasil["pesan"] = f"`{lot}`: karakter ke-2 (Grup) harus A, B, C, atau D."
+        elif lot[2] not in "123":
+            hasil["pesan"] = f"`{lot}`: digit ke-3 (Shift) harus 1, 2, atau 3."
+        else:
+            hasil["pesan"] = f"`{lot}`: 6 digit terakhir (tanggal DDMMYY) harus berupa angka."
+        return hasil
+    mesin, grup, shift, dd, mm, yy = m.groups()
+    try:
+        tgl_prod = datetime(2000 + int(yy), int(mm), int(dd)).date()
+    except ValueError:
+        hasil["pesan"] = f"`{lot}`: tanggal produksi `{dd}-{mm}-{yy}` tidak ada di kalender."
+        return hasil
+    if tgl_prod > get_waktu_jkt().date():
+        hasil["pesan"] = f"`{lot}`: tanggal produksi {tgl_prod.strftime('%d-%m-%Y')} belum terjadi (masa depan)."
+        return hasil
+    romawi = {"1": "I", "2": "II", "3": "III"}[shift]
+    hasil.update({
+        "valid": True,
+        "info": f"Mesin {mesin} • Grup {grup} • Shift {romawi} • Produksi {tgl_prod.strftime('%d-%m-%Y')}",
+    })
     return hasil
 
 def format_ringkas_luar_rak(catatan_str: str) -> str:
@@ -2823,7 +2877,7 @@ with tab_plot:
                             st.caption(
                                 f"📐 `1 {satuan_plot} = {pcs_satuan_master:,} pcs` • "
                                 f"`1 Palet = {isi_pallet_master // pcs_satuan_master} {satuan_plot}`. "
-                                f"No. Lot wajib diisi (dipakai untuk COA)."
+                                f"No. Lot wajib diisi dengan format baku `1A1201221` (Mesin 1–6, Grup A–D, Shift 1–3, Tgl DDMMYY)."
                             )
                         df_init_luar = pd.DataFrame([
                             {"Nama Penerima": None, "Lot Number": "", f"Jumlah ({satuan_plot.title()})": 0}
@@ -2837,7 +2891,11 @@ with tab_plot:
                                     width="large",
                                     help="Kosongkan bila hanya ada 1 customer (otomatis diarahkan ke customer tersebut).",
                                 ),
-                                "Lot Number": st.column_config.TextColumn("No. Lot Barang Luar Rak"),
+                                "Lot Number": st.column_config.TextColumn(
+                                    "No. Lot Barang Luar Rak",
+                                    help="Format: [Mesin 1-6][Grup A-D][Shift 1-3][DDMMYY], contoh 1A1201221 = Mesin 1, Grup A, Shift 1, 20-12-2021.",
+                                    max_chars=12,
+                                ),
                                 f"Jumlah ({satuan_plot.title()})": st.column_config.NumberColumn(
                                     f"Jumlah ({satuan_plot.title()})", min_value=0, step=1, format="%d"
                                 ),
@@ -2849,6 +2907,7 @@ with tab_plot:
                         )
 
                         nama_upper_valid = {n.upper(): n for n in nama_cust_valid}
+                        lot_info_map = {}
                         for _, r_l in edited_luar.iterrows():
                             q_l = safe_int(r_l.get(f"Jumlah ({satuan_plot.title()})"), 0)
                             if q_l <= 0:
@@ -2863,7 +2922,26 @@ with tab_plot:
                             if not lot_l:
                                 luar_rak_error.append(f"Sisipan {q_l} {satuan_plot} untuk {nm_l} belum diisi No. Lot.")
                                 continue
-                            luar_rak_map.setdefault(nm_l.upper(), []).append({"lot": lot_l, "qty": q_l})
+                            cek_lot = validasi_format_lot(lot_l)
+                            if not cek_lot["valid"]:
+                                luar_rak_error.append(f"{nm_l}: {cek_lot['pesan']}")
+                                continue
+                            lot_l = cek_lot["lot"]
+                            lot_info_map[lot_l] = cek_lot["info"]
+                            # Baris dobel (customer & lot sama) digabung jadi satu sisipan
+                            daftar_cust = luar_rak_map.setdefault(nm_l.upper(), [])
+                            sudah_ada = next((x for x in daftar_cust if x["lot"] == lot_l), None)
+                            if sudah_ada:
+                                sudah_ada["qty"] += q_l
+                            else:
+                                daftar_cust.append({"lot": lot_l, "qty": q_l})
+
+                        if lot_info_map:
+                            st.caption(
+                                "🔎 **Cek Lot:** " + "  |  ".join(
+                                    f"`{lt}` = {inf}" for lt, inf in sorted(lot_info_map.items())
+                                )
+                            )
 
             # ------------------------------------------------------
             # HITUNG TARGET TARIKAN DARI RAK PER CUSTOMER
