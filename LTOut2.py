@@ -209,7 +209,11 @@ def extract_oke_sortir_entries(catatan_str: str) -> list:
 
 
 def kumpulkan_oke_sortir_customer(df_jadwal_sub: pd.DataFrame) -> list:
-    """Mengumpulkan seluruh item Oke Sortir milik satu customer pada jadwal kirim tertentu."""
+    """
+    Mengumpulkan seluruh item Luar Rak (tag `[OKE SORTIR: ...]` dari PPIC/rx_2d) milik satu customer
+    pada jadwal kirim tertentu. Setiap item diberi `Ref` unik (Jadwal ID + urutan tag) agar
+    pencatatan KELUAR-nya tidak dobel saat customer dimuat lebih dari 1 truk.
+    """
     if df_jadwal_sub is None or df_jadwal_sub.empty or "Catatan" not in df_jadwal_sub.columns:
         return []
     hasil = []
@@ -219,7 +223,8 @@ def kumpulkan_oke_sortir_customer(df_jadwal_sub: pd.DataFrame) -> list:
             continue
         pn = core.clean_str(jr.get("Part Number")).upper()
         nm = core.clean_str(jr.get("Nama Produk")) or pn
-        for ent in entries:
+        j_id = jr.get("id")
+        for idx_t, ent in enumerate(entries, start=1):
             hasil.append({
                 "Part Number": pn,
                 "Nama Produk": nm,
@@ -228,8 +233,102 @@ def kumpulkan_oke_sortir_customer(df_jadwal_sub: pd.DataFrame) -> list:
                 "Lot Number": ent["lot"],
                 "Label": ent["label"],
                 "Raw": ent["raw"],
+                "Jadwal ID": j_id,
+                "Ref": f"REF:J{j_id}-T{idx_t}" if j_id is not None else "",
             })
     return hasil
+
+
+JENIS_LOG_LUAR_RAK = "OUTBOUND PENGIRIMAN (LUAR RAK)"
+
+
+def cek_ref_luar_rak_tercatat(refs: list) -> set:
+    """Mengembalikan kumpulan `Ref` luar rak yang sudah pernah dicatat KELUAR (dan belum di-undo)."""
+    refs_valid = [r for r in refs if r]
+    if not refs_valid:
+        return set()
+    sudah = set()
+    try:
+        res = (
+            supabase.table(TBL_LOG_MUTASI)
+            .select("detail_sistem")
+            .eq("jenis_transaksi", JENIS_LOG_LUAR_RAK)
+            .like("detail_sistem", "%REF:J%")
+            .order("id", desc=True)
+            .limit(2000)
+            .execute()
+        )
+        for r in (res.data or []):
+            det = core.clean_str(r.get("detail_sistem"))
+            for ref in refs_valid:
+                if f"{ref} " in f"{det} ":
+                    sudah.add(ref)
+    except Exception:
+        pass
+    return sudah
+
+
+def catat_muat_luar_rak(items_luar: list, jk_aktif: str, cust_aktif: str, operator_name: str) -> tuple:
+    """
+    Mencatat barang Luar Rak yang naik truk sebagai arus KELUAR di log_mutasi_rak
+    (format sama dengan outbound rak: tujuan `OUTBOUND: <customer>`) agar terbaca laporan_pengiriman / COA.
+    Item yang `Ref`-nya sudah tercatat dilewati. Return: (list_log_id, list_item_tercatat).
+    """
+    sudah = cek_ref_luar_rak_tercatat([x.get("Ref", "") for x in items_luar])
+    log_ids, tercatat = [], []
+    for it in items_luar:
+        ref = it.get("Ref", "")
+        if ref and ref in sudah:
+            continue
+        qty_u = safe_int(it.get("Qty"), 0)
+        if qty_u <= 0:
+            continue
+        _, pcs_per_unit = get_konversi_pcs_item(it["Part Number"], it["Nama Produk"])
+        tot_pcs = qty_u * pcs_per_unit if pcs_per_unit > 0 else 0
+        sat = core.clean_str(it.get("Satuan")) or "dus"
+        log_id = catat_log_outbound_supabase(
+            arus="KELUAR",
+            jenis=JENIS_LOG_LUAR_RAK,
+            kolom="LUAR-RAK",
+            baris=0,
+            produk=it["Nama Produk"],
+            part_num=it["Part Number"],
+            no_lot=it.get("Lot Number") or "-",
+            pallet_utuh=0,
+            pecahan=qty_u,
+            total_pcs=tot_pcs,
+            tujuan_kategori=f"OUTBOUND: {cust_aktif}",
+            detail_sistem=f"Jadwal {jk_aktif} | Luar Rak (Treatment/Sortir) | {ref}".strip(" |"),
+            operator_name=operator_name,
+            keterangan=(
+                f"Customer: {cust_aktif} ({jk_aktif}) | Op: {operator_name} | "
+                f"Keluar Luar Rak: {qty_u} {sat} (Lot {it.get('Lot Number') or '-'})"
+            ),
+        )
+        if log_id is not None:
+            log_ids.append(log_id)
+        tercatat.append(it)
+    return log_ids, tercatat
+
+
+def batalkan_log_transaksi(log_ids: list):
+    """
+    Saat UNDO: log KELUAR/MASUK milik transaksi yang dibatalkan diubah menjadi arus KOREKSI
+    dengan penanda `[DIBATALKAN UNDO]`, sehingga tidak lagi terbaca sebagai pengiriman di
+    laporan_pengiriman (COA) dan tidak bisa di-reversal ulang di rx_2d. Jejak audit tetap tersimpan.
+    """
+    ids = [i for i in (log_ids or []) if i is not None]
+    for i in range(0, len(ids), 100):
+        chunk = ids[i:i + 100]
+        res = supabase.table(TBL_LOG_MUTASI).select("id,jenis_transaksi").in_("id", chunk).execute()
+        for r in (res.data or []):
+            jenis_lama = core.clean_str(r.get("jenis_transaksi"))
+            if "DIBATALKAN UNDO" in jenis_lama.upper():
+                continue
+            supabase.table(TBL_LOG_MUTASI).update({
+                "arus": "KOREKSI",
+                "jenis_transaksi": f"{jenis_lama} [DIBATALKAN UNDO]",
+            }).eq("id", r["id"]).execute()
 
 
 def get_konversi_palet_item(part_num: str, item_name: str = "") -> tuple:
@@ -434,7 +533,10 @@ def catat_log_outbound_supabase(
         "keterangan": core.clean_str(keterangan),
     }
     try:
-        supabase.table(TBL_LOG_MUTASI).insert(row_insert).execute()
+        res_ins = supabase.table(TBL_LOG_MUTASI).insert(row_insert).execute()
+        if res_ins.data and isinstance(res_ins.data, list) and "id" in res_ins.data[0]:
+            return res_ins.data[0]["id"]
+        return None
     except Exception:
         core.catat_log_mutasi(
             jenis,
@@ -448,6 +550,7 @@ def catat_log_outbound_supabase(
             total_pcs,
             keterangan
         )
+        return None
 
 
 def muat_df_jadwal_pengiriman() -> pd.DataFrame:
@@ -1527,6 +1630,7 @@ if undo_lt2:
                     try:
                         bak_kol = undo_lt2.get("backup_kolom") or {}
                         bak_jdw = undo_lt2.get("backup_jadwal") or []
+                        batalkan_log_transaksi(undo_lt2.get("log_ids") or [])
                         for k_res, recs_res in bak_kol.items():
                             save_kolom_supabase(k_res, recs_res)
                         for rj_res in bak_jdw:
@@ -1831,7 +1935,7 @@ if st.session_state.slide == 1:
                 if completed_mode:
                     badge_html = "<span style='background:#0284C7;color:white;padding:3px 8px;border-radius:6px;font-size:12px;font-weight:bold;'>🏁 SELESAI MUAT</span>"
                 elif only_oke_sortir_ready:
-                    badge_html = "<span style='background:#0284C7;color:white;padding:3px 8px;border-radius:6px;font-size:12px;font-weight:bold;'>✨ SIAP MUAT (OKE SORTIR)</span>"
+                    badge_html = "<span style='background:#0284C7;color:white;padding:3px 8px;border-radius:6px;font-size:12px;font-weight:bold;'>📦 SIAP MUAT (LUAR RAK)</span>"
                 elif siap_keluar_ada and jml_item_belum_qc == 0:
                     badge_html = "<span style='background:#10B981;color:white;padding:3px 8px;border-radius:6px;font-size:12px;font-weight:bold;'>✅ SIAP MUAT (QC LENGKAP)</span>"
                 elif siap_keluar_ada and jml_item_belum_qc > 0:
@@ -1870,7 +1974,7 @@ if st.session_state.slide == 1:
                     st.markdown(
                         f"<div style='background:rgba(2,132,199,0.12);border-left:4px solid #0284C7;"
                         f"padding:6px 10px;border-radius:6px;font-size:13px;margin:4px 0 8px 0;'>"
-                        f"✨ <b>Area Oke Sortir (QC):</b> {core.escape_html(sortir_summary)}"
+                        f"📦 <b>Barang Luar Rak:</b> {core.escape_html(sortir_summary)}"
                         f"</div>",
                         unsafe_allow_html=True,
                     )
@@ -1880,7 +1984,7 @@ if st.session_state.slide == 1:
                     "📋 LIHAT RIWAYAT MUAT"
                     if completed_mode
                     else (
-                        "✨ DETAIL MUAT OKE SORTIR ➔"
+                        "📦 DETAIL MUAT LUAR RAK ➔"
                         if only_oke_sortir_ready
                         else ("🚚 MULAI AMBIL BARANG ➔" if siap_keluar_ada else "🔍 CEK STATUS QC")
                     )
@@ -1933,7 +2037,7 @@ elif is_bongkaran_mode:
         )
 
 # ==========================================================
-# SLIDE 2: PICKING LIST PER ITEM + EC OTOMATIS & AREA OKE SORTIR
+# SLIDE 2: PICKING LIST PER ITEM + EC OTOMATIS & BARANG LUAR RAK
 # ==========================================================
 elif st.session_state.slide == 2:
     jk_aktif = st.session_state.out_jadwal_pilih
@@ -1960,20 +2064,25 @@ elif st.session_state.slide == 2:
 
     oke_sortir_customer = kumpulkan_oke_sortir_customer(df_j_detail)
 
-    # Banner khusus Area Oke Sortir jika QC menyisipkan stok treatment
+    # Banner barang Luar Rak (treatment / sortir) yang disisipkan PPIC di jadwal
+    ref_luar_sudah = cek_ref_luar_rak_tercatat([x.get("Ref", "") for x in oke_sortir_customer]) if oke_sortir_customer else set()
     if oke_sortir_customer:
         with st.container(border=True):
             st.markdown(
                 "<div style='font-size:16px;font-weight:bold;color:#0284C7;margin-bottom:4px;'>"
-                "✨ WAJIB MUAT DARI AREA OKE SORTIR (SUDAH TREATMENT QC)"
+                "📦 WAJIB MUAT BARANG LUAR RAK (SUDAH TREATMENT / SORTIR)"
                 "</div>",
                 unsafe_allow_html=True,
             )
-            st.caption("Barang berikut sudah disiapkan QC di Area Oke Sortir & otomatis memotong tarikan dari rak utama:")
+            st.caption(
+                "Barang berikut berada di luar racking dan sudah memotong tarikan dari rak utama. "
+                "Item yang belum dimuat otomatis tercatat KELUAR saat Anda konfirmasi muat truk ini."
+            )
             for os_it in oke_sortir_customer:
+                status_os = "✅ sudah tercatat dimuat" if os_it.get("Ref") in ref_luar_sudah else "⏳ belum dimuat"
                 st.markdown(
                     f"- **{os_it['Nama Produk']}** (`{os_it['Part Number']}`): "
-                    f"**{os_it['Qty']} {os_it['Satuan'].title()}** — Lot: `{os_it['Lot Number']}`"
+                    f"**{os_it['Qty']} {os_it['Satuan'].title()}** — Lot: `{os_it['Lot Number']}` — *{status_os}*"
                 )
 
     if not df_j_detail.empty:
@@ -2011,7 +2120,7 @@ elif st.session_state.slide == 2:
                 pec_r = f"+{rd_j}{sat_j}" if rd_j > 0 else ""
                 konv_txt = f" *(1 Plt = {u_per_p_j} {sat_j.title()})*" if u_per_p_j > 0 else ""
                 sortir_note_md = (
-                    f" | ✨ Oke Sortir: **{', '.join(x['label'] for x in sortir_row_entries)}**"
+                    f" | 📦 Luar Rak: **{', '.join(x['label'] for x in sortir_row_entries)}**"
                     if sortir_row_entries
                     else ""
                 )
@@ -2034,16 +2143,19 @@ elif st.session_state.slide == 2:
         if oke_sortir_customer:
             st.success(
                 "✅ Tidak ada tarikan tambahan dari Rak Utama A–G. "
-                "Seluruh barang untuk pengiriman ini disiapkan QC dari **Area Oke Sortir** di atas."
+                "Seluruh barang untuk pengiriman ini berasal dari **Luar Rak** di atas."
             )
             if st.button(
-                "🏁 TANDAI JADWAL OKE SORTIR SELESAI MUAT",
+                "🏁 TANDAI BARANG LUAR RAK SELESAI DIMUAT",
                 type="primary",
                 use_container_width=True,
                 key="btn_complete_100_sortir",
             ):
-                with st.spinner("Menyelesaikan jadwal pengiriman Oke Sortir..."):
+                with st.spinner("Mencatat barang luar rak KELUAR & menyelesaikan jadwal..."):
                     try:
+                        log_ids_os, _ = catat_muat_luar_rak(
+                            oke_sortir_customer, jk_aktif, cust_aktif, st.session_state.operator
+                        )
                         bak_jdw_os = selesaikan_jadwal_100_oke_sortir(jk_aktif, cust_aktif)
                         sortir_tele_lines = [
                             f"• {core.escape_html(x['Nama Produk'])} (`{core.escape_html(x['Part Number'])}`): "
@@ -2051,20 +2163,21 @@ elif st.session_state.slide == 2:
                             for x in oke_sortir_customer
                         ]
                         pesan_tele_os = (
-                            f"🚚 <b>OUTBOUND PENGIRIMAN (100% AREA OKE SORTIR) - RACK NAVIGATOR</b>\n"
+                            f"🚚 <b>OUTBOUND PENGIRIMAN (100% LUAR RAK) - RACK NAVIGATOR</b>\n"
                             f"━━━━━━━━━━━━━━━━━━\n"
                             f"📅 <b>Jadwal Kirim:</b> {core.escape_html(jk_aktif)}\n"
                             f"🏢 <b>Customer:</b> {core.escape_html(cust_aktif)}\n"
                             f"👤 <b>Operator Outbound:</b> {core.escape_html(st.session_state.operator)}\n"
-                            f"✨ <b>Barang dari Area Oke Sortir:</b>\n" + "\n".join(sortir_tele_lines)
+                            f"📦 <b>Barang dari Luar Rak:</b>\n" + "\n".join(sortir_tele_lines)
                         )
                         core.kirim_notif_telegram(pesan_tele_os)
 
-                        msg_os = f"Pengiriman {cust_aktif} ({jk_aktif}) dari Area Oke Sortir selesai dimuat."
+                        msg_os = f"Pengiriman {cust_aktif} ({jk_aktif}) dari Luar Rak selesai dimuat."
                         st.session_state.ltout2_undo_payload = {
                             "msg": msg_os,
                             "backup_kolom": {},
                             "backup_jadwal": bak_jdw_os,
+                            "log_ids": log_ids_os,
                         }
                         st.session_state.out_last_summary = {
                             "jadwal_kirim": jk_aktif,
@@ -2077,7 +2190,7 @@ elif st.session_state.slide == 2:
                         pindah_slide(3)
                         st.rerun()
                     except Exception as e_os:
-                        st.error(f"❌ Gagal menyelesaikan jadwal Oke Sortir: {e_os}")
+                        st.error(f"❌ Gagal menyelesaikan jadwal Luar Rak: {e_os}")
         else:
             st.error("🚫 Belum ada palet berstatus **APPROVED QC** yang siap dikeluarkan untuk customer ini.")
     else:
@@ -2515,7 +2628,7 @@ elif st.session_state.slide == 2:
                     st.markdown(
                         f"<div style='background:rgba(2,132,199,0.12);border-left:4px solid #0284C7;"
                         f"padding:5px 9px;border-radius:6px;font-size:13px;margin-bottom:6px;'>"
-                        f"✨ <b>Tambahan Area Oke Sortir:</b> {core.escape_html(sortir_item_lbl)} "
+                        f"📦 <b>Tambahan dari Luar Rak:</b> {core.escape_html(sortir_item_lbl)} "
                         f"<i>(Target tarikan rak di bawah sudah dikurangi jumlah ini)</i>"
                         f"</div>",
                         unsafe_allow_html=True,
@@ -2650,7 +2763,7 @@ elif st.session_state.slide == 2:
             sortir_preview_line = ""
             if oke_sortir_customer:
                 sortir_preview_line = (
-                    "\n✨ **Muatan Tambahan Area Oke Sortir:** "
+                    "\n📦 **Muatan Tambahan dari Luar Rak (dicatat bila belum dimuat):** "
                     + ", ".join(f"{x['Nama Produk']} ({x['Label']})" for x in oke_sortir_customer)
                 )
 
@@ -2677,6 +2790,7 @@ elif st.session_state.slide == 2:
                             backup_kolom_acc=backup_kolom
                         )
 
+                        log_ids_trx = []
                         tele_lines = []
                         for re_it in ringkasan_eks:
                             isi_pal, pcs_pec = get_konversi_pcs_item(re_it['Part Number'], re_it['Nama Produk'])
@@ -2713,7 +2827,7 @@ elif st.session_state.slide == 2:
 
                             detail_sys = f"Jadwal {jk_aktif} | Fisik: {'AKTUAL' if is_akt_it else 'TIDAK AKTUAL'}"
 
-                            catat_log_outbound_supabase(
+                            log_ids_trx.append(catat_log_outbound_supabase(
                                 arus="KELUAR",
                                 jenis="OUTBOUND PENGIRIMAN",
                                 kolom=re_it['Kolom'],
@@ -2728,7 +2842,7 @@ elif st.session_state.slide == 2:
                                 detail_sistem=detail_sys,
                                 operator_name=st.session_state.operator,
                                 keterangan=ket_lg
-                            )
+                            ))
 
                             tele_lines.append(
                                 f"• Rak <b>{re_it['Kolom']}-{re_it['Baris']}</b> | "
@@ -2754,7 +2868,7 @@ elif st.session_state.slide == 2:
                             if cat_ec_txt:
                                 ket_ec_lg += f" | Catatan: {cat_ec_txt}"
 
-                            catat_log_outbound_supabase(
+                            log_ids_trx.append(catat_log_outbound_supabase(
                                 arus=arus_ec,
                                 jenis=jenis_ec,
                                 kolom=ec_it['Kolom'],
@@ -2769,7 +2883,7 @@ elif st.session_state.slide == 2:
                                 detail_sistem=f"EC {ec_it['EC_Jenis']} | Jadwal {jk_aktif} ({cust_aktif})",
                                 operator_name=st.session_state.operator,
                                 keterangan=ket_ec_lg
-                            )
+                            ))
 
                             arah_lbl = "Dikeluarkan EC (Stok Kurang)" if is_kurang else "Ditambahkan EC (Stok Lebih)"
                             ec_tele_lines.append(
@@ -2779,6 +2893,12 @@ elif st.session_state.slide == 2:
                                 + (f" ({core.escape_html(cat_ec_txt)})" if cat_ec_txt else "")
                             )
 
+                        # Barang Luar Rak ikut naik truk ini (hanya yang belum pernah tercatat)
+                        log_ids_luar, luar_termuat = catat_muat_luar_rak(
+                            oke_sortir_customer, jk_aktif, cust_aktif, st.session_state.operator
+                        )
+                        log_ids_trx.extend(log_ids_luar)
+
                         pesan_tele = (
                             f"🚚 <b>OUTBOUND PENGIRIMAN (KELUAR) - RACK NAVIGATOR</b>\n"
                             f"━━━━━━━━━━━━━━━━━━\n"
@@ -2787,14 +2907,14 @@ elif st.session_state.slide == 2:
                             f"👤 <b>Operator Forklift:</b> {core.escape_html(st.session_state.operator)}\n"
                             f"📦 <b>Rincian Barang Keluar (Rak):</b>\n" + ("\n".join(tele_lines) if tele_lines else "-") + "\n"
                         )
-                        if oke_sortir_customer:
+                        if luar_termuat:
                             sortir_tele_lines = [
                                 f"• {core.escape_html(x['Nama Produk'])} (`{core.escape_html(x['Part Number'])}`): "
                                 f"<b>{x['Qty']} {core.escape_html(x['Satuan'].title())}</b> (Lot <code>{core.escape_html(x['Lot Number'])}</code>)"
-                                for x in oke_sortir_customer
+                                for x in luar_termuat
                             ]
                             pesan_tele += (
-                                f"\n✨ <b>Muatan Tambahan Area Oke Sortir (QC):</b>\n"
+                                f"\n📦 <b>Muatan Tambahan dari Luar Rak:</b>\n"
                                 + "\n".join(sortir_tele_lines) + "\n"
                             )
                         if ec_tele_lines:
@@ -2821,6 +2941,7 @@ elif st.session_state.slide == 2:
                             "msg": msg_sukses,
                             "backup_kolom": backup_kolom,
                             "backup_jadwal": backup_jadwal_rows,
+                            "log_ids": [x for x in log_ids_trx if x is not None],
                         }
 
                         st.session_state.out_last_summary = {
@@ -2828,7 +2949,7 @@ elif st.session_state.slide == 2:
                             "target_penerima": cust_aktif,
                             "items": ringkasan_eks,
                             "ec_items": ringkasan_ec,
-                            "oke_sortir_items": oke_sortir_customer,
+                            "oke_sortir_items": luar_termuat,
                         }
                         st.toast(msg_sukses, icon="✅")
                         pindah_slide(3)
@@ -2854,7 +2975,7 @@ elif st.session_state.slide == 3:
 
     if sortir_done:
         with st.container(border=True):
-            st.info("✨ **Muatan dari Area Oke Sortir (QC):**")
+            st.info("📦 **Muatan dari Luar Rak yang tercatat KELUAR:**")
             for x_os in sortir_done:
                 st.markdown(
                     f"- **{x_os['Nama Produk']}** (`{x_os['Part Number']}`): "
