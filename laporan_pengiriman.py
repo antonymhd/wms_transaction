@@ -820,25 +820,44 @@ if rows_for_coa:
             pn_coa = parts_coa[0]
             cust_coa = custs_coa[0]
 
-            # ---------- Indeks seluruh sheet dari semua file master ----------
-            with st.spinner("Membaca daftar sheet master COA (pertama kali agak lama, selanjutnya tersimpan di cache)..."):
-                indeks = []
-                for fm in files_master:
-                    try:
-                        for x in indeks_sheet_master(fm["name"], fm["versi"]):
-                            indeks.append({**x, "file": fm["name"], "versi": fm["versi"]})
-                    except Exception as e_idx:
-                        st.warning(f"File `{fm['name']}` tidak bisa dibaca: {e_idx}")
-            indeks_ok = [x for x in indeks if x["didukung"]]
-
             peta_db, status_peta = ambil_peta_sheet(pn_coa, cust_coa)
+            cust_up = kunci_customer(cust_coa)
+
+            st.markdown(f"**Produk:** `{pn_coa}`  |  **Customer (data kirim):** {cust_coa}")
+            if status_peta == "tersimpan":
+                st.caption("📌 Format COA untuk produk & customer ini sudah pernah dipilih — otomatis terpilih (tetap bisa diganti).")
+            elif status_peta == "saran":
+                st.caption(f"💡 Belum ada pilihan untuk customer ini. Saran dari pengiriman produk yang sama: `{peta_db.get('sheet_name')}`.")
+            else:
+                st.caption("🆕 Pertama kali untuk produk & customer ini — pilih File Master lalu Sheet format COA yang sesuai.")
+
+            # ---------- Dropdown 1: File Master ----------
+            nama_files = [f["name"] for f in files_master]
+            idx_file_def = nama_files.index(peta_db["file_master"]) if (peta_db and peta_db.get("file_master") in nama_files) else 0
+            c_f1, c_f2 = st.columns([1, 1])
+            with c_f1:
+                file_pilih_nm = st.selectbox(
+                    "1️⃣ File Master COA", nama_files, index=idx_file_def,
+                    key=f"sel_file_coa_{pn_coa}_{cust_up}",
+                )
+            file_pilih = next(f for f in files_master if f["name"] == file_pilih_nm)
+
+            # Hanya file terpilih yang dibaca (cepat; hasil tersimpan di cache sampai file diganti QC)
+            with st.spinner(f"Membaca daftar sheet `{file_pilih_nm}`..."):
+                try:
+                    indeks = [{**x, "file": file_pilih["name"], "versi": file_pilih["versi"]}
+                              for x in indeks_sheet_master(file_pilih["name"], file_pilih["versi"])]
+                except Exception as e_idx:
+                    indeks = []
+                    st.error(f"File `{file_pilih_nm}` tidak bisa dibaca: {e_idx}")
+            indeks_ok = [x for x in indeks if x["didukung"]]
+            n_tidak = len(indeks) - len(indeks_ok)
 
             def _lbl_sheet(x):
-                cm = f" — {x['customer_master']}" if x.get('customer_master') else ""
-                return f"{x['sheet'].strip()}{cm}  [{x['file']}]"
+                cm = f"  —  {x['customer_master']}" if x.get('customer_master') else ""
+                return f"{x['sheet'].strip()}{cm}"
 
-            # Urutkan: hasil pemetaan dulu, lalu sheet yang customer-nya mirip, lalu sisanya
-            cust_up = kunci_customer(cust_coa)
+            # Urutan sheet: pilihan tersimpan dulu, lalu yang nama customer di master-nya mirip, lalu sisanya (A-Z)
             def _skor(x):
                 if peta_db and x["file"] == peta_db.get("file_master") and x["sheet"] == peta_db.get("sheet_name"):
                     return 0
@@ -846,26 +865,25 @@ if rows_for_coa:
                 if cm and (cm in cust_up or cust_up in cm or any(t in cm for t in cust_up.split() if len(t) > 3 and t not in ("PT.", "PT"))):
                     return 1
                 return 2
-            indeks_ok = sorted(indeks_ok, key=lambda x: (_skor(x), x["file"], x["sheet"]))
+            indeks_ok = sorted(indeks_ok, key=lambda x: (_skor(x), x["sheet"].strip().upper()))
 
             if not indeks_ok:
-                st.error("Belum ada sheet COA standar yang bisa dipakai di file master yang tersimpan.")
+                st.error(f"Tidak ada sheet COA standar yang bisa dipakai di `{file_pilih_nm}`. Pilih file master lain.")
             else:
-                with st.container(border=True):
-                    st.markdown(f"**Produk:** `{pn_coa}`  |  **Customer (data kirim):** {cust_coa}")
-                    if status_peta == "tersimpan":
-                        st.caption("📌 Sheet master untuk produk & customer ini sudah pernah dipilih — otomatis terpilih.")
-                    elif status_peta == "saran":
-                        st.caption(f"💡 Belum ada pemetaan untuk customer ini. Saran dari pengiriman produk yang sama: `{peta_db.get('sheet_name')}`.")
-                    else:
-                        st.caption("🆕 Pertama kali untuk produk & customer ini — pilih sheet master COA yang sesuai (bisa diketik untuk mencari).")
-
+                # ---------- Dropdown 2: Sheet / format COA ----------
+                with c_f2:
                     opsi_lbl = [_lbl_sheet(x) for x in indeks_ok]
                     sel_lbl = st.selectbox(
-                        "Sheet Master COA:", opsi_lbl, index=0,
-                        key=f"sel_sheet_coa_{pn_coa}_{cust_up}",
+                        "2️⃣ Sheet / Format COA", opsi_lbl, index=0,
+                        help="Bisa diketik untuk mencari. Nama setelah tanda — adalah customer yang sudah tertulis di master.",
+                        key=f"sel_sheet_coa_{pn_coa}_{cust_up}_{file_pilih_nm}",
                     )
-                    sheet_pilih = indeks_ok[opsi_lbl.index(sel_lbl)]
+                    if n_tidak:
+                        st.caption(f"{len(indeks_ok)} sheet siap pakai • {n_tidak} sheet format khusus (mis. AWI) belum didukung.")
+                sheet_pilih = indeks_ok[opsi_lbl.index(sel_lbl)]
+
+                with st.container(border=True):
+                    st.markdown(f"📄 **Format terpilih:** `{sheet_pilih['sheet'].strip()}`  dari  `{file_pilih_nm}`")
                     ingat_peta = st.checkbox(
                         f"Ingat pilihan ini untuk `{pn_coa}` → {cust_coa}", value=True, key=f"chk_ingat_coa_{pn_coa}_{cust_up}"
                     )
