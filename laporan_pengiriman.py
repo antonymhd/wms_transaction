@@ -945,7 +945,7 @@ if rows_for_coa:
                             st.session_state[key_hasil] = {
                                 "bytes": hasil_bytes,
                                 "nama": f"COA_{fn_cert}_{fn_cust}_{tgl_kirim_val.strftime('%Y%m%d')}.xlsx",
-                                "catatan": [x for x in lap_coa if "berisi rumus" not in x],
+                                "catatan": [x for x in lap_coa if "berisi rumus" not in x and "disalin utuh" not in x],
                             }
                         except Exception as e_coa:
                             st.error(f"❌ Gagal membuat COA: {e_coa}")
