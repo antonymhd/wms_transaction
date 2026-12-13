@@ -39,6 +39,9 @@ LABEL_KUNCI = {
     "customer": ("customer name",),
     "delivery_date": ("delivery date",),
     "production_date": ("production / expired date", "production/expired date", "production date"),
+    "product_code": ("product code",),
+    "product_number": ("product number",),
+    "product_description": ("product description", "product name"),
 }
 
 # Format baku lot: [Mesin 1-6][Grup A-D][Shift 1-3][DDMMYY]
@@ -72,6 +75,12 @@ def _buang_colon_depan(v):
     if isinstance(v, str) and v.strip().startswith(":"):
         return v.strip()[1:].strip()
     return v
+
+
+def _angka_bila_digit(v):
+    """'3000011856' -> 3000011856 (tampil seperti master tanpa tanda teks); selain angka dibiarkan teks."""
+    s = re.sub(r"\s+", "", str(v or ""))
+    return int(s) if s.isdigit() and len(s) < 16 else (str(v).strip() if v else "")
 
 
 def _top_left(ws, row: int, col: int):
@@ -322,11 +331,17 @@ def daftar_sheet_coa(xlsx_bytes: bytes) -> list:
         peta = deteksi_peta_sheet(ws)
         if not peta["didukung"] and not peta["fields"] and peta["tabel"] is None:
             continue  # bukan sheet COA sama sekali
-        cust = ""
-        if "customer" in peta["fields"]:
-            v = _buang_colon_depan(ws[peta["fields"]["customer"]].value)
-            cust = "" if v is None or _is_formula(v) else str(v).strip()
-        hasil.append({"sheet": ws.title, "didukung": peta["didukung"], "alasan": peta["alasan"], "customer_master": cust})
+        def _nilai(k):
+            if k not in peta["fields"]:
+                return ""
+            v = _buang_colon_depan(ws[peta["fields"][k]].value)
+            return "" if v is None or _is_formula(v) else re.sub(r"\s+", " ", str(v)).strip()
+        hasil.append({
+            "sheet": ws.title, "didukung": peta["didukung"], "alasan": peta["alasan"],
+            "customer_master": _nilai("customer"),
+            "product_description": _nilai("product_description"),
+            "product_code": _nilai("product_code"),
+        })
     return hasil
 
 
@@ -722,6 +737,9 @@ def buat_coa(xlsx_bytes: bytes, sheet_name: str, data: dict) -> tuple:
         "customer": (data.get("customer") or "", None),
         "delivery_date": (data.get("delivery_date"), fmt_prod or FORMAT_TANGGAL_DEFAULT),
         "production_date": (data.get("production_date"), fmt_prod or FORMAT_TANGGAL_DEFAULT),
+        # Diisi hanya bila QC memberi nilai; kosong = nilai master dipertahankan
+        "product_code": (data.get("product_code") or "", None),
+        "product_number": (_angka_bila_digit(data.get("product_number")), None),
     }
     for nama, coord in peta["fields"].items():
         nilai, fmt = nilai_field.get(nama, (None, None))
