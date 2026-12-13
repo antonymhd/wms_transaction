@@ -832,8 +832,8 @@ if rows_for_coa:
             n_tidak = len(indeks) - len(indeks_ok)
 
             def _lbl_sheet(x):
-                cm = f"  —  {x['customer_master']}" if x.get('customer_master') else ""
-                return f"{x['sheet'].strip()}{cm}"
+                desk = x.get('product_description') or x.get('customer_master') or ""
+                return f"{x['sheet'].strip()}  —  {desk}" if desk else x['sheet'].strip()
 
             # Urutan sheet: pilihan tersimpan dulu, lalu yang nama customer di master-nya mirip, lalu sisanya (A-Z)
             def _skor(x):
@@ -853,7 +853,7 @@ if rows_for_coa:
                     opsi_lbl = [_lbl_sheet(x) for x in indeks_ok]
                     sel_lbl = st.selectbox(
                         "2️⃣ Sheet / Format COA", opsi_lbl, index=0,
-                        help="Bisa diketik untuk mencari. Nama setelah tanda — adalah customer yang sudah tertulis di master.",
+                        help="Bisa diketik untuk mencari (nama sheet atau Product Description). Teks setelah tanda — adalah Product Description di master.",
                         key=f"sel_sheet_coa_{pn_coa}_{cust_up}_{file_pilih_nm}",
                     )
                     if n_tidak:
@@ -896,6 +896,22 @@ if rows_for_coa:
                             tgl_kirim_val = datetime.strptime(tgl_kirim_lbl, "%Y-%m-%d").date()
                         with c_i3:
                             note_coa = st.text_input("Note (opsional, untuk semua COA)", key=f"coa_note_{ks}")
+
+                        c_p1, c_p2 = st.columns(2)
+                        with c_p1:
+                            pcode_cetak = st.text_input(
+                                "Product Code", value=clean_str(isian_master.get("product_code")),
+                                key=f"coa_pcode_{ks}_{sheet_pilih['sheet']}",
+                            )
+                        with c_p2:
+                            pnum_master = clean_str(isian_master.get("product_number"))
+                            pnum_cetak = st.text_input(
+                                "Product Number", value=pnum_master,
+                                placeholder="Belum ada di master — ketik di sini",
+                                key=f"coa_pnum_{ks}_{sheet_pilih['sheet']}",
+                            )
+                        if not pnum_master:
+                            st.caption("⚠️ Product Number di sheet master ini masih kosong. Isi di atas; sebaiknya QC juga melengkapinya di file master.")
 
                         n_coa = len(grup_tanggal)
                         if n_coa > 1:
@@ -982,6 +998,8 @@ if rows_for_coa:
                                         "delivery_date": tgl_kirim_val,
                                         "production_date": rc["tgl"],
                                         "note": clean_str(note_coa),
+                                        "product_code": clean_str(pcode_cetak),
+                                        "product_number": clean_str(pnum_cetak),
                                         "tabel_shift": rc["tabel"],
                                     })
                                     # Render ke PDF (LibreOffice): ringan (~100 KB), tidak bisa diubah, rumus sudah terhitung
