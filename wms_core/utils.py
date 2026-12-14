@@ -192,20 +192,17 @@ def tebak_lot_shift_sebelumnya(lot_sekarang: str) -> str:
 
 
 def format_tag_campur_2_lot(lot_lama: str, qty_lama: int, lot_baru: str, qty_baru: int) -> str:
+    """Format STANDAR tag palet campur (dipakai semua aplikasi): [CAMPUR 2 LOT: LOT_LAMA=x + LOT_BARU=y]."""
     return (
         f"[CAMPUR 2 LOT: {clean_str(lot_lama)}={_safe_int_val(qty_lama)} "
-        f"| {clean_str(lot_baru)}={_safe_int_val(qty_baru)}]"
+        f"+ {clean_str(lot_baru)}={_safe_int_val(qty_baru)}]"
     )
 
 
-def parse_tag_campur_2_lot(catatan_str) -> list[tuple[str, int]]:
-    """Membaca rincian [(lot_lama, qty_lama), (lot_baru, qty_baru)] dari tag [CAMPUR 2 LOT: ...]."""
-    s = str(catatan_str or "")
-    m = TAG_CAMPUR_2_LOT_RE.search(s)
-    if not m:
-        return []
+def _parse_pasangan_lot_qty(isi_tag: str) -> list[tuple[str, int]]:
+    """Membaca 'LOT_A=x + LOT_B=y' (pemisah '+' standar maupun '|' format lama)."""
     hasil = []
-    for seg in m.group(1).split("|"):
+    for seg in re.split(r"\s*[|+]\s*", str(isi_tag or "")):
         seg = seg.strip()
         if "=" in seg:
             lot_part, qty_part = seg.rsplit("=", 1)
@@ -214,6 +211,54 @@ def parse_tag_campur_2_lot(catatan_str) -> list[tuple[str, int]]:
             if lot_clean:
                 hasil.append((lot_clean, qty_val))
     return hasil
+
+
+def parse_tag_campur_2_lot(catatan_str) -> list[tuple[str, int]]:
+    """Membaca rincian [(lot_lama, qty_lama), (lot_baru, qty_baru)] dari tag [CAMPUR 2 LOT: ...].
+    Menerima pemisah '+' (standar) maupun '|' (data lama hasil inbound sebelum standarisasi)."""
+    m = TAG_CAMPUR_2_LOT_RE.search(str(catatan_str or ""))
+    if not m:
+        return []
+    return _parse_pasangan_lot_qty(m.group(1))
+
+
+# ----------------------------------------------------------
+# PORSI LOT YANG BENAR-BENAR KELUAR (UNTUK LOG & COA)
+# ----------------------------------------------------------
+TAG_PORSI_LOT_RE = re.compile(r"\[PORSI\s*LOT\s*:\s*([^\]]+)\]", re.IGNORECASE)
+
+
+def format_tag_porsi_lot(pasangan: list) -> str:
+    """Tag log berisi porsi per lot yang benar-benar dikirim/dipindah: [PORSI LOT: A=5 + B=5]."""
+    isi = [(clean_str(l), _safe_int_val(q, 0)) for l, q in (pasangan or []) if clean_str(l)]
+    isi = [(l, q) for l, q in isi if q > 0]
+    if not isi:
+        return ""
+    return "[PORSI LOT: " + " + ".join(f"{l}={q}" for l, q in isi) + "]"
+
+
+def parse_tag_porsi_lot(teks) -> list[tuple[str, int]]:
+    m = TAG_PORSI_LOT_RE.search(str(teks or ""))
+    if not m:
+        return []
+    return _parse_pasangan_lot_qty(m.group(1))
+
+
+def hitung_porsi_ambil_campur(catatan_str, qty_ambil: int) -> dict:
+    """
+    Membagi qty yang diambil dari palet campur: LOT LAMA dihabiskan dulu (FIFO), sisanya LOT BARU.
+    Return: {"is_campur", "ambil": [(lot, qty)], "sisa": [(lot, qty)]}
+    """
+    komp = parse_tag_campur_2_lot(catatan_str)
+    if len(komp) < 2:
+        return {"is_campur": False, "ambil": [], "sisa": []}
+    (l_lama, q_lama), (l_baru, q_baru) = komp[0], komp[1]
+    sisa_ambil = max(0, _safe_int_val(qty_ambil, 0))
+    ambil_lama = min(q_lama, sisa_ambil)
+    ambil_baru = min(q_baru, sisa_ambil - ambil_lama)
+    ambil = [(l, q) for l, q in ((l_lama, ambil_lama), (l_baru, ambil_baru)) if q > 0]
+    sisa = [(l, q) for l, q in ((l_lama, q_lama - ambil_lama), (l_baru, q_baru - ambil_baru)) if q > 0]
+    return {"is_campur": True, "ambil": ambil, "sisa": sisa}
 
 
 def strip_tag_campur_2_lot(catatan_str) -> str:
