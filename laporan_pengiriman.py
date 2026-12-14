@@ -230,13 +230,31 @@ def parse_fifo_lot_key(lot_str: str) -> str:
     return "9999999"
 
 
+def _pasangan_lot_qty(isi: str) -> list:
+    """Membaca 'LOT_A=x + LOT_B=y' (pemisah '+' standar maupun '|' format lama)."""
+    hasil = []
+    for seg in re.split(r'\s*[|+]\s*', clean_str(isi)):
+        if "=" in seg:
+            lot_part, qty_part = seg.rsplit("=", 1)
+            lot_c = clean_str(lot_part)
+            if lot_c:
+                hasil.append((lot_c, safe_int(qty_part, 0)))
+    return hasil
+
+
+def parse_porsi_lot_log(teks: str) -> list:
+    """Porsi per lot yang BENAR-BENAR dimuat (tag `[PORSI LOT: A=5 + B=5]`, ditulis LTOut/LTOut2 sejak standarisasi)."""
+    m = re.search(r'\[PORSI\s*LOT\s*:\s*([^\]]+)\]', clean_str(teks), flags=re.IGNORECASE)
+    return _pasangan_lot_qty(m.group(1)) if m else []
+
+
 def parse_campur_dari_detail(detail_str: str) -> list:
-    """Mengekstrak komposisi 2 lot dari detail_sistem log mutasi."""
+    """Komposisi 2 lot dari log lama (isi palet di rak, BUKAN porsi yang dimuat)."""
     s = clean_str(detail_str)
     if not s:
         return []
     m1 = re.search(
-        r'Campur:\s*([^(\|]+?)\s*\((\d+)\s*(?:Dus|Sak|Box|Sac|Nictainer|Qty)\)\s*\+\s*([^(\|]+?)\s*\((\d+)\s*(?:Dus|Sak|Box|Sac|Nictainer|Qty)\)',
+        r'(?:Campur|Komposisi Rak):\s*([^(\|]+?)\s*\((\d+)\s*(?:Dus|Sak|Box|Sac|Nictainer|Qty)\)\s*\+\s*([^(\|]+?)\s*\((\d+)\s*(?:Dus|Sak|Box|Sac|Nictainer|Qty)\)',
         s,
         flags=re.IGNORECASE,
     )
@@ -245,16 +263,11 @@ def parse_campur_dari_detail(detail_str: str) -> list:
             (clean_str(m1.group(1)), safe_int(m1.group(2), 0)),
             (clean_str(m1.group(3)), safe_int(m1.group(4), 0)),
         ]
-    m2 = re.search(
-        r'\[CAMPUR 2 LOT:\s*([^=\]]+)=\s*(\d+)\s*\+\s*([^=\]]+)=\s*(\d+)\s*\]',
-        s,
-        flags=re.IGNORECASE,
-    )
+    m2 = re.search(r'\[CAMPUR\s*2\s*LOT\s*:\s*([^\]]+)\]', s, flags=re.IGNORECASE)
     if m2:
-        return [
-            (clean_str(m2.group(1)), safe_int(m2.group(2), 0)),
-            (clean_str(m2.group(3)), safe_int(m2.group(4), 0)),
-        ]
+        pasangan = _pasangan_lot_qty(m2.group(1))
+        if len(pasangan) >= 2:
+            return pasangan[:2]
     return []
 
 
@@ -422,6 +435,7 @@ def fetch_pengiriman_logs(tgl_mulai, tgl_selesai) -> list:
             'Pecahan (Dus/Sak)': m_pec,
             'Total Pcs': int(tot_pcs),
             'Detail Sistem': detail,
+            'Keterangan Log': clean_str(r.get('keterangan')),
             'Jenis Transaksi': clean_str(r.get('jenis_transaksi')),
         })
     return hasil
@@ -453,34 +467,44 @@ def assign_rit_pengiriman(df_logs: pd.DataFrame, gap_menit: int = 30) -> pd.Data
 def generate_coa_breakdown(rows_selected: list, df_master: pd.DataFrame) -> pd.DataFrame:
     """Memecah transaksi pengiriman terpilih menjadi tabel COA per (Shift, Production Lot)."""
     lot_qty_map = {}
+    lot_perkiraan = set()
 
     for r in rows_selected:
         pn = clean_str(r.get('Part Number')).upper()
         lot_raw = clean_str(r.get('Lot Number'))
-        detail_raw = clean_str(r.get('Detail Sistem'))
+        teks_log = f"{clean_str(r.get('Detail Sistem'))} | {clean_str(r.get('Keterangan Log'))}"
         tot_pcs_row = safe_int(r.get('Total Pcs'), 0)
 
         _, pcs_s = get_master_konversi(df_master, pn)
-        pairs_campur = parse_campur_dari_detail(detail_raw)
+        porsi_kirim = parse_porsi_lot_log(teks_log)
+        pairs_campur = parse_campur_dari_detail(teks_log)
+        lot_parts = [x.strip() for x in lot_raw.split("+") if x.strip()]
 
-        if len(pairs_campur) == 2 and pcs_s > 0:
+        if porsi_kirim and pcs_s > 0:
+            # (1) Log baru: porsi per lot yang benar-benar dimuat -> tepat
+            sisa_pcs = tot_pcs_row
+            for i_p, (l_p, q_p) in enumerate(porsi_kirim):
+                pcs_p = q_p * pcs_s if i_p < len(porsi_kirim) - 1 else max(0, sisa_pcs)
+                pcs_p = min(pcs_p, max(0, sisa_pcs))
+                lot_qty_map[l_p] = lot_qty_map.get(l_p, 0) + pcs_p
+                sisa_pcs -= pcs_p
+
+        elif len(pairs_campur) == 2 and pcs_s > 0:
+            # (2) Log lama berisi komposisi palet di rak: lot lama dihabiskan dulu (FIFO)
             (l1, q_dus1), (l2, q_dus2) = pairs_campur
-            pcs_1 = q_dus1 * pcs_s
-            pcs_2 = q_dus2 * pcs_s
-
-            sisa_pcs_utuh = max(0, tot_pcs_row - (pcs_1 + pcs_2))
-            if sisa_pcs_utuh > 0:
-                pcs_1 += sisa_pcs_utuh
-
+            pcs_1 = min(tot_pcs_row, q_dus1 * pcs_s)
+            pcs_2 = max(0, tot_pcs_row - pcs_1)
             lot_qty_map[l1] = lot_qty_map.get(l1, 0) + pcs_1
-            lot_qty_map[l2] = lot_qty_map.get(l2, 0) + pcs_2
+            if pcs_2 > 0:
+                lot_qty_map[l2] = lot_qty_map.get(l2, 0) + pcs_2
 
-        elif "+" in lot_raw and len([x.strip() for x in lot_raw.split("+") if x.strip()]) == 2:
-            parts = [x.strip() for x in lot_raw.split("+") if x.strip()]
+        elif len(lot_parts) == 2:
+            # (3) Komposisi tidak tercatat di log -> perkiraan 50:50, wajib dicek QC
             half_1 = tot_pcs_row // 2
             half_2 = tot_pcs_row - half_1
-            lot_qty_map[parts[0]] = lot_qty_map.get(parts[0], 0) + half_1
-            lot_qty_map[parts[1]] = lot_qty_map.get(parts[1], 0) + half_2
+            lot_qty_map[lot_parts[0]] = lot_qty_map.get(lot_parts[0], 0) + half_1
+            lot_qty_map[lot_parts[1]] = lot_qty_map.get(lot_parts[1], 0) + half_2
+            lot_perkiraan.update(lot_parts)
 
         else:
             lot_clean = lot_raw if lot_raw else "-"
@@ -499,7 +523,9 @@ def generate_coa_breakdown(rows_selected: list, df_master: pd.DataFrame) -> pd.D
             'Water Content %': ""
         })
 
-    return pd.DataFrame(coa_records)
+    df_hasil = pd.DataFrame(coa_records)
+    df_hasil.attrs['lot_perkiraan'] = sorted(lot_perkiraan)
+    return df_hasil
 
 
 # ==========================================================
@@ -716,6 +742,15 @@ if rows_for_coa:
                 ['Tanggal Kirim', 'Jam Outbound', 'Rit', 'Sumber', 'Lokasi Asal', 'Lot Number', 'Pallet Utuh', 'Pecahan (Dus/Sak)', 'Total Pcs', 'Detail Sistem']
             ]
             st.dataframe(df_src_audit, hide_index=True, use_container_width=True)
+
+    lot_perkiraan_coa = df_coa.attrs.get('lot_perkiraan') or []
+    if lot_perkiraan_coa:
+        st.warning(
+            "⚠️ **Qty per lot palet campur berikut masih PERKIRAAN (dibagi rata 50:50):** "
+            + ", ".join(f"`{l}`" for l in lot_perkiraan_coa)
+            + ". Pengiriman ini tercatat sebelum standarisasi palet campur, sehingga komposisi yang dimuat "
+            "tidak tersimpan di log. Mohon QC mencocokkan qty per lot dengan fisik/surat jalan sebelum mencetak COA."
+        )
 
     # ======================================================
     # 6. CETAK COA RESMI (FORMAT MASTER EXCEL QC)
