@@ -11,12 +11,14 @@ from supabase import Client, create_client
 # ==========================================================
 # 1. KONFIGURASI HALAMAN, CSS MOBILE-FIRST & SESSION STATE
 # ==========================================================
-st.set_page_config(
-    page_title="RQC — Release & Approval QC",
-    page_icon="🛡️",
-    layout="wide",
-    initial_sidebar_state="collapsed"
-)
+if not st.session_state.get("_qc_app_shell"):
+    # Dibuka mandiri. Bila lewat Aplikasi QC (qc_app.py), konfigurasi halaman diatur oleh qc_app.py.
+    st.set_page_config(
+        page_title="RQC — Release & Approval QC",
+        page_icon="🛡️",
+        layout="wide",
+        initial_sidebar_state="collapsed"
+    )
 
 DEFAULT_SESSION_STATE = {
     'rqc_authenticated': False,
@@ -483,7 +485,12 @@ def format_qty_ringkas(palet: int, pecahan: int, satuan: str, pcs: int = 0) -> s
 # 4. ADAPTER DATABASE SUPABASE (READ, WRITE, JADWAL & LOG)
 # ==========================================================
 def clear_rqc_caches():
-    st.cache_data.clear()
+    # Hanya cache milik RQC (agar cache file master COA di menu Laporan & COA tidak ikut terhapus)
+    for fn_c in (load_all_rak_ag, load_jadwal_aktif, load_sisipan_menunggu_qc):
+        try:
+            fn_c.clear()
+        except Exception:
+            pass
 
 
 def db_row_to_app_dict(row: dict) -> dict:
@@ -783,6 +790,96 @@ def catat_log_mutasi(
 # ==========================================================
 # 5. ENGINE STRICT FIFO & DIAGRAM VENN
 # ==========================================================
+# ==========================================================
+# SISIPAN HASIL PRODUKSI (APPROVAL QC SUSULAN)
+# ==========================================================
+TBL_SISIPAN_PRODUKSI = "wms_sisipan_produksi"
+
+
+@st.cache_data(ttl=15)
+def load_sisipan_menunggu_qc() -> tuple:
+    """Return (list_baris, pesan_error). Tabel belum dibuat -> list kosong + pesan."""
+    try:
+        res = (
+            supabase.table(TBL_SISIPAN_PRODUKSI)
+            .select("*")
+            .eq("status", "MENUNGGU_QC")
+            .order("created_at", desc=False)
+            .limit(500)
+            .execute()
+        )
+        return (res.data or []), ""
+    except Exception as e_sp:
+        return [], str(e_sp)
+
+
+def approve_sisipan_produksi(rows: list, pic_stamp: str) -> int:
+    """Approval QC susulan untuk sisipan hasil produksi (barang sudah dimuat). Return jumlah baris di-approve."""
+    now_iso = datetime.now(timezone.utc).isoformat()
+    n_ok = 0
+    for r in rows:
+        s_id = r.get("id")
+        if s_id is None:
+            continue
+        res_u = (
+            supabase.table(TBL_SISIPAN_PRODUKSI)
+            .update({"status": "APPROVED", "approved_by": clean_str(pic_stamp), "approved_at": now_iso})
+            .eq("id", s_id)
+            .eq("status", "MENUNGGU_QC")
+            .execute()
+        )
+        if not res_u.data:
+            continue
+        n_ok += 1
+        jam_muat = clean_str(r.get("created_at"))
+        try:
+            jam_muat = (datetime.fromisoformat(jam_muat.replace("Z", "+00:00")) + timedelta(hours=7)).strftime("%d-%m-%Y %H:%M WIB")
+        except Exception:
+            jam_muat = jam_muat[:16]
+        catat_log_mutasi(
+            "APPROVAL QC SUSULAN (PRODUKSI LANGSUNG)", "PRODUKSI", "0",
+            clean_str(r.get("nama_produk")), clean_str(r.get("part_number")), clean_str(r.get("lot_number")),
+            safe_int(r.get("qty_pallet")), safe_int(r.get("qty_pecahan")), 0,
+            keterangan=(
+                f"Approve susulan Lot {clean_str(r.get('lot_number'))} untuk {clean_str(r.get('target_penerima'))} "
+                f"({clean_str(r.get('jadwal_kirim'))})"
+            ),
+            tujuan_kategori=f"APPROVE QC SUSULAN: {clean_str(r.get('target_penerima'))}",
+            detail_sistem=f"[SISIPAN PRODUKSI: S{s_id}] | Jam muat: {jam_muat} | Operator muat: {clean_str(r.get('operator'))}",
+            total_pcs=safe_int(r.get("total_pcs")),
+            operator_name=pic_stamp,
+        )
+    return n_ok
+
+
+def tampilkan_tautan_cetak_coa(key_suffix: str = ""):
+    """Tombol ke menu Laporan & COA (hanya aktif bila RQC dibuka lewat Aplikasi QC / qc_app.py)."""
+    if st.session_state.get("_qc_app_shell") and hasattr(st, "page_link"):
+        st.page_link("laporan_pengiriman.py", label="📄 Cetak COA (Laporan & COA)", use_container_width=True)
+
+
+# Aturan sisi ambil (selaras wms_core): lorong 1 item -> DEPAN (FIFO); lorong campur -> sisi penghalang tersedikit
+def tentukan_sisi_ambil(pallet_lorong: list, pallet_grup: list) -> dict:
+    lorong = [(safe_int(p, 0), clean_str(pn).upper()) for p, pn in (pallet_lorong or []) if clean_str(pn)]
+    grup = sorted(safe_int(p, 0) for p in (pallet_grup or []))
+    if not grup:
+        return {"sisi": "DEPAN", "terhalang": 0, "lorong_campur": False, "label": "DEPAN (Siap Ambil)"}
+    set_grup = set(grup)
+    min_g, max_g = grup[0], grup[-1]
+    lorong_campur = len({pn for _, pn in lorong}) >= 2
+    blok_depan = sum(1 for p, _ in lorong if p < min_g and p not in set_grup)
+    blok_belakang = sum(1 for p, _ in lorong if p > max_g and p not in set_grup)
+    if lorong_campur and blok_belakang < blok_depan:
+        sisi, terhalang = "BELAKANG", blok_belakang
+    else:
+        sisi, terhalang = "DEPAN", blok_depan
+    if sisi == "DEPAN":
+        label = "DEPAN (Siap Ambil)" if terhalang == 0 else f"DEPAN — Terhalang {terhalang} Plt"
+    else:
+        label = "BELAKANG (Lorong Campur)" if terhalang == 0 else f"BELAKANG — Terhalang {terhalang} Plt (Lorong Campur)"
+    return {"sisi": sisi, "terhalang": terhalang, "lorong_campur": lorong_campur, "label": label}
+
+
 def agregasi_stok_bebas_per_lot(df_rak: pd.DataFrame, pn: str) -> list:
     """Mengelompokkan semua stok bebas di Kolom A-G per Lot Number secara Strict FIFO."""
     pn_clean = clean_str(pn).upper()
@@ -798,11 +895,10 @@ def agregasi_stok_bebas_per_lot(df_rak: pd.DataFrame, pn: str) -> list:
     if sub.empty:
         return []
 
-    max_plt_rak_map = (
-        df_rak.groupby(['Kolom', 'Baris'])['Pallet Ke']
-        .max()
-        .to_dict()
-    )
+    lorong_map = {
+        key: list(zip(g_l['Pallet Ke'].tolist(), g_l['Part Number'].tolist()))
+        for key, g_l in df_rak[df_rak['Part Number'] != ""].groupby(['Kolom', 'Baris'])
+    }
 
     isi_p, pcs_s = get_master_konversi(pn_clean)
     sat_lbl = get_satuan_kemasan(pn_clean)
@@ -837,9 +933,8 @@ def agregasi_stok_bebas_per_lot(df_rak: pd.DataFrame, pn: str) -> list:
 
             pallets = sorted(grp_loc['Pallet Ke'].tolist())
             plt_range = f"{pallets[0]}–{pallets[-1]}" if len(pallets) > 1 else str(pallets[0])
-            max_grp_plt = max(pallets)
-            max_rak_plt = safe_int(max_plt_rak_map.get((kol, bar), max_grp_plt), max_grp_plt)
-            terhalang = max(0, max_rak_plt - max_grp_plt)
+            info_sisi = tentukan_sisi_ambil(lorong_map.get((kol, bar), []), pallets)
+            terhalang = int(info_sisi['terhalang'])
             min_terhalang = min(min_terhalang, terhalang)
 
             qty_parts = []
@@ -849,7 +944,7 @@ def agregasi_stok_bebas_per_lot(df_rak: pd.DataFrame, pn: str) -> list:
                 qty_parts.append(f"{p_loc} {sat_lbl}")
             if e_loc > 0:
                 qty_parts.append(f"{e_loc} pcs")
-            akses_tag = "Depan" if terhalang == 0 else f"Terhalang {terhalang} Plt"
+            akses_tag = info_sisi['label']
             lokasi_badges.append(f"{kol}-{int(bar)} (Plt {plt_range}: {' + '.join(qty_parts)} | {akses_tag})")
 
         if tot_u == 0 and tot_p == 0 and tot_e == 0:
@@ -887,7 +982,7 @@ def agregasi_stok_bebas_per_lot(df_rak: pd.DataFrame, pn: str) -> list:
             "Tgl Prod": tgl_str,
             "Tgl_Sort": tgl_dt,
             "Min_Terhalang": int(min_terhalang),
-            "Akses Lorong": "✅ Paling Depan" if min_terhalang == 0 else f"⚠️ Terhalang {min_terhalang} Plt",
+            "Akses Lorong": "✅ Siap Ambil" if min_terhalang == 0 else f"⚠️ Terhalang {min_terhalang} Plt",
             "Stok Palet": int(tot_u),
             "Stok Pecahan": int(tot_p),
             "Stok Eceran": int(tot_e),
@@ -1061,6 +1156,7 @@ def terapkan_aksi_venn_lot(
     df_jadwal_semua: pd.DataFrame,
     all_lot_fifo: list,
     lot_pool_map: dict,
+    cadangan: bool = False,
 ):
     lot_name = lot_obj["Lot Number"]
     target_set = set(target_customers)
@@ -1093,6 +1189,7 @@ def terapkan_aksi_venn_lot(
                 "total_pcs": lot_obj["Total Pcs"],
                 "pic": pic_stamp,
                 "waktu": now_str,
+                "cadangan": bool(cadangan),
             })
         elif aksi == "SKIP":
             skip_list.append({
@@ -1126,7 +1223,7 @@ def terapkan_aksi_venn_lot(
     cust_joined = ", ".join(target_customers)
     if aksi == "APPROVE":
         jenis_log = "APPROVAL QC (LOT)"
-        ket_log = f"Approve Lot {lot_name} untuk [{cust_joined}] ({jk})"
+        ket_log = f"Approve Lot {lot_name}{' sebagai LOT CADANGAN' if cadangan else ''} untuk [{cust_joined}] ({jk})"
         det_log = f"Lokasi: {lot_obj['Lokasi Detail']}"
     elif aksi == "SKIP":
         jenis_log = "SKIP LOT QC"
@@ -1288,6 +1385,59 @@ elif st.session_state['action_status'] == 'UNDONE':
         if st.button("Tutup", use_container_width=True, key="btn_rqc_close_undone"):
             st.session_state['action_status'] = None
             st.rerun()
+
+# ==========================================================
+# 7B. ANTREAN APPROVAL QC SUSULAN — SISIPAN HASIL PRODUKSI
+# ==========================================================
+sisipan_menunggu, err_sisipan_tbl = load_sisipan_menunggu_qc()
+if sisipan_menunggu:
+    with st.container(border=True):
+        st.markdown(
+            f"**🏭 Sisipan Hasil Produksi Menunggu QC** "
+            f"<span class='rqc-badge bg-yellow'>⏳ {len(sisipan_menunggu)} lot</span>",
+            unsafe_allow_html=True,
+        )
+        st.caption(
+            "Barang fresh yang sudah dimuat operator untuk menutup kekurangan jadwal. "
+            "COA lot ini terkunci sampai di-approve."
+        )
+        for r_sp in sisipan_menunggu:
+            jam_sp = clean_str(r_sp.get("created_at"))
+            try:
+                jam_sp = (
+                    datetime.fromisoformat(jam_sp.replace("Z", "+00:00")) + timedelta(hours=7)
+                ).strftime("%d-%m-%Y %H:%M")
+            except Exception:
+                jam_sp = jam_sp[:16]
+            sat_sp = clean_str(r_sp.get("satuan")) or "dus"
+            c_sp_a, c_sp_b = st.columns([3, 1])
+            with c_sp_a:
+                st.markdown(
+                    f"**{clean_str(r_sp.get('nama_produk'))}** `{clean_str(r_sp.get('part_number'))}` — "
+                    f"Lot **`{clean_str(r_sp.get('lot_number'))}`** • "
+                    f"**{safe_int(r_sp.get('qty_pallet'))}P {safe_int(r_sp.get('qty_pecahan'))} {sat_sp}** "
+                    f"({safe_int(r_sp.get('total_pcs')):,} pcs)  \n"
+                    f"🏢 {clean_str(r_sp.get('target_penerima'))} • 📅 {clean_str(r_sp.get('jadwal_kirim'))} • "
+                    f"🚚 dimuat {jam_sp} oleh {clean_str(r_sp.get('operator'))}"
+                )
+            with c_sp_b:
+                if st.button("✅ Approve", key=f"btn_app_sp_{r_sp.get('id')}", use_container_width=True):
+                    n_app = approve_sisipan_produksi([r_sp], pic_audit_stamp)
+                    load_sisipan_menunggu_qc.clear()
+                    st.toast(f"Lot {clean_str(r_sp.get('lot_number'))} di-approve (susulan).", icon="✅")
+                    st.rerun()
+        if len(sisipan_menunggu) > 1:
+            if st.button(
+                f"✅ Approve Semua ({len(sisipan_menunggu)} lot)",
+                type="primary",
+                use_container_width=True,
+                key="btn_app_sp_all",
+            ):
+                n_app = approve_sisipan_produksi(sisipan_menunggu, pic_audit_stamp)
+                load_sisipan_menunggu_qc.clear()
+                st.toast(f"{n_app} lot sisipan produksi di-approve (susulan).", icon="✅")
+                st.rerun()
+        tampilkan_tautan_cetak_coa("sisipan")
 
 # ==========================================================
 # 8. MUAT DATA JADWAL & STOK RAK (DISARING SESUAI PIC)
@@ -1548,6 +1698,76 @@ else:
         st.markdown("".join(cust_cards_html), unsafe_allow_html=True)
 
     # ----------------------------------------------------------
+    # 🛟 LOT CADANGAN (1 LOT PER ITEM PER JADWAL)
+    # ----------------------------------------------------------
+    lots_cadangan_ada = []
+    for crow_c in customer_rows:
+        for ent_c in parse_json_list(crow_c.get("approved_lots")):
+            if ent_c.get("cadangan") and clean_str(ent_c.get("lot_number")) not in lots_cadangan_ada:
+                lots_cadangan_ada.append(clean_str(ent_c.get("lot_number")))
+    semua_customer_cukup = bool(cust_cov_map) and all(cv["is_approved_enough"] for cv in cust_cov_map.values())
+
+    if semua_customer_cukup:
+        with st.container(border=True):
+            st.markdown("**🛟 Lot Cadangan** — antisipasi selisih fisik / data tidak akurat saat muat")
+            if lots_cadangan_ada:
+                st.success(f"Lot cadangan sudah disiapkan: **{', '.join(lots_cadangan_ada)}**")
+            else:
+                lot_terapprove = set()
+                for cv in cust_cov_map.values():
+                    lot_terapprove.update(cv["approved_lot_names"])
+                kandidat_cadangan = next(
+                    (
+                        lo for lo in all_lot_fifo
+                        if lo["Lot Number"] not in lot_terapprove
+                        and not all(lo["Lot Number"] in cust_cov_map[tp]["skipped_lot_names"] for tp in all_customer_names)
+                    ),
+                    None,
+                )
+                if kandidat_cadangan is None:
+                    st.caption("Tidak ada lot lain di rak yang bisa dijadikan cadangan.")
+                else:
+                    st.markdown(
+                        f"Saran (urutan FIFO berikutnya): Lot **`{kandidat_cadangan['Lot Number']}`** — "
+                        f"{format_qty_ringkas(kandidat_cadangan['Stok Palet'], kandidat_cadangan['Stok Pecahan'], sat_item, kandidat_cadangan['Total Pcs'])} "
+                        f"• Prod {kandidat_cadangan['Tgl Prod']}  \n📍 {kandidat_cadangan['Lokasi Detail']}"
+                    )
+                    st.caption("Lot cadangan hanya dipakai operator bila lot utama kurang / tidak sesuai fisik, dan pemakaiannya tercatat.")
+                    if st.button(
+                        f"🛟 Approve Lot {kandidat_cadangan['Lot Number']} sebagai Cadangan",
+                        use_container_width=True,
+                        key=f"btn_cadangan_{sel_jk}_{sel_pn}_{kandidat_cadangan['Lot Number']}",
+                    ):
+                        with st.spinner("Menyimpan lot cadangan..."):
+                            try:
+                                snap_r, snap_j = terapkan_aksi_venn_lot(
+                                    jk=sel_jk,
+                                    pn=sel_pn,
+                                    nm_produk=nm_item,
+                                    lot_obj=kandidat_cadangan,
+                                    customer_rows=customer_rows,
+                                    aksi="APPROVE",
+                                    target_customers=all_customer_names,
+                                    alasan_skip="",
+                                    pic_stamp=pic_audit_stamp,
+                                    df_jadwal_semua=df_jadwal_all,
+                                    all_lot_fifo=all_lot_fifo,
+                                    lot_pool_map=lot_pool_map,
+                                    cadangan=True,
+                                )
+                                clear_rqc_caches()
+                                st.session_state.update({
+                                    'undo_rak_dict': snap_r,
+                                    'undo_jadwal_rows': snap_j,
+                                    'action_msg': f"Lot '{kandidat_cadangan['Lot Number']}' disiapkan sebagai LOT CADANGAN.",
+                                    'action_status': 'DONE',
+                                })
+                                st.rerun()
+                            except Exception as e_cad:
+                                st.error(f"❌ Gagal menyimpan lot cadangan: {e_cad}")
+            tampilkan_tautan_cetak_coa("cadangan")
+
+    # ----------------------------------------------------------
     # BAGIAN B: SEMUA LOT BEBAS DI RAK (URUTAN STRICT FIFO)
     # ----------------------------------------------------------
     free_total_p = sum(x["Stok Palet"] for x in all_lot_fifo)
@@ -1589,6 +1809,8 @@ else:
             if lot_obj.get("Is Campur")
             else ""
         )
+        if lt_name in lots_cadangan_ada:
+            campur_badge_html += " <span class='rqc-badge bg-yellow'>🛟 Cadangan</span>"
 
         with st.container(border=True):
             st.markdown(
