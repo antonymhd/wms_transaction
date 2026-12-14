@@ -611,3 +611,46 @@ def kirim_notif_telegram(pesan_html: str) -> bool:
     except Exception as e:
         st.toast(f"⚠️ Gagal kirim Telegram: {e}", icon="⚠️")
         return False
+
+
+# ----------------------------------------------------------
+# ATURAN SISI AMBIL OUTBOUND (TRANSISI FIFO)
+# ----------------------------------------------------------
+# Pallet Ke 1 = DEPAN (pintu keluar, lot terlama), Pallet Ke N = BELAKANG (pintu masuk).
+# - Lorong 1 jenis item  : WAJIB diambil dari DEPAN (FIFO).
+# - Lorong campur (>=2 jenis item / Part Number): ditoleransi diambil dari sisi yang
+#   penghalangnya paling sedikit, termasuk BELAKANG (LIFO), selama masa transisi
+#   menuju 1 lorong = 1 jenis item. Jika sama banyak, DEPAN didahulukan.
+def tentukan_sisi_ambil(pallet_lorong: list, pallet_grup: list) -> dict:
+    """
+    pallet_lorong : [(pallet_ke, part_number), ...] seluruh slot terisi di 1 lorong (Kolom-Baris)
+    pallet_grup   : [pallet_ke, ...] slot milik item/lot yang akan diambil
+    Return: {"sisi", "terhalang", "lorong_campur", "label"}
+    """
+    lorong = [(_safe_int_val(p, 0), clean_str(pn).upper()) for p, pn in (pallet_lorong or []) if clean_str(pn)]
+    grup = sorted(_safe_int_val(p, 0) for p in (pallet_grup or []))
+    if not grup:
+        return {"sisi": "DEPAN", "terhalang": 0, "lorong_campur": False, "label": "DEPAN (Siap Ambil)"}
+    set_grup = set(grup)
+    min_g, max_g = grup[0], grup[-1]
+    lorong_campur = len({pn for _, pn in lorong}) >= 2
+    blok_depan = sum(1 for p, _ in lorong if p < min_g and p not in set_grup)
+    blok_belakang = sum(1 for p, _ in lorong if p > max_g and p not in set_grup)
+
+    if lorong_campur and blok_belakang < blok_depan:
+        sisi, terhalang = "BELAKANG", blok_belakang
+    else:
+        sisi, terhalang = "DEPAN", blok_depan
+
+    if sisi == "DEPAN":
+        label = "DEPAN (Siap Ambil)" if terhalang == 0 else f"DEPAN — Terhalang {terhalang} Plt"
+        if lorong_campur and terhalang > 0:
+            label += " (Lorong Campur)"
+    else:
+        label = "BELAKANG (Lorong Campur)" if terhalang == 0 else f"BELAKANG — Terhalang {terhalang} Plt (Lorong Campur)"
+    return {"sisi": sisi, "terhalang": terhalang, "lorong_campur": lorong_campur, "label": label}
+
+
+def sisi_dari_akses(akses_str) -> str:
+    """Membaca sisi ambil dari label AksesPintu / teks log ('BELAKANG' -> BELAKANG, selain itu DEPAN)."""
+    return "BELAKANG" if "BELAKANG" in clean_str(akses_str).upper() else "DEPAN"
