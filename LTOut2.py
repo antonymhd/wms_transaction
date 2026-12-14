@@ -883,7 +883,11 @@ def scan_stok_approved_untuk_outbound(
     if df_ag.empty:
         return pd.DataFrame()
 
-    max_plt_map = df_ag.groupby(["Kolom", "Baris"])["Pallet Ke"].max().to_dict()
+    # Peta isi tiap lorong (Kolom-Baris): dipakai untuk aturan sisi ambil (lorong 1 item = DEPAN/FIFO)
+    lorong_map = {
+        key: list(zip(g_l["Pallet Ke"].tolist(), g_l["Part Number"].tolist()))
+        for key, g_l in df_ag.groupby(["Kolom", "Baris"])
+    }
 
     jk_c = core.clean_str(jk_target)
     cust_c = core.clean_str(cust_target)
@@ -955,10 +959,9 @@ def scan_stok_approved_untuk_outbound(
             pic_qc = wl_map[pn]["lot_pic_map"][lot_clean]
 
         pallets = sorted(grp["Pallet Ke"].tolist())
-        max_grp_plt = max(pallets)
-        max_rak_plt = safe_int(max_plt_map.get((kol, bar), max_grp_plt), max_grp_plt)
-        terhalang = max(0, max_rak_plt - max_grp_plt)
-        akses_str = "DEPAN (Siap Ambil)" if terhalang == 0 else f"Terhalang {terhalang} Plt"
+        info_sisi = core.tentukan_sisi_ambil(lorong_map.get((kol, bar), []), pallets)
+        terhalang = int(info_sisi["terhalang"])
+        akses_str = info_sisi["label"]
 
         nama_prod = core.clean_str(grp["Nama Produk"].iloc[0]) or pn
         tgl_sort = parse_lot_date_fifo(lot_clean)
@@ -979,6 +982,8 @@ def scan_stok_approved_untuk_outbound(
             "Eceran": int(e_val),
             "Terhalang": int(terhalang),
             "AksesPintu": akses_str,
+            "Sisi_Ambil": info_sisi["sisi"],
+            "Lorong_Campur": bool(info_sisi["lorong_campur"]),
             "Approval_QC_Raw": app_qc or f"RELEASED QC ({pic_qc})",
             "QC_PIC": pic_qc,
             "QC_Catatan": syarat_qc,
@@ -1122,7 +1127,8 @@ def keluarkan_stok_dari_baris(
     drop_d: int,
     unit_per_palet: int,
     label_konteks: str = "Outbound",
-    porsi_out: dict = None
+    porsi_out: dict = None,
+    sisi_ambil: str = "DEPAN"
 ) -> list:
     """
     Mengeluarkan stok dari 1 baris rak. Jika `porsi_out` (dict) diberikan, porsi per lot yang
@@ -1180,8 +1186,10 @@ def keluarkan_stok_dari_baris(
         elif p_val > 0:
             pecahan_candidates.append((safe_float(slot.get("Pallet Ke"), 0.0), idx_r, p_val))
 
-    utuh_candidates.sort(key=lambda x: x[0], reverse=True)
-    pecahan_candidates.sort(key=lambda x: x[0], reverse=True)
+    # DEPAN = Pallet Ke terkecil dulu (FIFO); BELAKANG = Pallet Ke terbesar dulu (lorong campur, transisi)
+    dari_belakang = core.clean_str(sisi_ambil).upper() == "BELAKANG"
+    utuh_candidates.sort(key=lambda x: x[0], reverse=dari_belakang)
+    pecahan_candidates.sort(key=lambda x: x[0], reverse=dari_belakang)
 
     if len(utuh_candidates) < drop_p:
         raise ValueError(
@@ -1438,12 +1446,14 @@ def eksekusi_outbound_keluar_supabase(
             drop_d=turun_d,
             unit_per_palet=unit_per_palet,
             label_konteks="Outbound Pengiriman",
-            porsi_out=porsi_item
+            porsi_out=porsi_item,
+            sisi_ambil=core.sisi_dari_akses(item.get("AksesPintu", ""))
         )
 
         working_kolom[kol] = lain_records + baris_records
         baris_terdampak_per_kolom[kol].add(bar)
         item_rk = copy.deepcopy(item)
+        item_rk["Sisi_Ambil"] = core.sisi_dari_akses(item.get("AksesPintu", ""))
         # Porsi per lot yang benar-benar dimuat (hanya bila menyentuh palet campur) -> dasar COA
         item_rk["Porsi_Lot"] = (
             sorted(porsi_item.get("lot", {}).items(), key=lambda kv: parse_lot_date_fifo(kv[0]))
@@ -2373,11 +2383,15 @@ elif st.session_state.slide == 2:
             with st.container(border=True):
                 c_top1, c_top2 = st.columns([3.2, 1.3])
                 with c_top1:
-                    akses_badge = (
-                        "<span style='color:#10B981;font-weight:bold;'>🟢 DEPAN</span>"
-                        if "DEPAN" in akses_str
-                        else f"<span style='color:#F59E0B;font-weight:bold;'>🟡 {core.escape_html(akses_str)}</span>"
-                    )
+                    if "Siap Ambil" in akses_str:
+                        akses_badge = "<span style='color:#10B981;font-weight:bold;'>🟢 AMBIL DARI DEPAN</span>"
+                    elif akses_str.startswith("BELAKANG") and "Terhalang" not in akses_str:
+                        akses_badge = (
+                            "<span style='color:#7C3AED;font-weight:bold;'>🟣 AMBIL DARI BELAKANG</span>"
+                            " <span style='font-size:11px;opacity:0.8;'>(lorong campur — toleransi transisi)</span>"
+                        )
+                    else:
+                        akses_badge = f"<span style='color:#F59E0B;font-weight:bold;'>🟡 {core.escape_html(akses_str)}</span>"
                     pec_prio_tag = (
                         " <span style='background:#0284C7;color:white;padding:2px 6px;border-radius:4px;font-size:11px;'>PRIORITAS PECAHAN</span>"
                         if (max_d > 0 and not is_backup_lot)
@@ -2885,6 +2899,8 @@ elif st.session_state.slide == 2:
                                 ket_lg += f" ({cat_akt_it})"
 
                             detail_sys = f"Jadwal {jk_aktif} | Fisik: {'AKTUAL' if is_akt_it else 'TIDAK AKTUAL'}"
+                            sisi_it = re_it.get('Sisi_Ambil') or core.sisi_dari_akses(re_it.get('AksesPintu', ''))
+                            detail_sys += f" | Sisi Ambil: {sisi_it}" + (" (Lorong Campur)" if sisi_it == "BELAKANG" else "")
                             if tag_porsi_it:
                                 detail_sys += f" | {tag_porsi_it}"
 
