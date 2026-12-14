@@ -52,6 +52,7 @@ DEFAULT_STATE = {
     'pilih_catatan_rak': None,
     'pilih_campur_detail': None,
     'pilih_campur_pairs': None,
+    'pilih_akses': None,
     'max_pallet': None,
     'max_dus': None,
     'max_eceran': None,
@@ -75,7 +76,7 @@ for key, def_val in DEFAULT_STATE.items():
 
 RESET_KEYS_ALL = [
     'pilih_kolom', 'pilih_baris', 'kategori', 'gramasi', 'item', 'pilih_part',
-    'pilih_lot', 'pilih_catatan_rak', 'pilih_campur_detail', 'pilih_campur_pairs',
+    'pilih_lot', 'pilih_catatan_rak', 'pilih_campur_detail', 'pilih_campur_pairs', 'pilih_akses',
     'max_pallet', 'max_dus', 'max_eceran',
     'mode_transaksi', 'in_cart', 'in_jenis_inbound', 'in_lot', 'in_qty_p',
     'in_qty_c', 'in_tipe_c', 'in_sisi_masuk', 'in_rak_skip', 'alokasi_terpilih',
@@ -388,6 +389,7 @@ def proses_outbound_langsung_supabase(
     catatan_rak_lama: str,
     satuan: str = "Dus",
     qty_unit_diambil: int = 0,
+    info_out: dict = None,
 ) -> dict:
     """Memotong stok langsung pada rak asal (A-G) untuk arus KELUAR tanpa melalui Staging S-1."""
     sb = get_sb_client()
@@ -421,7 +423,21 @@ def proses_outbound_langsung_supabase(
     if not matching_slots:
         raise ValueError(f"Stok {nama_item} (Lot {lot_clean}) tidak lagi ditemukan di Rak {k_asal}-{b_asal}.")
 
-    matching_sorted = sorted(matching_slots, key=lambda x: safe_float(x.get("Pallet Ke"), 0.0), reverse=True)
+    # Aturan sisi ambil (wms_core): lorong 1 jenis item -> DEPAN (FIFO);
+    # lorong campur -> sisi dengan penghalang paling sedikit (BELAKANG ditoleransi selama transisi)
+    info_sisi = core.tentukan_sisi_ambil(
+        [(d.get("Pallet Ke"), d.get("Part Number")) for d in baris_records],
+        [d.get("Pallet Ke") for d in matching_slots],
+    )
+    if info_out is not None:
+        info_out.update(info_sisi)
+    dari_belakang = info_sisi["sisi"] == "BELAKANG"
+    # Urutan slot yang DIKELUARKAN lebih dulu: dari sisi ambil
+    matching_sorted = sorted(
+        matching_slots,
+        key=lambda x: safe_float(x.get("Pallet Ke"), 0.0),
+        reverse=dari_belakang,
+    )
     slot_pecahan_sisa = 1 if (sisa_d > 0 or sisa_ec > 0) else 0
     total_slot_sisa = int(sisa_p) + slot_pecahan_sisa
 
@@ -440,7 +456,11 @@ def proses_outbound_langsung_supabase(
         remaining_matching = [
             x for x in matching_sorted if safe_float(x.get("Pallet Ke"), 0.0) not in pallets_to_remove
         ]
-        max_sisa_pallet_ke = max((safe_float(x.get("Pallet Ke"), 0.0) for x in remaining_matching), default=None)
+        # Slot sisa yang menjadi pecahan = slot sisa terdekat dengan sisi ambil
+        if dari_belakang:
+            max_sisa_pallet_ke = max((safe_float(x.get("Pallet Ke"), 0.0) for x in remaining_matching), default=None)
+        else:
+            max_sisa_pallet_ke = min((safe_float(x.get("Pallet Ke"), 0.0) for x in remaining_matching), default=None)
 
         for slot in sorted(baris_records, key=lambda x: safe_float(x.get("Pallet Ke"), 0.0)):
             if id(slot) in target_ids:
@@ -770,6 +790,10 @@ elif st.session_state.slide == 2:
                 )
                 catatan_display = ", ".join(sorted(cat_clean_set))
                 min_pos = grp['Pallet_Ke_Num'].min()
+                info_sisi_grp = core.tentukan_sisi_ambil(
+                    list(zip(df_rak['Pallet_Ke_Num'].tolist(), df_rak['Part Number'].tolist())),
+                    grp['Pallet_Ke_Num'].tolist(),
+                )
 
                 daftar_lot_rak.append({
                     'Nama Produk': nama_prod,
@@ -784,7 +808,8 @@ elif st.session_state.slide == 2:
                     'Dus': jml_pec,
                     'Eceran': jml_ec,
                     'Satuan': satuan_str,
-                    'MinPos': min_pos
+                    'MinPos': min_pos,
+                    'Akses': info_sisi_grp['label'],
                 })
 
     if not daftar_lot_rak:
@@ -797,6 +822,7 @@ elif st.session_state.slide == 2:
             campur_badge = "  |  🔀 PALET CAMPUR" if item_rak.get('Is_Campur') else ""
             campur_txt = f"\n🔀 Komposisi: {item_rak['Campur_Detail']}" if item_rak.get('Campur_Detail') else ""
             catatan_txt = f"\n🔖 Catatan Rak: {item_rak['Catatan_Display']}" if item_rak.get('Catatan_Display') else ""
+            catatan_txt += f"\n🚪 Ambil dari: {item_rak.get('Akses', 'DEPAN')}"
             btn_label = (
                 f"☑️ {item_rak['Nama Produk']}\n"
                 f"🏷️ Lot: {item_rak['Lot Number']}{campur_badge}  |  Stok: {item_rak['Pallet']} Pallet{teks_pec}{teks_ec}{campur_txt}{catatan_txt}"
@@ -808,6 +834,7 @@ elif st.session_state.slide == 2:
                 st.session_state.pilih_catatan_rak = item_rak['Catatan']
                 st.session_state.pilih_campur_detail = item_rak.get('Campur_Detail', '')
                 st.session_state.pilih_campur_pairs = item_rak.get('Campur_Pairs') or []
+                st.session_state.pilih_akses = item_rak.get('Akses', 'DEPAN (Siap Ambil)')
                 st.session_state.max_pallet = item_rak['Pallet']
                 st.session_state.max_dus = item_rak['Dus']
                 st.session_state.max_eceran = item_rak['Eceran']
@@ -866,6 +893,11 @@ elif st.session_state.slide == 3:
         st.markdown(f"**Lokasi Rak:** `{k_pilih}-{b_pilih}`  |  **Lot:** `{lot_pilih}`")
         if campur_detail_pilih:
             st.caption(f"🔀 Komposisi Palet Campur: **{campur_detail_pilih}**")
+        akses_pilih = core.clean_str(st.session_state.get("pilih_akses")) or "DEPAN (Siap Ambil)"
+        if akses_pilih.startswith("BELAKANG"):
+            st.warning(f"🚪 **Ambil dari: {akses_pilih}** — lorong ini berisi lebih dari 1 jenis item, pengambilan dari belakang ditoleransi selama masa transisi.")
+        else:
+            st.success(f"🚪 **Ambil dari: {akses_pilih}** — lorong 1 jenis item wajib FIFO dari depan.")
         info_ec = f", **{init_e} pcs**" if init_e > 0 else ""
         st.info(f"📦 **Stok Tercatat di Rak {k_pilih}-{b_pilih}:** **{init_p} Pallet**, **{init_d} {satuan}**{info_ec} ({total_pcs_init:,} Pcs)")
 
@@ -988,6 +1020,7 @@ elif st.session_state.slide == 3:
             with st.spinner("Menyimpan transaksi outbound ke Supabase..."):
                 try:
                     qty_unit_keluar = (turun_pallet_eq * pecahan_per_pallet) + turun_dus_eq
+                    info_sisi_eks = {}
                     backup_dict = proses_outbound_langsung_supabase(
                         k_asal=k_pilih,
                         b_asal=b_pilih,
@@ -1000,6 +1033,7 @@ elif st.session_state.slide == 3:
                         catatan_rak_lama=catatan_rak_lama,
                         satuan=satuan,
                         qty_unit_diambil=qty_unit_keluar,
+                        info_out=info_sisi_eks,
                     )
 
                     teks_keterangan = (
@@ -1007,6 +1041,8 @@ elif st.session_state.slide == 3:
                         f"Keluar: {turun_pallet_eq}P {turun_dus_eq}{sat_kode} | "
                         f"Sisa Rak: {sisa_pallet_final}P {sisa_dus_final}{sat_kode}"
                     )
+                    sisi_eks = info_sisi_eks.get("sisi", "DEPAN")
+                    teks_keterangan += f" | Sisi Ambil: {sisi_eks}" + (" (Lorong Campur)" if sisi_eks == "BELAKANG" else "")
                     # Porsi per lot yang benar-benar keluar dari palet campur (lot lama dihabiskan dulu) -> dasar COA
                     pairs_campur_pilih = st.session_state.get("pilih_campur_pairs") or []
                     porsi_keluar = []
@@ -1062,7 +1098,7 @@ elif st.session_state.slide == 3:
                     st.toast(msg_sukses, icon="✅")
                     for k in [
                         'pilih_kolom', 'pilih_baris', 'item', 'pilih_part',
-                        'pilih_lot', 'pilih_catatan_rak', 'pilih_campur_detail', 'pilih_campur_pairs',
+                        'pilih_lot', 'pilih_catatan_rak', 'pilih_campur_detail', 'pilih_campur_pairs', 'pilih_akses',
                         'max_pallet', 'max_dus', 'max_eceran'
                     ]:
                         st.session_state[k] = None
