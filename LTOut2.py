@@ -146,17 +146,18 @@ def parse_tag_campur_2_lot(catatan_str: str) -> list:
     s = core.clean_str(catatan_str)
     if not s:
         return []
-    m = re.search(
-        r'\[CAMPUR 2 LOT:\s*([^=\]]+)=\s*(\d+)\s*\+\s*([^=\]]+)=\s*(\d+)\s*\]',
-        s,
-        flags=re.IGNORECASE,
-    )
+    # Format standar: [CAMPUR 2 LOT: A=x + B=y]; format lama hasil inbound: [CAMPUR 2 LOT: A=x | B=y]
+    m = re.search(r'\[CAMPUR\s*2\s*LOT\s*:\s*([^\]]+)\]', s, flags=re.IGNORECASE)
     if not m:
         return []
-    return [
-        (core.clean_str(m.group(1)), safe_int(m.group(2), 0)),
-        (core.clean_str(m.group(3)), safe_int(m.group(4), 0)),
-    ]
+    hasil = []
+    for seg in re.split(r'\s*[|+]\s*', m.group(1)):
+        if "=" in seg:
+            lot_part, qty_part = seg.rsplit("=", 1)
+            lot_c = core.clean_str(lot_part)
+            if lot_c:
+                hasil.append((lot_c, safe_int(qty_part, 0)))
+    return hasil
 
 
 def strip_tag_campur_2_lot(catatan_str: str) -> str:
@@ -1120,10 +1121,39 @@ def keluarkan_stok_dari_baris(
     drop_p: int,
     drop_d: int,
     unit_per_palet: int,
-    label_konteks: str = "Outbound"
+    label_konteks: str = "Outbound",
+    porsi_out: dict = None
 ) -> list:
+    """
+    Mengeluarkan stok dari 1 baris rak. Jika `porsi_out` (dict) diberikan, porsi per lot yang
+    benar-benar keluar dicatat ke dalamnya: {"lot": {LOT: qty_unit}, "campur": bool}.
+    Palet campur 2 lot: porsi LOT LAMA dikeluarkan lebih dulu (FIFO).
+    """
     if drop_p <= 0 and drop_d <= 0:
         return baris_records
+
+    def _catat_porsi(slot_ref: dict, qty_unit: int, qty_unit_slot: int):
+        if porsi_out is None or qty_unit <= 0:
+            return
+        peta = porsi_out.setdefault("lot", {})
+        cat_ref = slot_ref.get("Catatan", "")
+        if parse_tag_campur_2_lot(cat_ref):
+            porsi_out["campur"] = True
+            if qty_unit >= qty_unit_slot:
+                pasangan = parse_tag_campur_2_lot(cat_ref)
+            else:
+                pasangan = core.hitung_porsi_ambil_campur(cat_ref, qty_unit)["ambil"]
+            for l_p, q_p in pasangan:
+                peta[l_p] = peta.get(l_p, 0) + int(q_p)
+        else:
+            lot_ref = core.clean_str(slot_ref.get("Lot Number")) or "-"
+            peta[lot_ref] = peta.get(lot_ref, 0) + int(qty_unit)
+
+    def _unit_slot_utuh(slot_ref: dict) -> int:
+        pasangan = parse_tag_campur_2_lot(slot_ref.get("Catatan", ""))
+        if pasangan:
+            return sum(q for _, q in pasangan)
+        return max(1, int(unit_per_palet or 1))
 
     utuh_candidates = []
     pecahan_candidates = []
@@ -1161,7 +1191,10 @@ def keluarkan_stok_dari_baris(
 
     indices_to_remove = set()
     for i_u in range(drop_p):
-        indices_to_remove.add(utuh_candidates[i_u][1])
+        idx_u = utuh_candidates[i_u][1]
+        indices_to_remove.add(idx_u)
+        unit_u = _unit_slot_utuh(baris_records[idx_u])
+        _catat_porsi(baris_records[idx_u], unit_u, unit_u)
     remaining_utuh = utuh_candidates[drop_p:]
 
     sisa_need_d = drop_d
@@ -1170,9 +1203,11 @@ def keluarkan_stok_dari_baris(
             break
         if avail_d <= sisa_need_d:
             indices_to_remove.add(idx_p)
+            _catat_porsi(baris_records[idx_p], avail_d, avail_d)
             sisa_need_d -= avail_d
         else:
             sisa_slot_d = avail_d - sisa_need_d
+            _catat_porsi(baris_records[idx_p], sisa_need_d, avail_d)
             _, ec_orig = parse_keterangan_stok(baris_records[idx_p].get("Keterangan", ""))[1:]
             baris_records[idx_p]["Keterangan"] = format_keterangan(sisa_slot_d, ec_orig)
             _sesuaikan_sisa_slot_campur_2_lot(baris_records[idx_p], sisa_need_d, sisa_slot_d)
@@ -1180,12 +1215,17 @@ def keluarkan_stok_dari_baris(
 
     while sisa_need_d > 0 and unit_per_palet > 1 and remaining_utuh:
         _, idx_u_break = remaining_utuh.pop(0)
-        if sisa_need_d >= unit_per_palet:
+        unit_break = _unit_slot_utuh(baris_records[idx_u_break])
+        if sisa_need_d >= unit_break:
             indices_to_remove.add(idx_u_break)
-            sisa_need_d -= unit_per_palet
+            _catat_porsi(baris_records[idx_u_break], unit_break, unit_break)
+            sisa_need_d -= unit_break
         else:
-            sisa_dus_di_palet = unit_per_palet - sisa_need_d
+            sisa_dus_di_palet = unit_break - sisa_need_d
+            _catat_porsi(baris_records[idx_u_break], sisa_need_d, unit_break)
             baris_records[idx_u_break]["Keterangan"] = format_keterangan(sisa_dus_di_palet, 0)
+            # Palet campur utuh yang dibongkar: lot lama habis lebih dulu, tag/lot sisa diperbarui
+            _sesuaikan_sisa_slot_campur_2_lot(baris_records[idx_u_break], sisa_need_d, sisa_dus_di_palet)
             sisa_need_d = 0
 
     if sisa_need_d > 0:
@@ -1384,6 +1424,7 @@ def eksekusi_outbound_keluar_supabase(
         baris_records = [d for d in working_kolom[kol] if safe_int(d.get("Baris")) == bar]
         lain_records = [d for d in working_kolom[kol] if safe_int(d.get("Baris")) != bar]
 
+        porsi_item = {}
         baris_records = keluarkan_stok_dari_baris(
             baris_records=baris_records,
             kol=kol,
@@ -1396,12 +1437,19 @@ def eksekusi_outbound_keluar_supabase(
             drop_p=turun_p,
             drop_d=turun_d,
             unit_per_palet=unit_per_palet,
-            label_konteks="Outbound Pengiriman"
+            label_konteks="Outbound Pengiriman",
+            porsi_out=porsi_item
         )
 
         working_kolom[kol] = lain_records + baris_records
         baris_terdampak_per_kolom[kol].add(bar)
-        ringkasan_eks.append(copy.deepcopy(item))
+        item_rk = copy.deepcopy(item)
+        # Porsi per lot yang benar-benar dimuat (hanya bila menyentuh palet campur) -> dasar COA
+        item_rk["Porsi_Lot"] = (
+            sorted(porsi_item.get("lot", {}).items(), key=lambda kv: parse_lot_date_fifo(kv[0]))
+            if porsi_item.get("campur") else []
+        )
+        ringkasan_eks.append(item_rk)
 
     for kol in kolom_asal_unik:
         rebuilt = []
@@ -2807,7 +2855,16 @@ elif st.session_state.slide == 2:
                                 if is_akt_it
                                 else f"⚠️ <b>SELISIH FISIK</b>{f' ({core.escape_html(cat_akt_it)})' if cat_akt_it else ''}"
                             )
-                            tag_campur_tele = f" | 🔀 <i>{core.escape_html(campur_it)}</i>" if campur_it else ""
+                            tag_porsi_it = core.format_tag_porsi_lot(re_it.get('Porsi_Lot') or [])
+                            porsi_txt_it = " + ".join(
+                                f"{l_p} ({q_p} {re_it['Satuan']})" for l_p, q_p in (re_it.get('Porsi_Lot') or [])
+                            )
+                            if porsi_txt_it:
+                                tag_campur_tele = f" | 🔀 Dimuat: <i>{core.escape_html(porsi_txt_it)}</i>"
+                            elif campur_it:
+                                tag_campur_tele = f" | 🔀 <i>{core.escape_html(campur_it)}</i>"
+                            else:
+                                tag_campur_tele = ""
                             tag_u_tele = f" | 🛡️ <b>{core.escape_html(qc_pic_it)}</b>" if qc_pic_it else ""
                             tag_sy_tele = f" | 📋 <i>{core.escape_html(qc_syarat_it)}</i>" if qc_syarat_it else ""
 
@@ -2817,7 +2874,9 @@ elif st.session_state.slide == 2:
                                 f"Stok Fisik: {'AKTUAL' if is_akt_it else 'TIDAK AKTUAL'}"
                             )
                             if campur_it:
-                                ket_lg += f" | Campur: {campur_it}"
+                                ket_lg += f" | Komposisi Rak: {campur_it}"
+                            if tag_porsi_it:
+                                ket_lg += f" | Dimuat per Lot: {tag_porsi_it}"
                             if qc_pic_it:
                                 ket_lg += f" | RQC: {qc_pic_it}"
                             if qc_syarat_it:
@@ -2826,6 +2885,8 @@ elif st.session_state.slide == 2:
                                 ket_lg += f" ({cat_akt_it})"
 
                             detail_sys = f"Jadwal {jk_aktif} | Fisik: {'AKTUAL' if is_akt_it else 'TIDAK AKTUAL'}"
+                            if tag_porsi_it:
+                                detail_sys += f" | {tag_porsi_it}"
 
                             log_ids_trx.append(catat_log_outbound_supabase(
                                 arus="KELUAR",
