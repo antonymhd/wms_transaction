@@ -15,15 +15,24 @@ except Exception as _e_coa:  # file coa_engine.py belum ada di repo / openpyxl b
 # ==========================================================
 # 1. KONFIGURASI HALAMAN & KONEKSI SUPABASE
 # ==========================================================
-st.set_page_config(
-    page_title="Laporan Pengiriman & Data COA - Hokkan Deltapack",
-    page_icon="🚚",
-    layout="wide"
-)
+if not st.session_state.get("_qc_app_shell"):
+    # Dibuka mandiri. Bila lewat Aplikasi QC (qc_app.py), konfigurasi halaman diatur oleh qc_app.py.
+    st.set_page_config(
+        page_title="Laporan Pengiriman & Data COA - Hokkan Deltapack",
+        page_icon="🚚",
+        layout="wide"
+    )
+elif not st.session_state.get("rqc_authenticated", False):
+    # Di Aplikasi QC, menu ini memakai login yang sama dengan menu Approval QC
+    st.info("🔒 Silakan login terlebih dahulu di menu **✅ Approval QC**.")
+    if hasattr(st, "page_link"):
+        st.page_link("RQC.py", label="➡️ Ke halaman login (Approval QC)")
+    st.stop()
 
 TBL_LOG_MUTASI = 'log_mutasi_rak'
 BUCKET_COA_MASTER = 'coa-master'      # Supabase Storage (private bucket) berisi file master COA QC (.xlsx)
 TBL_COA_SHEET_MAP = 'coa_sheet_map'   # pemetaan Part Number + Customer -> file & sheet master COA
+TBL_SISIPAN_PRODUKSI = 'wms_sisipan_produksi'  # sisipan hasil produksi (approval QC susulan, dari LTOut2)
 
 
 @st.cache_resource
@@ -319,7 +328,32 @@ def bersihkan_nama_customer(tujuan: str, keterangan: str = "") -> str:
 def tentukan_sumber_barang(row: dict) -> str:
     lok = clean_str(row.get('lokasi_rak')).upper()
     jenis = clean_str(row.get('jenis_transaksi')).upper()
+    if lok == "PRODUKSI" or "PRODUKSI LANGSUNG" in jenis:
+        return "Produksi Langsung"
     return "Luar Rak" if (lok == "LUAR-RAK" or "LUAR RAK" in jenis) else "Rak"
+
+
+def ambil_id_sisipan_dari_rows(rows: list) -> list:
+    """Mengambil ID sisipan produksi dari tag `[SISIPAN PRODUKSI: S12]` di detail log."""
+    ids = []
+    for r in rows or []:
+        teks = f"{clean_str(r.get('Detail Sistem'))} | {clean_str(r.get('Keterangan Log'))}"
+        for m in re.finditer(r'\[SISIPAN PRODUKSI:\s*S(\d+)\]', teks, flags=re.IGNORECASE):
+            s_id = int(m.group(1))
+            if s_id not in ids:
+                ids.append(s_id)
+    return ids
+
+
+def cek_status_sisipan(ids: list) -> dict:
+    """{id: {status, lot_number, approved_by}} untuk sisipan produksi. Gagal baca -> dict kosong (tidak mengunci)."""
+    if not ids:
+        return {}
+    try:
+        res = supabase.table(TBL_SISIPAN_PRODUKSI).select("id,status,lot_number,approved_by").in_("id", ids).execute()
+        return {r["id"]: r for r in (res.data or [])}
+    except Exception:
+        return {}
 
 
 def _kunci_transaksi(waktu_wib_str: str, lokasi: str, pn: str, lot: str) -> tuple:
@@ -594,6 +628,7 @@ for (tgl_k, cust_k, rit_k, pn_k, nama_k), grp in df_filtered.groupby(
     tot_pec = int(grp['Pecahan (Dus/Sak)'].sum())
     tot_pcs = int(grp['Total Pcs'].sum())
     pcs_luar = int(grp.loc[grp['Sumber'] == "Luar Rak", 'Total Pcs'].sum())
+    pcs_produksi = int(grp.loc[grp['Sumber'] == "Produksi Langsung", 'Total Pcs'].sum())
     jml_lot_unik = grp['Lot Number'].nunique()
     jam_awal = grp['Jam Outbound'].min()
     jam_akhir = grp['Jam Outbound'].max()
@@ -610,6 +645,7 @@ for (tgl_k, cust_k, rit_k, pn_k, nama_k), grp in df_filtered.groupby(
         'Pecahan': f"{tot_pec} {sat_k}" if tot_pec > 0 else "-",
         'Total Terkirim (Pcs)': tot_pcs,
         'Dari Luar Rak (Pcs)': pcs_luar,
+        'Dari Produksi (Pcs)': pcs_produksi,
         'Jumlah Lot': jml_lot_unik,
         'Baris Rak Diambil': ", ".join(sorted(grp['Lokasi Asal'].unique()))
     })
@@ -628,6 +664,7 @@ st.dataframe(
     column_config={
         'Total Terkirim (Pcs)': st.column_config.NumberColumn("Total Terkirim (Pcs)", format="%d"),
         'Dari Luar Rak (Pcs)': st.column_config.NumberColumn("Dari Luar Rak (Pcs)", format="%d", help="Bagian dari Total Terkirim yang berasal dari barang treatment/sortir di luar racking."),
+        'Dari Produksi (Pcs)': st.column_config.NumberColumn("Dari Produksi (Pcs)", format="%d", help="Bagian dari Total Terkirim yang berasal dari Sisipan Hasil Produksi Baru (langsung muat dari produksi)."),
         'Pallet Utuh': st.column_config.NumberColumn("Pallet Utuh", format="%d"),
     }
 )
@@ -752,13 +789,28 @@ if rows_for_coa:
             "tidak tersimpan di log. Mohon QC mencocokkan qty per lot dengan fisik/surat jalan sebelum mencetak COA."
         )
 
+    # Sisipan hasil produksi yang belum di-approve QC -> COA terkunci
+    ids_sisipan_coa = ambil_id_sisipan_dari_rows(rows_for_coa)
+    status_sisipan_coa = cek_status_sisipan(ids_sisipan_coa)
+    sisipan_belum_qc = [
+        v for v in status_sisipan_coa.values() if clean_str(v.get("status")).upper() == "MENUNGGU_QC"
+    ]
+
     # ======================================================
     # 6. CETAK COA RESMI (FORMAT MASTER EXCEL QC)
     # ======================================================
     st.divider()
     st.subheader("3. Cetak COA Resmi (Format Master QC)")
 
-    if ce is None:
+    if sisipan_belum_qc:
+        st.error(
+            "🔒 **COA terkunci.** Pengiriman ini memuat Sisipan Hasil Produksi yang belum di-approve QC: "
+            + ", ".join(f"Lot `{clean_str(v.get('lot_number'))}`" for v in sisipan_belum_qc)
+            + ". Approve dulu di menu **✅ Approval QC** (bagian *Sisipan Hasil Produksi Menunggu QC*)."
+        )
+        if st.session_state.get("_qc_app_shell") and hasattr(st, "page_link"):
+            st.page_link("RQC.py", label="➡️ Buka Approval QC")
+    elif ce is None:
         st.error(
             "Modul `coa_engine.py` belum bisa dimuat. Pastikan file `coa_engine.py` ada di folder yang sama "
             f"dan `openpyxl` tercantum di `requirements.txt`. Detail: {_COA_IMPORT_ERROR}"
