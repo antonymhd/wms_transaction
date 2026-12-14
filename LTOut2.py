@@ -2,7 +2,7 @@
 import copy
 import json
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import pandas as pd
 import streamlit as st
 from supabase import Client, create_client
@@ -310,6 +310,94 @@ def catat_muat_luar_rak(items_luar: list, jk_aktif: str, cust_aktif: str, operat
             log_ids.append(log_id)
         tercatat.append(it)
     return log_ids, tercatat
+
+
+# ==========================================================
+# SISIPAN HASIL PRODUKSI BARU (BARANG FRESH, BELUM MASUK RAK)
+# ==========================================================
+# Barang fresh dari produksi yang langsung dimuat untuk menutup kekurangan jadwal.
+# Dicatat KELUAR (sumber: Produksi Langsung) + baris di tabel `wms_sisipan_produksi` berstatus
+# MENUNGGU_QC. QC meng-approve SUSULAN di RQC; COA lot tsb terkunci sampai di-approve.
+TBL_SISIPAN_PRODUKSI = "wms_sisipan_produksi"
+JENIS_LOG_PRODUKSI = "OUTBOUND PENGIRIMAN (PRODUKSI LANGSUNG)"
+ZONA_WIB = timezone(timedelta(hours=7))
+
+
+def rakit_lot_produksi(mesin: str, grup: str, shift: str, tgl_prod) -> str:
+    """Format lot baku: Mesin(1-6) + Grup(A-D) + Shift(1-3) + DDMMYY. Contoh: 1A1201221."""
+    return f"{mesin}{grup}{shift}{tgl_prod.strftime('%d%m%y')}"
+
+
+def catat_sisipan_produksi(entries: list, jk_aktif: str, cust_aktif: str, operator_name: str) -> tuple:
+    """
+    entries: [{Part Number, Nama Produk, Kategori, Lot Number, Turun_P, Turun_D, Satuan, Total_Pcs}]
+    Return: (log_ids, sisipan_ids). Error tabel belum dibuat -> RuntimeError dengan petunjuk.
+    """
+    log_ids, sisipan_ids = [], []
+    for ent in entries:
+        row_ins = {
+            "jadwal_kirim": core.clean_str(jk_aktif),
+            "target_penerima": core.clean_str(cust_aktif),
+            "kategori": core.clean_str(ent.get("Kategori")),
+            "part_number": core.clean_str(ent.get("Part Number")).upper(),
+            "nama_produk": core.clean_str(ent.get("Nama Produk")),
+            "lot_number": core.clean_str(ent.get("Lot Number")),
+            "qty_pallet": safe_int(ent.get("Turun_P"), 0),
+            "qty_pecahan": safe_int(ent.get("Turun_D"), 0),
+            "satuan": core.clean_str(ent.get("Satuan")),
+            "total_pcs": safe_int(ent.get("Total_Pcs"), 0),
+            "operator": core.clean_str(operator_name),
+            "status": "MENUNGGU_QC",
+        }
+        try:
+            res_s = supabase.table(TBL_SISIPAN_PRODUKSI).insert(row_ins).execute()
+        except Exception as e_tbl:
+            raise RuntimeError(
+                f"Tabel `{TBL_SISIPAN_PRODUKSI}` belum siap di Supabase (jalankan setup_sisipan_produksi.sql). Detail: {e_tbl}"
+            )
+        s_id = (res_s.data or [{}])[0].get("id")
+        sisipan_ids.append(s_id)
+
+        sat_k = (core.clean_str(ent.get("Satuan")) or "dus")[0].upper()
+        log_id = catat_log_outbound_supabase(
+            arus="KELUAR",
+            jenis=JENIS_LOG_PRODUKSI,
+            kolom="PRODUKSI",
+            baris=0,
+            produk=ent.get("Nama Produk", ""),
+            part_num=ent.get("Part Number", ""),
+            no_lot=ent.get("Lot Number", "-"),
+            pallet_utuh=safe_int(ent.get("Turun_P"), 0),
+            pecahan=safe_int(ent.get("Turun_D"), 0),
+            total_pcs=safe_int(ent.get("Total_Pcs"), 0),
+            tujuan_kategori=f"OUTBOUND: {cust_aktif}",
+            detail_sistem=f"Jadwal {jk_aktif} | Produksi Langsung | [SISIPAN PRODUKSI: S{s_id}] | Menunggu QC",
+            operator_name=operator_name,
+            keterangan=(
+                f"Customer: {cust_aktif} ({jk_aktif}) | Op: {operator_name} | "
+                f"Sisipan Hasil Produksi Baru: {safe_int(ent.get('Turun_P'), 0)}P "
+                f"{safe_int(ent.get('Turun_D'), 0)}{sat_k} (Lot {ent.get('Lot Number', '-')}) — approval QC menyusul"
+            ),
+        )
+        if log_id is not None:
+            log_ids.append(log_id)
+            if s_id is not None:
+                try:
+                    supabase.table(TBL_SISIPAN_PRODUKSI).update({"log_id": log_id}).eq("id", s_id).execute()
+                except Exception:
+                    pass
+    return log_ids, sisipan_ids
+
+
+def batalkan_sisipan_produksi(sisipan_ids: list):
+    """Saat UNDO: sisipan produksi ditandai DIBATALKAN (tidak lagi muncul di antrean approval QC)."""
+    ids = [i for i in (sisipan_ids or []) if i is not None]
+    if not ids:
+        return
+    supabase.table(TBL_SISIPAN_PRODUKSI).update({
+        "status": "DIBATALKAN",
+        "catatan": "Dibatalkan lewat UNDO LTOut2",
+    }).in_("id", ids).execute()
 
 
 def batalkan_log_transaksi(log_ids: list):
@@ -1689,6 +1777,7 @@ if undo_lt2:
                         bak_kol = undo_lt2.get("backup_kolom") or {}
                         bak_jdw = undo_lt2.get("backup_jadwal") or []
                         batalkan_log_transaksi(undo_lt2.get("log_ids") or [])
+                        batalkan_sisipan_produksi(undo_lt2.get("sisipan_ids") or [])
                         for k_res, recs_res in bak_kol.items():
                             save_kolom_supabase(k_res, recs_res)
                         for rj_res in bak_jdw:
@@ -2143,6 +2232,7 @@ elif st.session_state.slide == 2:
                     f"**{os_it['Qty']} {os_it['Satuan'].title()}** — Lot: `{os_it['Lot Number']}` — *{status_os}*"
                 )
 
+    kurang_produksi_list = []
     if not df_j_detail.empty:
         belum_qc_list = []
         with st.expander("📋 Rincian Target Jadwal & Status QC", expanded=(df_approved.empty and not oke_sortir_customer)):
@@ -2190,12 +2280,154 @@ elif st.session_state.slide == 2:
                 )
                 if is_qc_short:
                     belum_qc_list.append(f"{nm_j} (`{pn_j}`) — Status `{st_j}`")
+                    if u_per_p_j > 0 and (rem_u_j - avail_u_j) > 0:
+                        kurang_produksi_list.append({
+                            "pn": pn_j,
+                            "nm": nm_j,
+                            "sat": sat_j,
+                            "u_per_p": u_per_p_j,
+                            "kurang_u": int(rem_u_j - avail_u_j),
+                            "kategori": core.clean_str(rjd.get("kategori", rjd.get("Kategori", ""))),
+                        })
 
         if belum_qc_list:
             st.warning(
                 "⏳ **Item berikut belum penuh di-Approve oleh QC (tunggu rilis QC sebelum dikeluarkan):**\n\n"
                 + "\n".join(f"- {b_it}" for b_it in belum_qc_list)
             )
+
+    # ----------------------------------------------------------
+    # 🏭 SISIPKAN HASIL PRODUKSI BARU (menutup kekurangan stok approved)
+    # ----------------------------------------------------------
+    if kurang_produksi_list:
+        with st.container(border=True):
+            pakai_sisipan = st.checkbox(
+                "🏭 Sisipkan Hasil Produksi Baru (barang fresh, belum masuk rak)",
+                value=False,
+                key=f"chk_sisip_prod_{jk_aktif}_{cust_aktif}",
+            )
+            st.caption(
+                "Untuk menutup kekurangan dengan hasil produksi yang langsung dimuat. "
+                "Tercatat **⏳ Menunggu QC** — QC meng-approve menyusul di RQC, dan COA lot ini terkunci sampai di-approve."
+            )
+            if pakai_sisipan:
+                tgl_hari_ini = datetime.now(ZONA_WIB).date()
+                entri_sisipan = []
+                err_sisipan = []
+                for k_it in kurang_produksi_list:
+                    pn_k, nm_k, sat_k, upp_k, kurang_u_k = (
+                        k_it["pn"], k_it["nm"], k_it["sat"], k_it["u_per_p"], k_it["kurang_u"]
+                    )
+                    kurang_p_k, kurang_d_k = units_to_pd(kurang_u_k, upp_k)
+                    st.markdown(
+                        f"**{nm_k}** (`{pn_k}`) — kekurangan **{format_qty_label(kurang_p_k, kurang_d_k, sat_k)}** "
+                        f"*(1 Plt = {upp_k} {sat_k.title()})*"
+                    )
+                    jml_lot_k = st.number_input(
+                        "Jumlah Lot hasil produksi",
+                        min_value=1, max_value=3, value=1, step=1,
+                        key=f"sp_nlot_{jk_aktif}_{cust_aktif}_{pn_k}",
+                    )
+                    tot_u_k = 0
+                    for i_l in range(int(jml_lot_k)):
+                        kp = f"sp_{jk_aktif}_{cust_aktif}_{pn_k}_{i_l}"
+                        st.markdown(f"<div style='font-size:13px;font-weight:bold;margin-top:6px;'>Lot #{i_l + 1}</div>", unsafe_allow_html=True)
+                        mesin_l = st.radio("Mesin", ["1", "2", "3", "4", "5", "6"], horizontal=True, key=f"{kp}_m")
+                        grup_l = st.radio("Grup", ["A", "B", "C", "D"], horizontal=True, key=f"{kp}_g")
+                        shift_l = st.radio("Shift", ["1", "2", "3"], horizontal=True, key=f"{kp}_s")
+                        tgl_l = st.date_input(
+                            "Tanggal Produksi", value=tgl_hari_ini, max_value=tgl_hari_ini,
+                            format="DD/MM/YYYY", key=f"{kp}_t",
+                        )
+                        lot_l = rakit_lot_produksi(mesin_l, grup_l, shift_l, tgl_l)
+                        st.caption(f"🏷️ Lot: **`{lot_l}`** — Mesin {mesin_l} • Grup {grup_l} • Shift {shift_l} • Produksi {tgl_l.strftime('%d-%m-%Y')}")
+                        if (tgl_hari_ini - tgl_l).days > 1:
+                            st.warning(
+                                f"⚠️ Tanggal produksi {tgl_l.strftime('%d-%m-%Y')} lebih lama dari kemarin. "
+                                "Barang lama seharusnya sudah tercatat di rak — pastikan ini memang hasil produksi baru."
+                            )
+                        c_sp1, c_sp2 = st.columns(2)
+                        with c_sp1:
+                            qp_l = st.number_input(
+                                "Palet Utuh", min_value=0, max_value=max(kurang_p_k, 0) + 1,
+                                value=kurang_p_k if i_l == 0 else 0, step=1, key=f"{kp}_p",
+                            )
+                        with c_sp2:
+                            qd_l = st.number_input(
+                                f"Pecahan ({sat_k.title()})", min_value=0, max_value=max(upp_k - 1, 0),
+                                value=kurang_d_k if i_l == 0 else 0, step=1, key=f"{kp}_d",
+                            )
+                        u_l = (int(qp_l) * upp_k) + int(qd_l)
+                        tot_u_k += u_l
+                        if u_l > 0:
+                            isi_pal_l, pcs_pec_l = get_konversi_pcs_item(pn_k, nm_k)
+                            entri_sisipan.append({
+                                "Part Number": pn_k,
+                                "Nama Produk": nm_k,
+                                "Kategori": k_it.get("kategori", ""),
+                                "Lot Number": lot_l,
+                                "Turun_P": int(qp_l),
+                                "Turun_D": int(qd_l),
+                                "Satuan": sat_k,
+                                "Total_Pcs": (int(qp_l) * isi_pal_l) + (int(qd_l) * pcs_pec_l),
+                            })
+                    if tot_u_k > kurang_u_k:
+                        p_x, d_x = units_to_pd(tot_u_k, upp_k)
+                        err_sisipan.append(
+                            f"{nm_k}: sisipan {format_qty_label(p_x, d_x, sat_k)} melebihi kekurangan "
+                            f"{format_qty_label(kurang_p_k, kurang_d_k, sat_k)}."
+                        )
+                    lot_list_k = [e["Lot Number"] for e in entri_sisipan if e["Part Number"] == pn_k]
+                    if len(lot_list_k) != len(set(lot_list_k)):
+                        err_sisipan.append(f"{nm_k}: ada Lot yang sama diinput lebih dari sekali.")
+                    st.divider()
+
+                for e_msg in err_sisipan:
+                    st.error(f"❌ {e_msg}")
+                if not entri_sisipan:
+                    st.info("Isi Qty palet/pecahan minimal pada 1 lot.")
+
+                if st.button(
+                    "✅ CATAT SISIPAN PRODUKSI DIMUAT",
+                    type="primary",
+                    use_container_width=True,
+                    disabled=bool(err_sisipan) or not entri_sisipan,
+                    key=f"btn_sisip_prod_{jk_aktif}_{cust_aktif}",
+                ):
+                    with st.spinner("Mencatat sisipan hasil produksi..."):
+                        try:
+                            log_ids_sp, sisipan_ids_sp = catat_sisipan_produksi(
+                                entri_sisipan, jk_aktif, cust_aktif, st.session_state.operator
+                            )
+                            bak_jdw_sp = sinkronkan_realisasi_ke_jadwal_db(jk_aktif, cust_aktif, entri_sisipan, None)
+                            baris_tele_sp = [
+                                f"• {core.escape_html(e['Nama Produk'])}: <b>{e['Turun_P']}P {e['Turun_D']} {core.escape_html(e['Satuan'])}</b> "
+                                f"(Lot <code>{core.escape_html(e['Lot Number'])}</code>)"
+                                for e in entri_sisipan
+                            ]
+                            core.kirim_notif_telegram(
+                                f"🏭 <b>SISIPAN HASIL PRODUKSI BARU — MENUNGGU QC</b>\n"
+                                f"━━━━━━━━━━━━━━━━━━\n"
+                                f"📅 <b>Jadwal Kirim:</b> {core.escape_html(jk_aktif)}\n"
+                                f"🏢 <b>Customer:</b> {core.escape_html(cust_aktif)}\n"
+                                f"👤 <b>Operator:</b> {core.escape_html(st.session_state.operator)}\n"
+                                + "\n".join(baris_tele_sp)
+                                + "\n⏳ <i>Mohon QC approve susulan di RQC sebelum cetak COA.</i>"
+                            )
+                            msg_sp = f"Sisipan hasil produksi untuk {cust_aktif} ({jk_aktif}) dicatat — menunggu approval QC."
+                            st.session_state.ltout2_undo_payload = {
+                                "msg": msg_sp,
+                                "backup_kolom": {},
+                                "backup_jadwal": bak_jdw_sp,
+                                "log_ids": log_ids_sp,
+                                "sisipan_ids": sisipan_ids_sp,
+                            }
+                            if hasattr(muat_df_jadwal_pengiriman, "clear"):
+                                muat_df_jadwal_pengiriman.clear()
+                            st.toast(msg_sp, icon="🏭")
+                            st.rerun()
+                        except Exception as e_sp:
+                            st.error(f"❌ Gagal mencatat sisipan produksi: {e_sp}")
 
     if df_approved.empty:
         if oke_sortir_customer:
@@ -2598,7 +2830,8 @@ elif st.session_state.slide == 2:
                         'Turun_P': int(val_tp),
                         'Turun_D': int(val_td),
                         'Stok_Aktual': bool(is_fisik_sesuai),
-                        'Catatan_Aktual': ec_note_str
+                        'Catatan_Aktual': ec_note_str,
+                        'Lot_Cadangan': bool(is_backup_lot),
                     })
                     return int(val_tp), int(val_td)
                 return 0, 0
@@ -2901,6 +3134,8 @@ elif st.session_state.slide == 2:
                             detail_sys = f"Jadwal {jk_aktif} | Fisik: {'AKTUAL' if is_akt_it else 'TIDAK AKTUAL'}"
                             sisi_it = re_it.get('Sisi_Ambil') or core.sisi_dari_akses(re_it.get('AksesPintu', ''))
                             detail_sys += f" | Sisi Ambil: {sisi_it}" + (" (Lorong Campur)" if sisi_it == "BELAKANG" else "")
+                            if re_it.get('Lot_Cadangan'):
+                                detail_sys += " | Pakai Lot Cadangan QC"
                             if tag_porsi_it:
                                 detail_sys += f" | {tag_porsi_it}"
 
