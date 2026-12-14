@@ -295,17 +295,18 @@ def parse_tag_campur_2_lot(catatan_str: str) -> list:
     s = clean_str(catatan_str)
     if not s:
         return []
-    m = re.search(
-        r'\[CAMPUR 2 LOT:\s*([^=\]]+)=\s*(\d+)\s*\+\s*([^=\]]+)=\s*(\d+)\s*\]',
-        s,
-        flags=re.IGNORECASE,
-    )
+    # Format standar: [CAMPUR 2 LOT: A=x + B=y]; format lama hasil inbound: [CAMPUR 2 LOT: A=x | B=y]
+    m = re.search(r'\[CAMPUR\s*2\s*LOT\s*:\s*([^\]]+)\]', s, flags=re.IGNORECASE)
     if not m:
         return []
-    return [
-        (clean_str(m.group(1)), safe_int(m.group(2), 0)),
-        (clean_str(m.group(3)), safe_int(m.group(4), 0)),
-    ]
+    hasil = []
+    for seg in re.split(r'\s*[|+]\s*', m.group(1)):
+        if "=" in seg:
+            lot_part, qty_part = seg.rsplit("=", 1)
+            lot_c = clean_str(lot_part)
+            if lot_c:
+                hasil.append((lot_c, safe_int(qty_part, 0)))
+    return hasil
 
 
 def format_status_ui(status_code: str) -> tuple:
