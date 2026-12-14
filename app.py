@@ -1,4 +1,5 @@
 import streamlit as st
+import hmac
 import streamlit.components.v1 as components
 import pandas as pd
 from supabase import create_client, Client
@@ -45,11 +46,18 @@ if not st.session_state['logged_in']:
     st.title("🔒 WMS Security Login")
     st.caption("Silakan masukkan kata sandi untuk mengakses form mutasi gudang.")
 
-    correct_password = st.secrets.get("wms_password", "Admin123")
+    # Kata sandi WAJIB diatur di Secrets (TOML): wms_password = "..."; tanpa itu login ditolak.
+    correct_password = str(st.secrets.get("wms_password", "") or "").strip()
+    if not correct_password:
+        st.error(
+            "🔒 Kata sandi admin belum diatur. Tambahkan `wms_password = \"...\"` di Settings → Secrets "
+            "aplikasi ini pada Streamlit Cloud, lalu muat ulang halaman."
+        )
+        st.stop()
     with st.form("login_form"):
         pwd_input = st.text_input("Kata Sandi", type="password")
         if st.form_submit_button("Login", type="primary"):
-            if pwd_input == correct_password:
+            if hmac.compare_digest(str(pwd_input or ""), correct_password):
                 st.session_state['logged_in'] = True
                 st.rerun()
             else:
