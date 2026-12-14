@@ -1,0 +1,30 @@
+# qc_app.py — APLIKASI QC (satu tautan, satu login)
+# Menggabungkan 2 halaman yang sudah ada:
+#   ✅ Approval QC     -> RQC.py
+#   📄 Laporan & COA   -> laporan_pengiriman.py
+# Login memakai PIN RQC; menu Laporan & COA ikut terkunci sampai login.
+# Hanya halaman yang dipilih yang dijalankan (lebih ringan daripada st.tabs).
+import streamlit as st
+
+st.set_page_config(
+    page_title="Aplikasi QC — Hokkan Deltapack",
+    page_icon="🛡️",
+    layout="wide",
+    initial_sidebar_state="auto",
+)
+
+# Penanda agar RQC.py & laporan_pengiriman.py tidak memanggil st.set_page_config lagi
+st.session_state["_qc_app_shell"] = True
+
+halaman = st.navigation(
+    [
+        st.Page("RQC.py", title="Approval QC", icon="✅", default=True),
+        st.Page("laporan_pengiriman.py", title="Laporan & COA", icon="📄"),
+    ]
+)
+
+if st.session_state.get("rqc_authenticated"):
+    with st.sidebar:
+        st.caption(f"👤 Login: **{st.session_state.get('rqc_role_label', '-')}**")
+
+halaman.run()
