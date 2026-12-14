@@ -425,17 +425,18 @@ def parse_tag_campur_2_lot(catatan_str: str) -> list:
     s = clean_str(catatan_str)
     if not s:
         return []
-    m = re.search(
-        r'\[CAMPUR 2 LOT:\s*([^=\]]+)=\s*(\d+)\s*\+\s*([^=\]]+)=\s*(\d+)\s*\]',
-        s,
-        flags=re.IGNORECASE,
-    )
+    # Format standar: [CAMPUR 2 LOT: A=x + B=y]; format lama hasil inbound: [CAMPUR 2 LOT: A=x | B=y]
+    m = re.search(r'\[CAMPUR\s*2\s*LOT\s*:\s*([^\]]+)\]', s, flags=re.IGNORECASE)
     if not m:
         return []
-    return [
-        (clean_str(m.group(1)), safe_int(m.group(2), 0)),
-        (clean_str(m.group(3)), safe_int(m.group(4), 0)),
-    ]
+    hasil = []
+    for seg in re.split(r'\s*[|+]\s*', m.group(1)):
+        if "=" in seg:
+            lot_part, qty_part = seg.rsplit("=", 1)
+            lot_c = clean_str(lot_part)
+            if lot_c:
+                hasil.append((lot_c, safe_int(qty_part, 0)))
+    return hasil
 
 
 def strip_tag_campur_2_lot(catatan_str: str) -> str:
@@ -457,9 +458,37 @@ def upsert_tag_campur_in_catatan(catatan_str: str, lot1: str, qty1: int, lot2: s
     return f"{base_cat} | {tag}".strip(" |") if base_cat else tag
 
 
+def parse_porsi_lot_log(teks: str) -> list:
+    """Membaca tag `[PORSI LOT: A=5 + B=5]` (porsi per lot yang benar-benar keluar) dari log mutasi."""
+    m = re.search(r'\[PORSI\s*LOT\s*:\s*([^\]]+)\]', clean_str(teks), flags=re.IGNORECASE)
+    if not m:
+        return []
+    hasil = []
+    for seg in re.split(r'\s*[|+]\s*', m.group(1)):
+        if "=" in seg:
+            lot_part, qty_part = seg.rsplit("=", 1)
+            if clean_str(lot_part):
+                hasil.append((clean_str(lot_part), safe_int(qty_part, 0)))
+    return hasil
+
+
+def lot_tunggal_dari_porsi_log(log_row: dict) -> str:
+    """Jika dari palet campur hanya 1 lot yang keluar, Reversal mengembalikan stok sebagai lot tunggal tersebut."""
+    combined_txt = f"{clean_str(log_row.get('Detail Sistem'))} | {clean_str(log_row.get('Keterangan'))}"
+    porsi_pairs = parse_porsi_lot_log(combined_txt)
+    return porsi_pairs[0][0] if len(porsi_pairs) == 1 else ""
+
+
 def reconstruct_tag_campur_from_log(log_row: dict) -> str:
     """Merekonstruksi tag `[CAMPUR 2 LOT: ...]` dari log mutasi jika transaksi palet campur di-reversal."""
     combined_txt = f"{clean_str(log_row.get('Detail Sistem'))} | {clean_str(log_row.get('Keterangan'))}"
+    # Prioritas 1: porsi yang benar-benar keluar (tag [PORSI LOT: ...] dari LTOut/LTOut2)
+    porsi_pairs = parse_porsi_lot_log(combined_txt)
+    if len(porsi_pairs) == 2:
+        (l1, q1), (l2, q2) = porsi_pairs
+        return f"[CAMPUR 2 LOT: {l1}={q1} + {l2}={q2}]"
+    if len(porsi_pairs) == 1:
+        return ""
     existing_pairs = parse_tag_campur_2_lot(combined_txt)
     if len(existing_pairs) == 2:
         (l1, q1), (l2, q2) = existing_pairs
@@ -2066,6 +2095,11 @@ with tab4:
                         rk_pec = safe_int(target_log.get('Mutasi Pecahan (Dus/Sak)'), 0)
                         rk_pcs_tot = safe_int(target_log.get('Mutasi Eceran (Pcs)'), 0)
                         cat_campur_rev = reconstruct_tag_campur_from_log(target_log)
+                        lot_porsi_rev = lot_tunggal_dari_porsi_log(target_log)
+                        if lot_porsi_rev:
+                            rk_lot = lot_porsi_rev
+                        # Palet campur utuh yang dikembalikan tetap membawa tag komposisinya
+                        cat_utuh_rev = cat_campur_rev if (cat_campur_rev and rk_pal == 1) else ''
 
                         isi_p_rev, pcs_s_rev = get_master_konversi(df_master_log, rk_pn)
                         if isi_p_rev > 0 and pcs_s_rev > 0:
@@ -2087,7 +2121,7 @@ with tab4:
                                 {
                                     'Kolom': rk_kol, 'Baris': float(rk_baris), 'Pallet Ke': 0.0,
                                     'Part Number': rk_pn, 'Lot Number': rk_lot, 'Nama Produk': rk_nama,
-                                    'Status': 'Terisi', 'Keterangan': '', 'Catatan': '',
+                                    'Status': 'Terisi', 'Keterangan': '', 'Catatan': cat_utuh_rev,
                                     'Approval QC': '', 'Jadwal Kirim': '', 'Target Penerima': ''
                                 }
                                 for _ in range(rk_pal)
@@ -2108,7 +2142,7 @@ with tab4:
                                         'Kolom': rk_kol, 'Baris': float(rk_baris), 'Pallet Ke': 0.0,
                                         'Part Number': rk_pn, 'Lot Number': rk_lot, 'Nama Produk': rk_nama,
                                         'Status': 'Terisi', 'Keterangan': format_keterangan(rk_pec, rk_ec_only),
-                                        'Catatan': cat_campur_rev, 'Approval QC': '', 'Jadwal Kirim': '', 'Target Penerima': ''
+                                        'Catatan': (cat_campur_rev if rk_pal == 0 else ''), 'Approval QC': '', 'Jadwal Kirim': '', 'Target Penerima': ''
                                     })
                             baris_sorted = sorted(baris_rev, key=lambda x: safe_float(x.get('Pallet Ke'), 0.0))
                             combined_baris = update_bayangan_baris(baris_sorted + rest_records, rk_kol, rk_baris)
