@@ -458,6 +458,108 @@ def upsert_tag_campur_in_catatan(catatan_str: str, lot1: str, qty1: int, lot2: s
     return f"{base_cat} | {tag}".strip(" |") if base_cat else tag
 
 
+# ==========================================================
+# ATURAN SISI AMBIL & REVERSAL AKURAT (SELARAS DENGAN WMS_CORE)
+# ==========================================================
+# Pallet Ke 1 = DEPAN (pintu keluar), Pallet Ke N = BELAKANG (pintu masuk).
+# Lorong 1 jenis item wajib diambil dari DEPAN (FIFO). Lorong campur (>=2 Part Number) ditoleransi
+# diambil dari sisi dengan penghalang paling sedikit (termasuk BELAKANG) selama masa transisi.
+def tentukan_sisi_ambil(pallet_lorong: list, pallet_grup: list) -> dict:
+    lorong = [(safe_int(p, 0), clean_str(pn).upper()) for p, pn in (pallet_lorong or []) if clean_str(pn)]
+    grup = sorted(safe_int(p, 0) for p in (pallet_grup or []))
+    if not grup:
+        return {"sisi": "DEPAN", "terhalang": 0, "lorong_campur": False, "label": "DEPAN (Siap Ambil)"}
+    set_grup = set(grup)
+    min_g, max_g = grup[0], grup[-1]
+    lorong_campur = len({pn for _, pn in lorong}) >= 2
+    blok_depan = sum(1 for p, _ in lorong if p < min_g and p not in set_grup)
+    blok_belakang = sum(1 for p, _ in lorong if p > max_g and p not in set_grup)
+    if lorong_campur and blok_belakang < blok_depan:
+        sisi, terhalang = "BELAKANG", blok_belakang
+    else:
+        sisi, terhalang = "DEPAN", blok_depan
+    if sisi == "DEPAN":
+        label = "DEPAN (Siap Ambil)" if terhalang == 0 else f"DEPAN — Terhalang {terhalang} Plt"
+    else:
+        label = "BELAKANG (Lorong Campur)" if terhalang == 0 else f"BELAKANG — Terhalang {terhalang} Plt (Lorong Campur)"
+    return {"sisi": sisi, "terhalang": terhalang, "lorong_campur": lorong_campur, "label": label}
+
+
+def sisi_masuk_dari_log(log_row: dict) -> str:
+    """Sisi masuk transaksi inbound dari teks log ('Sisi: DEPAN (Push-Back)' / 'Sisi: Push-Back (Depan)')."""
+    teks = f"{clean_str(log_row.get('Detail Sistem'))} | {clean_str(log_row.get('Keterangan'))}"
+    m = re.search(r'Sisi:\s*([^|]+)', teks, flags=re.IGNORECASE)
+    if m and ("PUSH" in m.group(1).upper() or m.group(1).strip().upper().startswith("DEPAN")):
+        return "DEPAN"
+    return "BELAKANG"
+
+
+def sisi_ambil_dari_log(log_row: dict) -> str:
+    """Sisi barang diambil pada transaksi outbound. Log lama (tanpa keterangan sisi) dulu dipotong dari BELAKANG."""
+    teks = f"{clean_str(log_row.get('Detail Sistem'))} | {clean_str(log_row.get('Keterangan'))}"
+    m = re.search(r'Sisi Ambil:\s*(DEPAN|BELAKANG)', teks, flags=re.IGNORECASE)
+    return m.group(1).upper() if m else "BELAKANG"
+
+
+def tarik_stok_reversal_inbound(baris_records: list, pn: str, lot: str, tarik_p: int, tarik_d: int,
+                                tarik_e: int, sisi: str, unit_per_pallet: int = 0):
+    """
+    Menarik kembali stok hasil inbound yang salah dari 1 lorong.
+    Pencocokan HANYA berdasarkan Part Number + Lot (tag bayangan & isi catatan diabaikan),
+    palet ditarik dari sisi tempat ia masuk. Return (records_baru, pesan_error).
+    """
+    recs = copy.deepcopy(baris_records)
+    pn_c, lot_c = clean_str(pn).upper(), clean_str(lot)
+    dari_belakang = clean_str(sisi).upper() != "DEPAN"
+    kandidat = sorted(
+        [i for i, d in enumerate(recs)
+         if clean_str(d.get('Part Number')).upper() == pn_c and clean_str(d.get('Lot Number')) == lot_c],
+        key=lambda i: safe_float(recs[i].get('Pallet Ke'), 0.0),
+        reverse=dari_belakang,
+    )
+    if not kandidat:
+        return None, f"Stok Lot {lot_c} tidak ditemukan di lorong ini."
+
+    def _is_frac(d):
+        k = clean_str(d.get('Keterangan')).lower()
+        return 'pecahan' in k or 'eceran' in k
+
+    hapus = set()
+    utuh_idx = [i for i in kandidat if not _is_frac(recs[i])]
+    if len(utuh_idx) < tarik_p:
+        return None, f"Palet utuh Lot {lot_c} tinggal {len(utuh_idx)}, kurang dari {tarik_p} yang akan ditarik."
+    hapus.update(utuh_idx[:tarik_p])
+    utuh_sisa = utuh_idx[tarik_p:]
+
+    need_d, need_e = max(0, safe_int(tarik_d)), max(0, safe_int(tarik_e))
+    for i in kandidat:
+        if need_d <= 0 and need_e <= 0:
+            break
+        if i in hapus or not _is_frac(recs[i]):
+            continue
+        p_v, e_v = parse_keterangan(recs[i].get('Keterangan'))
+        ambil_d, ambil_e = min(p_v, need_d), min(e_v, need_e)
+        need_d -= ambil_d
+        need_e -= ambil_e
+        sisa_d, sisa_e = p_v - ambil_d, e_v - ambil_e
+        if sisa_d <= 0 and sisa_e <= 0:
+            hapus.add(i)
+        else:
+            recs[i]['Keterangan'] = format_keterangan(sisa_d, sisa_e)
+    # Pecahan yang dulu tergabung menjadi palet penuh: bongkar 1 palet utuh
+    if need_d > 0 and utuh_sisa and unit_per_pallet > need_d and need_e == 0:
+        i_b = utuh_sisa[0]
+        recs[i_b]['Keterangan'] = format_keterangan(unit_per_pallet - need_d, 0)
+        need_d = 0
+    if need_d > 0 or need_e > 0:
+        return None, (f"Pecahan Lot {lot_c} di lorong ini tidak cukup untuk ditarik "
+                      f"(kurang {need_d} dus/sak, {need_e} pcs).")
+
+    hasil = [d for i, d in enumerate(recs) if i not in hapus]
+    return sorted(hasil, key=lambda x: safe_float(x.get('Pallet Ke'), 0.0)), ""
+
+
+
 def parse_porsi_lot_log(teks: str) -> list:
     """Membaca tag `[PORSI LOT: A=5 + B=5]` (porsi per lot yang benar-benar keluar) dari log mutasi."""
     m = re.search(r'\[PORSI\s*LOT\s*:\s*([^\]]+)\]', clean_str(teks), flags=re.IGNORECASE)
@@ -911,7 +1013,7 @@ def summarize_lot_groups(baris_records):
     return groups
 
 
-def apply_slot_reduction(records_list, baris_num, g_key, sisa_utuh, sisa_dus, sisa_pcs, catatan_tambahan="", unit_per_pallet=0):
+def apply_slot_reduction(records_list, baris_num, g_key, sisa_utuh, sisa_dus, sisa_pcs, catatan_tambahan="", unit_per_pallet=0, sisi_ambil=None):
     """
     Mengurangi slot dari baris rak secara immutable.
     Jika grup merupakan palet campur 2 lot (`[CAMPUR 2 LOT: L1=Q1 + L2=Q2]`), pengurangan dus/sak
@@ -926,7 +1028,15 @@ def apply_slot_reduction(records_list, baris_num, g_key, sisa_utuh, sisa_dus, si
         return None, "empty"
 
     df_lot['Pallet Ke'] = pd.to_numeric(df_lot['Pallet Ke'], errors='coerce').fillna(0)
-    df_lot = df_lot.sort_values('Pallet Ke', ascending=False)
+    # Sisi ambil: lorong 1 jenis item -> DEPAN (FIFO); lorong campur -> sisi dengan penghalang paling sedikit
+    if sisi_ambil is None:
+        lorong_ini = [
+            (d.get('Pallet Ke'), d.get('Part Number')) for d in records_list
+            if is_same_baris(d, baris_num) and is_valid_item(d)
+        ]
+        sisi_ambil = tentukan_sisi_ambil(lorong_ini, df_lot['Pallet Ke'].tolist())['sisi']
+    dari_belakang = clean_str(sisi_ambil).upper() == "BELAKANG"
+    df_lot = df_lot.sort_values('Pallet Ke', ascending=not dari_belakang)
 
     slot_tambahan = 1 if (sisa_dus > 0 or sisa_pcs > 0) else 0
     total_slot_sisa = sisa_utuh + slot_tambahan
@@ -936,7 +1046,11 @@ def apply_slot_reduction(records_list, baris_num, g_key, sisa_utuh, sisa_dus, si
     out_qty = len(df_lot) - total_slot_sisa
     pallets_to_remove = df_lot['Pallet Ke'].head(out_qty).tolist() if out_qty > 0 else []
     sisa_pallets = df_lot[~df_lot['Pallet Ke'].isin(pallets_to_remove)]
-    max_sisa_pallet = sisa_pallets['Pallet Ke'].max() if not sisa_pallets.empty else None
+    # Slot sisa yang menjadi pecahan = slot sisa terdekat dengan sisi ambil
+    if sisa_pallets.empty:
+        max_sisa_pallet = None
+    else:
+        max_sisa_pallet = sisa_pallets['Pallet Ke'].max() if dari_belakang else sisa_pallets['Pallet Ke'].min()
 
     updated_records = []
     for orig_d in records_list:
@@ -1731,9 +1845,26 @@ with tab2:
 
                         has_changes = True
                         cat_palet = f"{kat_keluar}: {teks_tujuan}" if teks_tujuan else (kat_keluar if kat_keluar in ["WIP", "EC"] else "")
+                        lorong_out = [
+                            (d.get('Pallet Ke'), d.get('Part Number')) for d in data_rak_ini
+                            if is_same_baris(d, b_pilih) and is_valid_item(d)
+                        ]
+                        pallet_grup_out = [
+                            d.get('Pallet Ke') for d in data_rak_ini
+                            if match_g_key(d, g_key) and is_same_baris(d, b_pilih) and is_valid_item(d)
+                        ]
+                        sisi_out = tentukan_sisi_ambil(lorong_out, pallet_grup_out)['sisi']
+                        # Porsi per lot palet campur yang keluar (lot lama habis dulu)
+                        if len(pairs_before) == 2:
+                            unit_keluar = (kel_p * (unit_per_plt_out or (q1 + q2))) + kel_d
+                            ambil_l1 = min(q1, unit_keluar)
+                            ambil_l2 = min(q2, max(0, unit_keluar - ambil_l1))
+                            porsi_isi = " + ".join(f"{lx}={qx}" for lx, qx in ((l1, ambil_l1), (l2, ambil_l2)) if qx > 0)
+                            if porsi_isi:
+                                campur_out_note += f" | [PORSI LOT: {porsi_isi}]"
                         updated_rak, err_code = apply_slot_reduction(
                             data_rak_ini, b_pilih, g_key, sisa_utuh, sisa_dus, sisa_pcs, cat_palet,
-                            unit_per_pallet=unit_per_plt_out
+                            unit_per_pallet=unit_per_plt_out, sisi_ambil=sisi_out
                         )
                         if err_code == "empty":
                             error_msg = f"❌ Data Lot {l} tidak ditemukan di rak terkini. Silakan klik 'Cari Data Rak' ulang."
@@ -1763,6 +1894,7 @@ with tab2:
                             f"Keluar: {kel_p}P {kel_d}{satuan_lbl}"
                             + (f" ({diff_pcs:,} pcs)" if diff_pcs > 0 else "")
                             + campur_out_note
+                            + f" | Sisi Ambil: {sisi_out}" + (" (Lorong Campur)" if sisi_out == "BELAKANG" else "")
                         )
 
                         logs_to_write.append((
@@ -2145,50 +2277,43 @@ with tab4:
                                         'Catatan': (cat_campur_rev if rk_pal == 0 else ''), 'Approval QC': '', 'Jadwal Kirim': '', 'Target Penerima': ''
                                     })
                             baris_sorted = sorted(baris_rev, key=lambda x: safe_float(x.get('Pallet Ke'), 0.0))
-                            combined_baris = update_bayangan_baris(baris_sorted + rest_records, rk_kol, rk_baris)
-                        else:
-                            stok_lot = hitung_ringkasan_stok_lot(baris_rev, df_master_log).get((rk_pn, rk_lot))
-                            if not stok_lot:
-                                sukses_rev, err_rev = False, f"❌ Stok Lot {rk_lot} tidak ditemukan di Rak {rk_kol}-{rk_baris} untuk ditarik kembali."
+                            # Kembalikan ke sisi tempat barang diambil (log baru mencatat 'Sisi Ambil';
+                            # log lama dulu dipotong dari BELAKANG)
+                            if sisi_ambil_dari_log(target_log) == "DEPAN":
+                                combined_baris = update_bayangan_baris(rest_records + baris_sorted, rk_kol, rk_baris)
                             else:
-                                _, _, _, diff_p = hitung_konversi_mutasi_pcs(
-                                    df_master_log, rk_pn,
-                                    stok_lot['utuh'], stok_lot['dus'], stok_lot['pcs_ec'],
-                                    max(0, stok_lot['utuh'] - rk_pal),
-                                    max(0, stok_lot['dus'] - rk_pec),
-                                    max(0, stok_lot['pcs_ec'] - rk_ec_only)
+                                combined_baris = update_bayangan_baris(baris_sorted + rest_records, rk_kol, rk_baris)
+                        else:
+                            # Tarik stok inbound yang salah: cocokkan Part Number + Lot saja (palet bayangan &
+                            # beda catatan ikut terhitung), ditarik dari sisi tempat palet tersebut masuk.
+                            sisi_masuk_rev = sisi_masuk_dari_log(target_log)
+                            stok_sebelum = hitung_ringkasan_stok_lot(baris_rev, df_master_log).get((rk_pn, rk_lot))
+                            updated_baris, err_c = tarik_stok_reversal_inbound(
+                                baris_rev, rk_pn, rk_lot, rk_pal, rk_pec, rk_ec_only, sisi_masuk_rev,
+                                unit_per_pallet=(isi_p_rev // pcs_s_rev) if (isi_p_rev > 0 and pcs_s_rev > 0) else 0
+                            )
+                            if err_c or not stok_sebelum:
+                                sukses_rev, err_rev = False, f"❌ Reversal dibatalkan di Rak {rk_kol}-{rk_baris}: {err_c or 'stok lot tidak ditemukan.'}"
+                            else:
+                                # Pengecekan akhir: stok lot harus berkurang TEPAT sejumlah transaksi yang dibalik
+                                stok_sesudah = hitung_ringkasan_stok_lot(updated_baris, df_master_log).get(
+                                    (rk_pn, rk_lot), {'utuh': 0, 'dus': 0, 'pcs_ec': 0, 'tot_pcs': 0}
                                 )
-                                if diff_p == -1 or (stok_lot['tot_pcs'] < rk_pcs_tot and isi_p_rev > 0):
-                                    sukses_rev, err_rev = False, f"❌ Stok fisik Lot {rk_lot} di Rak {rk_kol}-{rk_baris} sudah berkurang, tidak cukup untuk ditarik."
+                                if isi_p_rev > 0:
+                                    harus_turun = (rk_pal * isi_p_rev) + (rk_pec * pcs_s_rev) + rk_ec_only
+                                    turun_aktual = stok_sebelum['tot_pcs'] - stok_sesudah['tot_pcs']
+                                    cocok_rev = (turun_aktual == harus_turun)
                                 else:
-                                    target_sisa_pcs = max(0, stok_lot['tot_pcs'] - rk_pcs_tot) if isi_p_rev > 0 else 0
-                                    if isi_p_rev > 0 and pcs_s_rev > 0:
-                                        sisa_u_baru = target_sisa_pcs // isi_p_rev
-                                        rem_u = target_sisa_pcs % isi_p_rev
-                                        sisa_d_baru = rem_u // pcs_s_rev
-                                        sisa_e_baru = rem_u % pcs_s_rev
-                                    else:
-                                        sisa_u_baru = max(0, stok_lot['utuh'] - rk_pal)
-                                        sisa_d_baru = max(0, stok_lot['dus'] - rk_pec)
-                                        sisa_e_baru = max(0, stok_lot['pcs_ec'] - rk_ec_only)
-
-                                    sample_match = next(
-                                        (d for d in baris_rev if clean_str(d.get('Part Number')).upper() == rk_pn and clean_str(d.get('Lot Number')) == rk_lot),
-                                        None
+                                    turun_aktual = stok_sebelum['utuh'] - stok_sesudah['utuh']
+                                    harus_turun = rk_pal
+                                    cocok_rev = (turun_aktual == harus_turun)
+                                if not cocok_rev:
+                                    sukses_rev, err_rev = False, (
+                                        f"❌ Reversal dibatalkan: stok Lot {rk_lot} hanya bisa berkurang {turun_aktual:,} "
+                                        f"dari seharusnya {harus_turun:,}. Periksa data rak lewat menu Koreksi."
                                     )
-                                    g_key_rev = make_g_key(
-                                        sample_match.get('Lot Number'), sample_match.get('Nama Produk'),
-                                        sample_match.get('Catatan'), sample_match.get('Jadwal Kirim'),
-                                        sample_match.get('Target Penerima')
-                                    )
-                                    updated_baris, err_c = apply_slot_reduction(baris_rev, rk_baris, g_key_rev, sisa_u_baru, sisa_d_baru, sisa_e_baru)
-                                    if err_c:
-                                        sukses_rev, err_rev = False, f"❌ Gagal mengurangi slot: {err_c}"
-                                    else:
-                                        combined_baris = update_bayangan_baris(
-                                            sorted(updated_baris, key=lambda x: safe_float(x.get('Pallet Ke'), 0.0)),
-                                            rk_kol, rk_baris
-                                        )
+                                else:
+                                    combined_baris = update_bayangan_baris(updated_baris, rk_kol, rk_baris)
 
                         if not sukses_rev:
                             st.error(err_rev)
