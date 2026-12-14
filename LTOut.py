@@ -51,6 +51,7 @@ DEFAULT_STATE = {
     'pilih_lot': None,
     'pilih_catatan_rak': None,
     'pilih_campur_detail': None,
+    'pilih_campur_pairs': None,
     'max_pallet': None,
     'max_dus': None,
     'max_eceran': None,
@@ -74,7 +75,7 @@ for key, def_val in DEFAULT_STATE.items():
 
 RESET_KEYS_ALL = [
     'pilih_kolom', 'pilih_baris', 'kategori', 'gramasi', 'item', 'pilih_part',
-    'pilih_lot', 'pilih_catatan_rak', 'pilih_campur_detail',
+    'pilih_lot', 'pilih_catatan_rak', 'pilih_campur_detail', 'pilih_campur_pairs',
     'max_pallet', 'max_dus', 'max_eceran',
     'mode_transaksi', 'in_cart', 'in_jenis_inbound', 'in_lot', 'in_qty_p',
     'in_qty_c', 'in_tipe_c', 'in_sisi_masuk', 'in_rak_skip', 'alokasi_terpilih',
@@ -156,17 +157,18 @@ def parse_tag_campur_2_lot(catatan_str: str) -> list:
     s = core.clean_str(catatan_str)
     if not s:
         return []
-    m = re.search(
-        r'\[CAMPUR 2 LOT:\s*([^=\]]+)=\s*(\d+)\s*\+\s*([^=\]]+)=\s*(\d+)\s*\]',
-        s,
-        flags=re.IGNORECASE,
-    )
+    # Format standar: [CAMPUR 2 LOT: A=x + B=y]; format lama hasil inbound: [CAMPUR 2 LOT: A=x | B=y]
+    m = re.search(r'\[CAMPUR\s*2\s*LOT\s*:\s*([^\]]+)\]', s, flags=re.IGNORECASE)
     if not m:
         return []
-    return [
-        (core.clean_str(m.group(1)), safe_int(m.group(2), 0)),
-        (core.clean_str(m.group(3)), safe_int(m.group(4), 0)),
-    ]
+    hasil = []
+    for seg in re.split(r'\s*[|+]\s*', m.group(1)):
+        if "=" in seg:
+            lot_part, qty_part = seg.rsplit("=", 1)
+            lot_c = core.clean_str(lot_part)
+            if lot_c:
+                hasil.append((lot_c, safe_int(qty_part, 0)))
+    return hasil
 
 
 def strip_tag_campur_2_lot(catatan_str: str) -> str:
@@ -777,6 +779,7 @@ elif st.session_state.slide == 2:
                     'Catatan_Display': catatan_display,
                     'Is_Campur': is_campur,
                     'Campur_Detail': campur_detail,
+                    'Campur_Pairs': list(campur_totals.items()),
                     'Pallet': jml_utuh,
                     'Dus': jml_pec,
                     'Eceran': jml_ec,
@@ -804,6 +807,7 @@ elif st.session_state.slide == 2:
                 st.session_state.pilih_lot = item_rak['Lot Number']
                 st.session_state.pilih_catatan_rak = item_rak['Catatan']
                 st.session_state.pilih_campur_detail = item_rak.get('Campur_Detail', '')
+                st.session_state.pilih_campur_pairs = item_rak.get('Campur_Pairs') or []
                 st.session_state.max_pallet = item_rak['Pallet']
                 st.session_state.max_dus = item_rak['Dus']
                 st.session_state.max_eceran = item_rak['Eceran']
@@ -1003,8 +1007,20 @@ elif st.session_state.slide == 3:
                         f"Keluar: {turun_pallet_eq}P {turun_dus_eq}{sat_kode} | "
                         f"Sisa Rak: {sisa_pallet_final}P {sisa_dus_final}{sat_kode}"
                     )
+                    # Porsi per lot yang benar-benar keluar dari palet campur (lot lama dihabiskan dulu) -> dasar COA
+                    pairs_campur_pilih = st.session_state.get("pilih_campur_pairs") or []
+                    porsi_keluar = []
+                    if len(pairs_campur_pilih) >= 2:
+                        tag_komp_tmp = core.format_tag_campur_2_lot(
+                            pairs_campur_pilih[0][0], pairs_campur_pilih[0][1],
+                            pairs_campur_pilih[1][0], pairs_campur_pilih[1][1],
+                        )
+                        porsi_keluar = core.hitung_porsi_ambil_campur(tag_komp_tmp, qty_unit_keluar)["ambil"]
+                    tag_porsi_keluar = core.format_tag_porsi_lot(porsi_keluar)
                     if campur_detail_pilih:
-                        teks_keterangan += f" | Campur: {campur_detail_pilih}"
+                        teks_keterangan += f" | Komposisi Rak: {campur_detail_pilih}"
+                    if tag_porsi_keluar:
+                        teks_keterangan += f" | Dimuat per Lot: {tag_porsi_keluar}"
                     if ada_koreksi_fisik:
                         teks_keterangan += f" [Koreksi Fisik dari {sisa_p_hitung}P {sisa_d_hitung}{sat_kode}]"
                     if catatan_operator.strip():
@@ -1023,7 +1039,10 @@ elif st.session_state.slide == 3:
                         f"📍 <b>Asal Rak:</b> {k_pilih}-{b_pilih} ➔ <b>KELUAR GUDANG</b>\n"
                         f"🏷️ <b>Lot:</b> <code>{core.escape_html(lot_pilih)}</code>\n"
                     )
-                    if campur_detail_pilih:
+                    if porsi_keluar:
+                        porsi_txt = " + ".join(f"{l_p} ({q_p} {satuan})" for l_p, q_p in porsi_keluar)
+                        pesan_tele += f"🔀 <b>Keluar per Lot (Palet Campur):</b> <i>{core.escape_html(porsi_txt)}</i>\n"
+                    elif campur_detail_pilih:
                         pesan_tele += f"🔀 <b>Komposisi Palet Campur:</b> <i>{core.escape_html(campur_detail_pilih)}</i>\n"
                     pesan_tele += (
                         f"📊 <b>Keluar:</b> <b>{selisih_pcs_total:,} Pcs</b> ({turun_pallet_eq} Pallet, {turun_dus_eq} {satuan})\n"
@@ -1043,7 +1062,7 @@ elif st.session_state.slide == 3:
                     st.toast(msg_sukses, icon="✅")
                     for k in [
                         'pilih_kolom', 'pilih_baris', 'item', 'pilih_part',
-                        'pilih_lot', 'pilih_catatan_rak', 'pilih_campur_detail',
+                        'pilih_lot', 'pilih_catatan_rak', 'pilih_campur_detail', 'pilih_campur_pairs',
                         'max_pallet', 'max_dus', 'max_eceran'
                     ]:
                         st.session_state[k] = None
