@@ -400,6 +400,112 @@ def batalkan_sisipan_produksi(sisipan_ids: list):
     }).in_("id", ids).execute()
 
 
+# ==========================================================
+# RESERVASI OTOMATIS PALET SAAT PICKING LIST DIBUKA (2 FORKLIFT)
+# ==========================================================
+# Saat forklift membuka picking list customer, palet yang dipilih/direkomendasikan untuknya
+# dicatat sementara. Forklift lain (customer lain) melihat stok tsb sebagai "dipesan" dan
+# diarahkan ke palet FIFO berikutnya. Dilepas saat KONFIRMASI, saat kembali ke pilih customer,
+# atau otomatis kedaluwarsa (BATAS_JAM_RESERVASI).
+TBL_RESERVASI_OUTBOUND = "wms_reservasi_outbound"
+BATAS_JAM_RESERVASI = 3
+SEGARKAN_RESERVASI_MENIT = 15
+
+
+def muat_reservasi_lain(jk_aktif: str, cust_aktif: str) -> dict:
+    """{uid 'Lokasi_PN_Lot': {'units', 'info'}} milik customer LAIN yang masih aktif. Tabel belum ada -> {}."""
+    hasil = {}
+    try:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        res = (
+            supabase.table(TBL_RESERVASI_OUTBOUND)
+            .select("*")
+            .gt("expires_at", now_iso)
+            .limit(2000)
+            .execute()
+        )
+    except Exception:
+        return hasil
+    for r in (res.data or []):
+        if (core.clean_str(r.get("jadwal_kirim")) == core.clean_str(jk_aktif)
+                and core.clean_str(r.get("target_penerima")) == core.clean_str(cust_aktif)):
+            continue
+        uid = f"{core.clean_str(r.get('lokasi'))}_{core.clean_str(r.get('part_number')).upper()}_{core.clean_str(r.get('lot_number'))}"
+        ent = hasil.setdefault(uid, {"units": 0, "info": []})
+        ent["units"] += safe_int(r.get("qty_unit"), 0)
+        info_r = f"{core.clean_str(r.get('operator'))} ({core.clean_str(r.get('target_penerima'))})"
+        if info_r not in ent["info"]:
+            ent["info"].append(info_r)
+    return hasil
+
+
+def terapkan_reservasi_ke_stok(df_app: pd.DataFrame, reservasi_lain: dict) -> pd.DataFrame:
+    """Mengurangi stok tersedia per lokasi-lot sebesar palet yang sedang dipesan forklift lain."""
+    if df_app is None or df_app.empty or not reservasi_lain:
+        return df_app
+    df_res = df_app.copy()
+    df_res["Dipesan_Lain"] = ""
+    drop_idx = []
+    for idx_r, r in df_res.iterrows():
+        uid = f"{r['Lokasi']}_{r['Part Number']}_{r['Lot Number']}"
+        resv = reservasi_lain.get(uid)
+        if not resv:
+            continue
+        u_per_p, _, _ = get_konversi_palet_item(r["Part Number"], r.get("Nama Produk", ""))
+        if u_per_p > 0:
+            tot_u = (int(r["Pallet"]) * u_per_p) + int(r["Dus"])
+            sisa_u = max(0, tot_u - int(resv["units"]))
+            sisa_p, sisa_d = units_to_pd(sisa_u, u_per_p)
+        else:
+            sisa_p, sisa_d = max(0, int(r["Pallet"]) - int(resv["units"])), int(r["Dus"])
+        if sisa_p <= 0 and sisa_d <= 0:
+            drop_idx.append(idx_r)
+            continue
+        df_res.at[idx_r, "Pallet"] = sisa_p
+        df_res.at[idx_r, "Dus"] = sisa_d
+        df_res.at[idx_r, "Dipesan_Lain"] = ", ".join(resv["info"])
+    return df_res.drop(index=drop_idx)
+
+
+def simpan_reservasi_picking(jk_aktif: str, cust_aktif: str, operator_name: str, daftar_ambil: list):
+    """Mengganti reservasi milik (jadwal, customer) ini dengan pilihan picking terbaru. Gagal -> diam."""
+    try:
+        supabase.table(TBL_RESERVASI_OUTBOUND).delete().eq(
+            "jadwal_kirim", core.clean_str(jk_aktif)
+        ).eq("target_penerima", core.clean_str(cust_aktif)).execute()
+        exp_iso = (datetime.now(timezone.utc) + timedelta(hours=BATAS_JAM_RESERVASI)).isoformat()
+        rows = []
+        for it in daftar_ambil:
+            u_per_p, _, _ = get_konversi_palet_item(it["Part Number"], it.get("Nama Produk", ""))
+            units = (safe_int(it.get("Turun_P"), 0) * u_per_p) + safe_int(it.get("Turun_D"), 0) if u_per_p > 0 else safe_int(it.get("Turun_P"), 0)
+            if units <= 0:
+                continue
+            rows.append({
+                "jadwal_kirim": core.clean_str(jk_aktif),
+                "target_penerima": core.clean_str(cust_aktif),
+                "operator": core.clean_str(operator_name),
+                "lokasi": core.clean_str(it.get("Lokasi")),
+                "part_number": core.clean_str(it.get("Part Number")).upper(),
+                "lot_number": core.clean_str(it.get("Lot Number")),
+                "qty_unit": int(units),
+                "expires_at": exp_iso,
+            })
+        if rows:
+            supabase.table(TBL_RESERVASI_OUTBOUND).insert(rows).execute()
+    except Exception:
+        pass
+
+
+def lepas_reservasi_picking(jk_aktif: str, cust_aktif: str):
+    try:
+        supabase.table(TBL_RESERVASI_OUTBOUND).delete().eq(
+            "jadwal_kirim", core.clean_str(jk_aktif)
+        ).eq("target_penerima", core.clean_str(cust_aktif)).execute()
+    except Exception:
+        pass
+    st.session_state.get("_resv_sig_map", {}).pop(f"{jk_aktif}||{cust_aktif}", None)
+
+
 def batalkan_log_transaksi(log_ids: list):
     """
     Saat UNDO: log KELUAR/MASUK milik transaksi yang dibatalkan diubah menjadi arus KOREKSI
@@ -2191,6 +2297,7 @@ elif st.session_state.slide == 2:
     cust_aktif = st.session_state.out_customer_pilih
 
     if st.button("🔙 GANTI CUSTOMER / JADWAL"):
+        lepas_reservasi_picking(jk_aktif, cust_aktif)
         pindah_slide(1)
         st.rerun()
 
@@ -2199,6 +2306,16 @@ elif st.session_state.slide == 2:
 
     wl_aktif = bangunkan_peta_whitelist_rqc(df_jadwal_ppic, jk_aktif, cust_aktif)
     df_approved = scan_stok_approved_untuk_outbound(semua_data, jk_aktif, cust_aktif, df_jadwal_ppic)
+    # Palet yang sedang dipesan forklift lain (customer lain) tidak ditawarkan lagi -> FIFO lanjut ke palet berikutnya
+    reservasi_lain = muat_reservasi_lain(jk_aktif, cust_aktif)
+    df_approved = terapkan_reservasi_ke_stok(df_approved, reservasi_lain)
+    if reservasi_lain and not df_approved.empty and "Dipesan_Lain" in df_approved.columns:
+        dipesan_rows = df_approved[df_approved["Dipesan_Lain"] != ""]
+        if not dipesan_rows.empty:
+            st.caption(
+                "🔒 Sebagian palet di lokasi berikut sedang dipesan forklift lain dan tidak dihitung untuk customer ini: "
+                + "; ".join(f"{r['Lokasi']} (Lot {r['Lot Number']}) oleh {r['Dipesan_Lain']}" for _, r in dipesan_rows.iterrows())
+            )
 
     # Ringkasan Target Jadwal & Item yang Masih Menunggu QC
     df_j_detail = pd.DataFrame()
@@ -3028,6 +3145,20 @@ elif st.session_state.slide == 2:
         tot_turun_p = sum(x['Turun_P'] for x in daftar_eksekusi)
         tot_turun_d = sum(x['Turun_D'] for x in daftar_eksekusi)
 
+        # Simpan reservasi pilihan picking saat ini (hanya bila berubah / perlu diperpanjang)
+        sig_resv = tuple(sorted(
+            (x["Lokasi"], x["Part Number"], x["Lot Number"], int(x["Turun_P"]), int(x["Turun_D"]))
+            for x in daftar_eksekusi
+        ))
+        key_resv = f"{jk_aktif}||{cust_aktif}"
+        resv_map = st.session_state.setdefault("_resv_sig_map", {})
+        prev_resv = resv_map.get(key_resv)
+        now_ts = datetime.now(timezone.utc).timestamp()
+        if (not prev_resv or prev_resv[0] != sig_resv
+                or (now_ts - prev_resv[1]) > SEGARKAN_RESERVASI_MENIT * 60):
+            simpan_reservasi_picking(jk_aktif, cust_aktif, st.session_state.operator, daftar_eksekusi)
+            resv_map[key_resv] = (sig_resv, now_ts)
+
         if over_cap_errors:
             st.error(
                 "🚫 **Periksa kembali input berikut sebelum konfirmasi:**\n\n"
@@ -3263,6 +3394,7 @@ elif st.session_state.slide == 2:
                             "ec_items": ringkasan_ec,
                             "oke_sortir_items": luar_termuat,
                         }
+                        lepas_reservasi_picking(jk_aktif, cust_aktif)
                         st.toast(msg_sukses, icon="✅")
                         pindah_slide(3)
                         st.rerun()
