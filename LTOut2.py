@@ -5,6 +5,7 @@ import re
 from datetime import datetime, timedelta, timezone
 import pandas as pd
 import streamlit as st
+import aturan_kemasan as _ak
 from supabase import Client, create_client
 import wms_core as core
 from wms_core.db_store import hapus_draft_inbound, muat_draft_inbound
@@ -612,7 +613,7 @@ def parse_keterangan_stok(row_ket):
     ket_str = core.clean_str(row_ket).lower()
     if not ket_str or ket_str in ["nan", "none", "-", "utuh", "full"]:
         return 1, 0, 0
-    if not any(k in ket_str for k in ["pecahan", "eceran", "dus", "sak", "pcs"]):
+    if not any(k in ket_str for k in ["pecahan", "eceran", "dus", "sak", "impra", "pcs"]):
         return 1, 0, 0
 
     val_pecahan = 0
@@ -622,7 +623,7 @@ def parse_keterangan_stok(row_ket):
     if mp:
         val_pecahan += int(mp.group(1))
     else:
-        mp_unit = re.search(r"(\d+)\s*(?:dus|box|sak|sac)", ket_str)
+        mp_unit = re.search(r"(\d+)\s*(?:dus|box|sak|sac|impraboard|impra)", ket_str)
         if mp_unit:
             val_pecahan += int(mp_unit.group(1))
 
@@ -913,7 +914,7 @@ def get_max_slot_rak(kolom_id: str, baris_num: int, records_baris: list) -> int:
         for d in records_baris
         if core.clean_str(d.get("Part Number")) != ""
     ]
-    is_all_box = bool(valid_parts) and all(pn.endswith(("D", "G")) for pn in valid_parts)
+    is_all_box = bool(valid_parts) and all(_ak.is_kapasitas_dus(pn) for pn in valid_parts)
     if is_all_box:
         return 32 if baris_num <= 16 else 46
     return 31 if baris_num <= 16 else 44
