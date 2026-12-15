@@ -1080,6 +1080,22 @@ def hitung_cakupan_customer(
     }
 
 
+def hitung_kekurangan_total_item(target_pcs_list: list, approved_lots_list: list, lot_pool_map: dict) -> int:
+    """
+    Cek GABUNGAN untuk 1 item di 1 tanggal kirim: total kebutuhan semua customer vs total stok
+    lot yang sudah di-approve (lot yang sama tidak dihitung dobel walau di-approve untuk banyak customer).
+    Return kekurangan dalam Pcs (0 = cukup). Bila konversi Pcs tidak diketahui -> 0 (tidak dinilai).
+    """
+    tot_target = sum(safe_int(x, 0) for x in target_pcs_list)
+    if tot_target <= 0:
+        return 0
+    lot_union = set()
+    for lots in approved_lots_list:
+        lot_union.update(lots or [])
+    tot_approved = sum(safe_int(lot_pool_map[l]["Total Pcs"], 0) for l in lot_union if l in lot_pool_map)
+    return max(0, tot_target - tot_approved)
+
+
 def sinkronkan_approval_rak_untuk_lot(
     jk: str,
     pn: str,
@@ -1532,10 +1548,25 @@ if st.session_state['rqc_slide'] == 1:
             "Approved_D": cov_v["approved_d"],
             "Approved_Pcs": cov_v["approved_pcs"],
             "Approved_Lots": ", ".join(cov_v["approved_lot_names"]) if cov_v["approved_lot_names"] else "-",
+            "Approved_Lot_List": list(cov_v["approved_lot_names"]),
             "Status_Live": cov_v["status_live"],
         })
 
     df_cust_stat = pd.DataFrame(cust_status_rows)
+
+    # Cek GABUNGAN: lot yang sama di-approve untuk beberapa customer tidak boleh dihitung dobel
+    kurang_total_map = {}
+    for (jk_g, pn_g), g_g in df_cust_stat.groupby(['Jadwal Kirim', 'Part Number'], sort=False):
+        if len(g_g) < 2:
+            continue
+        _, lot_map_g = lot_cache_by_pn[pn_g]
+        kurang_g = hitung_kekurangan_total_item(
+            g_g['Target_Pcs'].tolist(), g_g['Approved_Lot_List'].tolist(), lot_map_g
+        )
+        if kurang_g > 0:
+            kurang_total_map[(jk_g, pn_g)] = kurang_g
+            idx_turun = g_g.index[g_g['Status_Live'] == 'QC_APPROVED']
+            df_cust_stat.loc[idx_turun, 'Status_Live'] = 'QC_PARTIAL'
     grouped_items_all = list(df_cust_stat.groupby(['Jadwal Kirim', 'Part Number'], sort=False))
 
     tot_item_cards = len(grouped_items_all)
@@ -1606,6 +1637,11 @@ if st.session_state['rqc_slide'] == 1:
                 f"📅 **{jk_card}** • Order Kirim: **{format_qty_ringkas(sum_tgt_p, sum_tgt_d, sat_card, sum_tgt_pcs)}** • "
                 f"Stok Bebas Rak: **{format_qty_ringkas(free_rak_p, free_rak_d, sat_card, free_rak_pcs)}**"
             )
+            if (jk_card, pn_card) in kurang_total_map:
+                st.warning(
+                    f"⚠️ Lot yang di-approve dipakai bersama beberapa customer dan **totalnya belum cukup** "
+                    f"(kurang **{kurang_total_map[(jk_card, pn_card)]:,} pcs**). Approve lot berikutnya."
+                )
 
             cust_lines_html = []
             for _, r in grp_i.iterrows():
@@ -1697,6 +1733,19 @@ else:
             )
         st.markdown("".join(cust_cards_html), unsafe_allow_html=True)
 
+    # Cek GABUNGAN semua customer item ini (lot yang sama tidak dihitung dobel)
+    kurang_total_item = hitung_kekurangan_total_item(
+        [cv["target_pcs"] for cv in cust_cov_map.values()],
+        [cv["approved_lot_names"] for cv in cust_cov_map.values()],
+        lot_pool_map,
+    ) if len(cust_cov_map) > 1 else 0
+    if kurang_total_item > 0:
+        st.warning(
+            f"⚠️ **Approval gabungan belum cukup.** Setiap customer tampak tercukupi, tetapi lot yang sama dipakai "
+            f"bersama sehingga total stok approved masih **kurang {kurang_total_item:,} pcs** untuk semua customer. "
+            "Approve lot berikutnya (urutan FIFO di bawah) untuk customer yang membutuhkan."
+        )
+
     # ----------------------------------------------------------
     # 🛟 LOT CADANGAN (1 LOT PER ITEM PER JADWAL)
     # ----------------------------------------------------------
@@ -1705,7 +1754,11 @@ else:
         for ent_c in parse_json_list(crow_c.get("approved_lots")):
             if ent_c.get("cadangan") and clean_str(ent_c.get("lot_number")) not in lots_cadangan_ada:
                 lots_cadangan_ada.append(clean_str(ent_c.get("lot_number")))
-    semua_customer_cukup = bool(cust_cov_map) and all(cv["is_approved_enough"] for cv in cust_cov_map.values())
+    semua_customer_cukup = (
+        bool(cust_cov_map)
+        and all(cv["is_approved_enough"] for cv in cust_cov_map.values())
+        and kurang_total_item == 0
+    )
 
     if semua_customer_cukup:
         with st.container(border=True):
@@ -1801,7 +1854,7 @@ else:
             tp for tp in all_customer_names
             if tp not in approved_by_custs
             and tp not in skipped_by_custs
-            and not cust_cov_map[tp]["is_approved_enough"]
+            and (not cust_cov_map[tp]["is_approved_enough"] or kurang_total_item > 0)
         ]
 
         campur_badge_html = (
