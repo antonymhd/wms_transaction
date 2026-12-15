@@ -1093,10 +1093,24 @@ elif st.session_state.slide == 3:
                     core.kirim_notif_telegram(pesan_tele)
 
                     core.get_all_racking_data.clear()
-                    msg_sukses = f"Outbound {turun_pallet_eq}P {turun_dus_eq}{satuan} ({selisih_pcs_total:,} Pcs) dari Rak {k_pilih}-{b_pilih} (KELUAR)."
+                    porsi_msg = (
+                        "  \n🔀 Keluar per lot: " + " + ".join(f"{l_p} ({q_p} {satuan})" for l_p, q_p in porsi_keluar)
+                        if porsi_keluar else ""
+                    )
+                    catatan_msg = f"  \n📝 {catatan_operator.strip()}" if catatan_operator.strip() else ""
+                    msg_sukses = (
+                        f"📦 {st.session_state.item} ({part_pilih}) • Lot {lot_pilih}  \n"
+                        f"📤 Keluar {turun_pallet_eq} Plt {turun_dus_eq} {satuan} ({selisih_pcs_total:,} pcs) "
+                        f"dari Rak {k_pilih}-{b_pilih} (sisi {sisi_eks})  \n"
+                        f"📉 Sisa rak: {sisa_pallet_final} Plt {sisa_dus_final} {satuan} • 👤 {st.session_state.operator}"
+                        f"{porsi_msg}{catatan_msg}"
+                    )
                     core.simpan_undo_firestore(PREFIX_APP, st.session_state.operator, backup_dict, msg_sukses, mode_label="OUTBOUND")
 
-                    st.toast(msg_sukses, icon="✅")
+                    st.toast(
+                        f"{st.session_state.item} • Lot {lot_pilih}: keluar {turun_pallet_eq} Plt {turun_dus_eq} {satuan} dari {k_pilih}-{b_pilih}",
+                        icon="✅",
+                    )
                     for k in [
                         'pilih_kolom', 'pilih_baris', 'item', 'pilih_part',
                         'pilih_lot', 'pilih_catatan_rak', 'pilih_campur_detail', 'pilih_campur_pairs', 'pilih_akses',
