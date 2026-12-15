@@ -1,5 +1,6 @@
 # LTOut.py
 import streamlit as st
+import aturan_kemasan as _ak
 import pandas as pd
 import re
 import copy
@@ -209,7 +210,7 @@ def parse_ket_detail(ket_str):
     s = core.clean_str(ket_str).lower()
     m_pec = re.search(r'pecahan\s*:?\s*(\d+)', s)
     if not m_pec:
-        m_pec = re.search(r'(\d+)\s*(?:dus|box|sak|sac)', s)
+        m_pec = re.search(r'(\d+)\s*(?:dus|box|sak|sac|impraboard|impra)', s)
     m_ec = re.search(r'eceran\s*:?\s*(\d+)', s)
     if not m_ec:
         m_ec = re.search(r'(\d+)\s*pcs', s)
@@ -244,7 +245,7 @@ def get_max_slot_baris(kolom_id: str, baris_num: int, records_baris: list) -> in
         for d in records_baris
         if core.clean_str(d.get("Part Number")) != ""
     ]
-    is_all_box = bool(valid_parts) and all(pn.endswith(("D", "G")) for pn in valid_parts)
+    is_all_box = bool(valid_parts) and all(_ak.is_kapasitas_dus(pn) for pn in valid_parts)
     if is_all_box:
         return 32 if baris_num <= 16 else 46
     return 31 if baris_num <= 16 else 44
