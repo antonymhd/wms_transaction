@@ -1354,6 +1354,56 @@ def terapkan_approve_semua_lot(
     return snap_rak, snap_jadwal_sebelum, len(lot_tersentuh)
 
 
+def terapkan_reset_semua_lot(
+    jk: str,
+    pn: str,
+    nm_produk: str,
+    customer_rows: list,
+    pic_stamp: str,
+    df_jadwal_semua: pd.DataFrame,
+    all_lot_fifo: list,
+    lot_pool_map: dict,
+):
+    """Mengembalikan SEMUA lot item ini (approve & skip) ke status netral untuk semua customer jadwal ini."""
+    snap_jadwal_sebelum = [copy.deepcopy(r) for r in customer_rows]
+    df_jadwal_sim = df_jadwal_semua.copy()
+    lot_tersentuh = set()
+    for crow in customer_rows:
+        app_list = parse_json_list(crow.get("approved_lots"))
+        skip_list = parse_json_list(crow.get("skipped_lots"))
+        if not app_list and not skip_list:
+            continue
+        lot_tersentuh.update(clean_str(x.get("lot_number")) for x in app_list + skip_list)
+        crow_updated = copy.deepcopy(crow)
+        crow_updated["approved_lots"] = []
+        crow_updated["skipped_lots"] = []
+        cov = hitung_cakupan_customer(crow_updated, lot_pool_map, all_lot_fifo)
+        update_jadwal_pengiriman_fields(crow.get("id"), {
+            "status": cov["status_live"], "approved_lots": [], "skipped_lots": [],
+        })
+        for idx_s in df_jadwal_sim[df_jadwal_sim['id'] == crow.get("id")].index:
+            df_jadwal_sim.at[idx_s, 'approved_lots'] = []
+            df_jadwal_sim.at[idx_s, 'skipped_lots'] = []
+            df_jadwal_sim.at[idx_s, 'Status'] = cov["status_live"]
+
+    snap_rak = {}
+    for ln in sorted(x for x in lot_tersentuh if x):
+        snap_rak = sinkronkan_approval_rak_untuk_lot(jk, pn, ln, df_jadwal_sim, snap_rak)
+
+    if lot_tersentuh:
+        cust_joined = ", ".join(clean_str(r.get("Target Penerima")) for r in customer_rows)
+        catat_log_mutasi(
+            "RESET STATUS LOT QC (SEMUA)", "RQC", "0", nm_produk, pn, f"{len(lot_tersentuh)} lot",
+            0, 0, 0,
+            keterangan=f"Reset semua status lot ({', '.join(sorted(lot_tersentuh))}) untuk [{cust_joined}] ({jk})",
+            tujuan_kategori=f"RESET QC: {cust_joined}",
+            detail_sistem="Semua approve & skip item ini dikembalikan netral",
+            total_pcs=0,
+            operator_name=pic_stamp,
+        )
+    return snap_rak, snap_jadwal_sebelum, len(lot_tersentuh)
+
+
 # ==========================================================
 # 6. GERBANG LOGIN 3 PIC RQC (PIN 4 DIGIT DARI TOML STREAMLIT)
 # ==========================================================
@@ -1892,6 +1942,44 @@ else:
                         st.error(f"❌ Gagal approve semua lot: {e_all}")
 
     # ----------------------------------------------------------
+    # 🔄 RESET SEMUA APPROVAL & SKIP ITEM INI
+    # ----------------------------------------------------------
+    ada_status_item = any(
+        cust_cov_map[tp]["approved_lot_names"] or cust_cov_map[tp]["skipped_lot_names"]
+        for tp in all_customer_names
+    )
+    if ada_status_item:
+        with st.expander("🔄 Reset Semua Approval / Skip Item Ini", expanded=False):
+            st.caption(
+                "Semua lot item ini (approve maupun skip) dikembalikan netral untuk semua customer jadwal ini. "
+                "Untuk 1 lot saja, pakai tombol 🔄 Reset di kartu lot-nya."
+            )
+            yakin_reset = st.checkbox("Ya, reset semua status lot item ini", key=f"chk_reset_semua_{sel_jk}_{sel_pn}")
+            if st.button("🔄 RESET SEMUA", use_container_width=True, disabled=not yakin_reset,
+                         key=f"btn_reset_semua_{sel_jk}_{sel_pn}"):
+                with st.spinner("Mereset semua status lot..."):
+                    try:
+                        snap_r, snap_j, n_rs = terapkan_reset_semua_lot(
+                            jk=sel_jk, pn=sel_pn, nm_produk=nm_item, customer_rows=customer_rows,
+                            pic_stamp=pic_audit_stamp, df_jadwal_semua=df_jadwal_all,
+                            all_lot_fifo=all_lot_fifo, lot_pool_map=lot_pool_map,
+                        )
+                        clear_rqc_caches()
+                        st.session_state.update({
+                            'undo_rak_dict': snap_r,
+                            'undo_jadwal_rows': snap_j,
+                            'action_msg': (
+                                f"**RESET SEMUA** • {nm_item} (`{sel_pn}`)  \n"
+                                f"🔄 {n_rs} lot dikembalikan netral  \n"
+                                f"🏢 Untuk: **{', '.join(all_customer_names)}** • 📅 Jadwal {sel_jk}"
+                            ),
+                            'action_status': 'DONE',
+                        })
+                        st.rerun()
+                    except Exception as e_rs:
+                        st.error(f"❌ Gagal mereset: {e_rs}")
+
+    # ----------------------------------------------------------
     # 🛟 LOT CADANGAN (1 LOT PER ITEM PER JADWAL)
     # ----------------------------------------------------------
     lots_cadangan_ada = []
@@ -2071,6 +2159,40 @@ else:
                         except Exception as e:
                             st.error(f"❌ Gagal menyimpan approval: {e}")
 
+            tagged_custs_this_lot = list(dict.fromkeys(approved_by_custs + skipped_by_custs))
+            if tagged_custs_this_lot:
+                if st.button(
+                    f"🔄 Reset Lot {lt_name} (kembali netral)",
+                    use_container_width=True,
+                    key=f"btn_reset_{sel_jk}_{sel_pn}_{idx_lot}_{lt_name}"
+                ):
+                    with st.spinner("Mereset status Lot..."):
+                        try:
+                            snap_r, snap_j = terapkan_aksi_venn_lot(
+                                jk=sel_jk,
+                                pn=sel_pn,
+                                nm_produk=nm_item,
+                                lot_obj=lot_obj,
+                                customer_rows=customer_rows,
+                                aksi="RESET",
+                                target_customers=tagged_custs_this_lot,
+                                alasan_skip="",
+                                pic_stamp=pic_audit_stamp,
+                                df_jadwal_semua=df_jadwal_all,
+                                all_lot_fifo=all_lot_fifo,
+                                lot_pool_map=lot_pool_map,
+                            )
+                            clear_rqc_caches()
+                            st.session_state.update({
+                                'undo_rak_dict': snap_r,
+                                'undo_jadwal_rows': snap_j,
+                                'action_msg': ringkas_aksi_lot("RESET (netral)", nm_item, sel_pn, sat_item, lot_obj, all_customer_names, sel_jk),
+                                'action_status': 'DONE',
+                            })
+                            st.rerun()
+                        except Exception as e:
+                            st.error(f"❌ Gagal mereset status Lot: {e}")
+
             # --- DIAGRAM VENN: PILIH CUSTOMER SPESIFIK / SKIP (TANPA KEYBOARD) ---
             with st.expander("⚙️ Atur Per Customer / Skip Lot Ini", expanded=False):
                 mode_venn = mobile_pills_single(
@@ -2183,37 +2305,3 @@ else:
                                     st.rerun()
                                 except Exception as e:
                                     st.error(f"❌ Gagal menyimpan status skip: {e}")
-
-                tagged_custs_this_lot = list(dict.fromkeys(approved_by_custs + skipped_by_custs))
-                if tagged_custs_this_lot:
-                    if st.button(
-                        f"🔄 Reset Status Lot {lt_name}",
-                        use_container_width=True,
-                        key=f"btn_reset_{sel_jk}_{sel_pn}_{idx_lot}_{lt_name}"
-                    ):
-                        with st.spinner("Mereset status Lot..."):
-                            try:
-                                snap_r, snap_j = terapkan_aksi_venn_lot(
-                                    jk=sel_jk,
-                                    pn=sel_pn,
-                                    nm_produk=nm_item,
-                                    lot_obj=lot_obj,
-                                    customer_rows=customer_rows,
-                                    aksi="RESET",
-                                    target_customers=tagged_custs_this_lot,
-                                    alasan_skip="",
-                                    pic_stamp=pic_audit_stamp,
-                                    df_jadwal_semua=df_jadwal_all,
-                                    all_lot_fifo=all_lot_fifo,
-                                    lot_pool_map=lot_pool_map,
-                                )
-                                clear_rqc_caches()
-                                st.session_state.update({
-                                    'undo_rak_dict': snap_r,
-                                    'undo_jadwal_rows': snap_j,
-                                    'action_msg': ringkas_aksi_lot("RESET (netral)", nm_item, sel_pn, sat_item, lot_obj, all_customer_names, sel_jk),
-                                    'action_status': 'DONE',
-                                })
-                                st.rerun()
-                            except Exception as e:
-                                st.error(f"❌ Gagal mereset status Lot: {e}")
