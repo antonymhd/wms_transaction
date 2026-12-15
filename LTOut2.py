@@ -507,6 +507,17 @@ def lepas_reservasi_picking(jk_aktif: str, cust_aktif: str):
     st.session_state.get("_resv_sig_map", {}).pop(f"{jk_aktif}||{cust_aktif}", None)
 
 
+def susun_pesan_muat(judul: str, cust: str, jk: str, baris_item: list, operator: str, tambahan: list = None, maks: int = 8) -> str:
+    """Pesan notifikasi transaksi yang lengkap (markdown, baris dipisah '  \\n'): judul, customer, item per baris, operator."""
+    baris = [f"{judul} • 🏢 {cust} • 📅 Jadwal {jk}"]
+    baris += [f"• {b}" for b in baris_item[:maks]]
+    if len(baris_item) > maks:
+        baris.append(f"• … dan {len(baris_item) - maks} baris lainnya")
+    baris += list(tambahan or [])
+    baris.append(f"👤 {operator}")
+    return "  \n".join(baris)
+
+
 def batalkan_log_transaksi(log_ids: list):
     """
     Saat UNDO: log KELUAR/MASUK milik transaksi yang dibatalkan diubah menjadi arus KOREKSI
@@ -1875,7 +1886,7 @@ core.render_progress_bar(
 undo_lt2 = st.session_state.get("ltout2_undo_payload")
 if undo_lt2:
     with st.container(border=True):
-        st.success(f"✅ **Transaksi Terakhir:** {undo_lt2.get('msg', '')}")
+        st.success(f"✅ **Transaksi Terakhir**  \n{undo_lt2.get('msg', '')}")
         cu1, cu2 = st.columns([1.4, 1])
         with cu1:
             if st.button("🔙 UNDO OUTBOUND KELUAR TERAKHIR", type="primary", use_container_width=True, key="btn_undo_ltout2_supa"):
@@ -1907,14 +1918,14 @@ if undo_lt2:
                             pecahan=0,
                             total_pcs=0,
                             tujuan_kategori="UNDO OUTBOUND",
-                            detail_sistem=undo_lt2.get("msg", ""),
+                            detail_sistem=str(undo_lt2.get("msg", "")).replace("  \n", " | "),
                             operator_name=st.session_state.operator,
-                            keterangan=f"Undo oleh {st.session_state.operator}: {undo_lt2.get('msg', '')}"
+                            keterangan=f"Undo oleh {st.session_state.operator}: " + str(undo_lt2.get('msg', '')).replace("  \n", " | ")
                         )
                         if hasattr(core.get_all_racking_data, "clear"):
                             core.get_all_racking_data.clear()
                         st.session_state.ltout2_undo_payload = None
-                        st.toast("⏪ Transaksi Outbound Keluar berhasil dibatalkan.", icon="⏪")
+                        st.toast(f"⏪ Dibatalkan: {str(undo_lt2.get('msg', '')).split('  ' + chr(10))[0]}", icon="⏪")
                         st.rerun()
                     except Exception as e_undo:
                         st.error(f"❌ Gagal melakukan Undo: {e_undo}")
@@ -2532,7 +2543,12 @@ elif st.session_state.slide == 2:
                                 + "\n".join(baris_tele_sp)
                                 + "\n⏳ <i>Mohon QC approve susulan di RQC sebelum cetak COA.</i>"
                             )
-                            msg_sp = f"Sisipan hasil produksi untuk {cust_aktif} ({jk_aktif}) dicatat — menunggu approval QC."
+                            msg_sp = susun_pesan_muat(
+                                "🏭 Sisipan Hasil Produksi (⏳ menunggu QC)", cust_aktif, jk_aktif,
+                                [f"{e['Nama Produk']} ({e['Part Number']}) • Lot {e['Lot Number']} • "
+                                 f"{format_qty_label(e['Turun_P'], e['Turun_D'], e['Satuan'])} ({e['Total_Pcs']:,} pcs)" for e in entri_sisipan],
+                                st.session_state.operator,
+                            )
                             st.session_state.ltout2_undo_payload = {
                                 "msg": msg_sp,
                                 "backup_kolom": {},
@@ -2542,7 +2558,7 @@ elif st.session_state.slide == 2:
                             }
                             if hasattr(muat_df_jadwal_pengiriman, "clear"):
                                 muat_df_jadwal_pengiriman.clear()
-                            st.toast(msg_sp, icon="🏭")
+                            st.toast(f"Sisipan produksi {cust_aktif} dicatat, menunggu approval QC.", icon="🏭")
                             st.rerun()
                         except Exception as e_sp:
                             st.error(f"❌ Gagal mencatat sisipan produksi: {e_sp}")
@@ -2580,7 +2596,11 @@ elif st.session_state.slide == 2:
                         )
                         core.kirim_notif_telegram(pesan_tele_os)
 
-                        msg_os = f"Pengiriman {cust_aktif} ({jk_aktif}) dari Luar Rak selesai dimuat."
+                        msg_os = susun_pesan_muat(
+                            "📦 KELUAR dari Luar Rak", cust_aktif, jk_aktif,
+                            [f"{x['Nama Produk']} ({x['Part Number']}) • Lot {x['Lot Number']} • {x['Qty']} {x['Satuan']}" for x in oke_sortir_customer],
+                            st.session_state.operator,
+                        )
                         st.session_state.ltout2_undo_payload = {
                             "msg": msg_os,
                             "backup_kolom": {},
@@ -2594,7 +2614,7 @@ elif st.session_state.slide == 2:
                             "ec_items": [],
                             "oke_sortir_items": oke_sortir_customer,
                         }
-                        st.toast(msg_os, icon="✅")
+                        st.toast(f"Muatan luar rak {cust_aktif} tercatat KELUAR.", icon="✅")
                         pindah_slide(3)
                         st.rerun()
                     except Exception as e_os:
@@ -3375,11 +3395,29 @@ elif st.session_state.slide == 2:
                         if hasattr(core.get_all_racking_data, "clear"):
                             core.get_all_racking_data.clear()
 
-                        msg_sukses = (
-                            f"Berhasil mencatat KELUAR {tot_turun_p}P"
-                            + (f" + {tot_turun_d} Pecahan" if tot_turun_d > 0 else "")
-                            + f" untuk {cust_aktif}"
-                            + (f" (+{len(ringkasan_ec)} penyesuaian EC)." if ringkasan_ec else ".")
+                        baris_msg = []
+                        for it_m in ringkasan_eks:
+                            isi_m, pcs_m = get_konversi_pcs_item(it_m['Part Number'], it_m.get('Nama Produk', ''))
+                            pcs_tot_m = (safe_int(it_m.get('Turun_P')) * isi_m) + (safe_int(it_m.get('Turun_D')) * pcs_m)
+                            cad_m = " • 🛟 cadangan" if it_m.get('Lot_Cadangan') else ""
+                            baris_msg.append(
+                                f"{it_m['Nama Produk']} ({it_m['Part Number']}) • Lot {it_m['Lot Number']} • "
+                                f"{format_qty_label(safe_int(it_m.get('Turun_P')), safe_int(it_m.get('Turun_D')), it_m['Satuan'])}"
+                                f" ({pcs_tot_m:,} pcs) • Rak {it_m['Kolom']}-{it_m['Baris']} ({it_m.get('Sisi_Ambil', 'DEPAN')}){cad_m}"
+                            )
+                        tambahan_msg = []
+                        if luar_termuat:
+                            tambahan_msg.append("📦 Luar rak: " + ", ".join(
+                                f"{x['Nama Produk']} {x['Qty']} {x['Satuan']} (Lot {x['Lot Number']})" for x in luar_termuat
+                            ))
+                        if ringkasan_ec:
+                            tambahan_msg.append("⚖️ EC: " + ", ".join(
+                                f"{x['EC_Jenis'].title()} {format_qty_label(x['EC_P'], x['EC_D'], x['Satuan'])} di {x['Kolom']}-{x['Baris']}"
+                                for x in ringkasan_ec
+                            ))
+                        msg_sukses = susun_pesan_muat(
+                            f"📤 KELUAR {tot_turun_p} Plt" + (f" + {tot_turun_d} pecahan" if tot_turun_d > 0 else ""),
+                            cust_aktif, jk_aktif, baris_msg, st.session_state.operator, tambahan_msg,
                         )
                         st.session_state.ltout2_undo_payload = {
                             "msg": msg_sukses,
@@ -3396,7 +3434,7 @@ elif st.session_state.slide == 2:
                             "oke_sortir_items": luar_termuat,
                         }
                         lepas_reservasi_picking(jk_aktif, cust_aktif)
-                        st.toast(msg_sukses, icon="✅")
+                        st.toast(f"Muatan {cust_aktif} tercatat KELUAR ({tot_turun_p} Plt).", icon="✅")
                         pindah_slide(3)
                         st.rerun()
 
@@ -3418,6 +3456,20 @@ elif st.session_state.slide == 3:
 
     st.success(f"✅ **Barang untuk `{cust_done}` (Jadwal `{jk_done}`) telah dicatat sebagai KELUAR dari stok gudang.**")
 
+    if items_done:
+        with st.container(border=True):
+            st.markdown("**🚚 Rincian Muatan dari Rak:**")
+            df_done = pd.DataFrame([{
+                "Item": x.get("Nama Produk", ""),
+                "Part Number": x.get("Part Number", ""),
+                "Lot": x.get("Lot Number", ""),
+                "Rak": f"{x.get('Kolom', '')}-{x.get('Baris', '')}",
+                "Sisi": x.get("Sisi_Ambil", "DEPAN"),
+                "Qty": format_qty_label(safe_int(x.get("Turun_P")), safe_int(x.get("Turun_D")), x.get("Satuan", "")),
+                "Catatan": "🛟 Lot cadangan" if x.get("Lot_Cadangan") else "",
+            } for x in items_done])
+            st.dataframe(df_done, hide_index=True, use_container_width=True)
+
     if sortir_done:
         with st.container(border=True):
             st.info("📦 **Muatan dari Luar Rak yang tercatat KELUAR:**")
@@ -3438,77 +3490,135 @@ elif st.session_state.slide == 3:
                     f"**{x_ec['EC_Jenis']} {qty_ec_str}** (Status: `EC`){ket_ec_s}"
                 )
 
-    with st.container(border=True):
-        st.markdown("#### 🛡️ Lapor Sisa Buffer / Batal Muat ke Admin PPIC")
+    with st.expander("↩️ Batal Muat: Kembalikan Palet ke Rak", expanded=False):
         st.caption(
-            "Jika setelah muat ke truk selesai ternyata ada palet cadangan/buffer yang tidak jadi naik truk, "
-            "laporkan di sini agar Admin PPIC mendapat notifikasi Telegram beserta rekomendasi rak masuk kembali."
+            "Pakai HANYA bila ada palet/pecahan yang sudah dicatat keluar tetapi TIDAK jadi naik truk. "
+            "Barang dicatat MASUK kembali ke rak asalnya (sisi tempat diambil), realisasi jadwal dikurangi, "
+            "dan qty di Laporan & COA ikut terkoreksi."
         )
-
-        if not items_done:
-            st.info("Tidak ada daftar item tarikan rak dari transaksi terakhir.")
+        items_batal = [x for x in items_done if not x.get("Porsi_Lot")]
+        if not items_batal:
+            st.info("Tidak ada item tarikan rak yang bisa dikembalikan dari transaksi terakhir.")
         else:
-            opsi_buf_items = [
-                f"{x['Nama Produk']} | Lot {x['Lot Number']} ({x['Part Number']})"
-                for x in items_done
+            opsi_batal = [
+                f"{x['Nama Produk']} | Lot {x['Lot Number']} | Rak {x['Kolom']}-{x['Baris']} "
+                f"(diambil {format_qty_label(safe_int(x.get('Turun_P')), safe_int(x.get('Turun_D')), x['Satuan'])})"
+                for x in items_batal
             ]
-            pilih_buf_lbl = st.selectbox("Pilih Item & Lot yang Tersisa / Batal Muat:", options=opsi_buf_items)
-            idx_buf = opsi_buf_items.index(pilih_buf_lbl)
-            it_buf = items_done[idx_buf]
-            satuan_buf = it_buf['Satuan']
+            pilih_batal = st.selectbox("Pilih item yang tidak jadi dimuat:", options=opsi_batal, key="batal_pilih")
+            it_bt = items_batal[opsi_batal.index(pilih_batal)]
+            satuan_bt = it_bt['Satuan']
+            max_p_bt = safe_int(it_bt.get('Turun_P'), 0)
+            u_pp_bt, _, _ = get_konversi_palet_item(it_bt['Part Number'], it_bt.get('Nama Produk', ''))
+            max_u_bt = (max_p_bt * u_pp_bt) + safe_int(it_bt.get('Turun_D'), 0) if u_pp_bt > 0 else max_p_bt
 
-            c_b1, c_b2 = st.columns(2)
-            with c_b1:
-                sisa_buf_p = st.number_input("Sisa Palet Utuh:", min_value=0, value=1, step=1, key="buf_sisa_p")
-            with c_b2:
-                sisa_buf_d = st.number_input(f"Sisa Pecahan ({satuan_buf}):", min_value=0, value=0, step=1, key="buf_sisa_d")
+            c_bt1, c_bt2 = st.columns(2)
+            with c_bt1:
+                bt_p = st.number_input("Palet Utuh Kembali:", min_value=0, max_value=max(max_p_bt, 0), value=0, step=1, key="batal_p")
+            with c_bt2:
+                bt_d = st.number_input(
+                    f"Pecahan Kembali ({satuan_bt}):", min_value=0,
+                    max_value=max(u_pp_bt - 1, safe_int(it_bt.get('Turun_D'), 0), 0), value=0, step=1, key="batal_d"
+                )
+            ket_bt = st.text_input("Alasan (wajib):", placeholder="Cth: Truk penuh / customer menolak 1 palet", key="batal_ket")
 
-            ket_buf = st.text_input(
-                "Keterangan Tambahan (Opsional):",
-                placeholder="Cth: Muatan truk penuh, sisa 1 palet masuk kembali ke rak",
-                key="buf_ket_input"
-            )
+            u_bt = (int(bt_p) * u_pp_bt) + int(bt_d) if u_pp_bt > 0 else int(bt_p)
+            sisi_bt = core.clean_str(it_bt.get("Sisi_Ambil")) or "DEPAN"
+            err_bt = ""
+            if u_bt <= 0:
+                err_bt = "Isi minimal 1 palet atau pecahan yang dikembalikan."
+            elif u_bt > max_u_bt:
+                err_bt = "Jumlah kembali melebihi jumlah yang diambil dari rak ini."
+            elif not ket_bt.strip():
+                err_bt = "Alasan wajib diisi."
+            if err_bt:
+                st.caption(f"ℹ️ {err_bt}")
+            else:
+                st.info(f"📍 Akan dicatat MASUK kembali ke **Rak {it_bt['Kolom']}-{it_bt['Baris']}** sisi **{sisi_bt}**.")
 
-            if st.button("📲 KIRIM LAPORAN SISA BUFFER KE TELEGRAM PPIC", type="primary", use_container_width=True):
-                if sisa_buf_p == 0 and sisa_buf_d == 0:
-                    st.warning("⚠️ Isi minimal 1 palet atau pecahan yang tersisa.")
-                else:
-                    with st.spinner("Mencari rekomendasi rak kembalinya & mengirim laporan..."):
-                        fresh_data = core.get_all_racking_data() or []
-                        saran_rak_str = "-"
-                        fn_kand = getattr(core, "hitung_kandidat_rak_inbound", None)
-                        if callable(fn_kand):
-                            lot_untuk_rek = it_buf['Lot Number'].split("+")[0].strip()
-                            df_rek_kembali = fn_kand(
-                                fresh_data,
-                                it_buf['Nama Produk'],
-                                it_buf['Part Number'],
-                                sisi_masuk="DEPAN",
-                                target_lot=lot_untuk_rek
-                            )
-                            if df_rek_kembali is not None and not df_rek_kembali.empty:
-                                top_raks = [
-                                    f"{rk['Loc']} ({rk['Status']})"
-                                    for _, rk in df_rek_kembali.head(3).iterrows()
-                                ]
-                                saran_rak_str = ", ".join(top_raks)
-
-                        pec_b_str = f" + {sisa_buf_d} {satuan_buf}" if sisa_buf_d > 0 else ""
-                        pesan_buf = (
-                            f"🛡️ <b>LAPORAN SISA BUFFER / BATAL MUAT - RACK NAVIGATOR</b>\n"
-                            f"━━━━━━━━━━━━━━━━━━\n"
-                            f"🏢 <b>Ex Customer:</b> {core.escape_html(cust_done)} ({core.escape_html(jk_done)})\n"
-                            f"📦 <b>Item:</b> {core.escape_html(it_buf['Nama Produk'])}\n"
-                            f"🏷️ <b>Lot:</b> <code>{core.escape_html(it_buf['Lot Number'])}</code>\n"
-                            f"📊 <b>Sisa Buffer:</b> <b>{sisa_buf_p} Palet{pec_b_str}</b>\n"
-                            f"📍 <b>Saran Rak Masuk Kembali (Depan):</b> {core.escape_html(saran_rak_str)}\n"
-                            f"👤 <b>Pelapor:</b> {core.escape_html(st.session_state.operator)}\n"
+            if st.button("↩️ CATAT KEMBALI KE RAK", type="primary", use_container_width=True,
+                         disabled=bool(err_bt), key="btn_batal_muat"):
+                with st.spinner("Mengembalikan stok ke rak & mengoreksi jadwal..."):
+                    try:
+                        kol_bt, bar_bt = core.clean_str(it_bt['Kolom']).upper(), safe_int(it_bt['Baris'])
+                        recs_bt, ver_bt = load_kolom_supabase(kol_bt)
+                        backup_bt = {kol_bt: copy.deepcopy(recs_bt)}
+                        baris_bt = sorted(
+                            [d for d in recs_bt if safe_int(d.get("Baris")) == bar_bt],
+                            key=lambda d: safe_float(d.get("Pallet Ke"), 0.0),
                         )
-                        if ket_buf.strip():
-                            pesan_buf += f"📝 <b>Catatan:</b> <i>{core.escape_html(ket_buf.strip())}</i>\n"
+                        lain_bt = [d for d in recs_bt if safe_int(d.get("Baris")) != bar_bt]
+                        p_add, d_add = units_to_pd(u_bt, u_pp_bt) if u_pp_bt > 0 else (int(bt_p), 0)
+                        slot_baru = []
+                        for _ in range(int(p_add)):
+                            slot_baru.append({"Keterangan": ""})
+                        if d_add > 0:
+                            slot_baru.append({"Keterangan": format_keterangan(int(d_add), 0)})
+                        for sl in slot_baru:
+                            sl.update({
+                                "Kolom": kol_bt, "Baris": float(bar_bt), "Pallet Ke": 0.0,
+                                "Part Number": core.clean_str(it_bt['Part Number']).upper(),
+                                "Lot Number": core.clean_str(it_bt['Lot Number']),
+                                "Nama Produk": core.clean_str(it_bt['Nama Produk']),
+                                "Catatan": "",
+                                "Approval QC": core.clean_str(it_bt.get('Approval_QC_Raw')),
+                                "Jadwal Kirim": "", "Target Penerima": "", "Status": "Terisi",
+                            })
+                        # Kembali ke sisi tempat diambil (lot lama -> umumnya DEPAN)
+                        baris_baru = (slot_baru + baris_bt) if sisi_bt == "DEPAN" else (baris_bt + slot_baru)
+                        save_kolom_supabase(
+                            kol_bt, lain_bt + reindex_dan_update_bayangan(baris_baru, kol_bt, bar_bt),
+                            expected_version=ver_bt,
+                        )
 
-                        core.kirim_notif_telegram(pesan_buf)
-                        st.success(f"📲 Laporan sisa buffer terkirim ke Telegram PPIC! (Saran rak: **{saran_rak_str}**)")
+                        isi_pal_bt, pcs_pec_bt = get_konversi_pcs_item(it_bt['Part Number'], it_bt.get('Nama Produk', ''))
+                        tot_pcs_bt = (int(p_add) * isi_pal_bt) + (int(d_add) * pcs_pec_bt)
+                        log_id_bt = catat_log_outbound_supabase(
+                            arus="MASUK",
+                            jenis="BATAL MUAT (KEMBALI KE RAK)",
+                            kolom=kol_bt,
+                            baris=bar_bt,
+                            produk=it_bt.get('Nama Produk', ''),
+                            part_num=it_bt['Part Number'],
+                            no_lot=it_bt['Lot Number'],
+                            pallet_utuh=int(p_add),
+                            pecahan=int(d_add),
+                            total_pcs=int(tot_pcs_bt),
+                            tujuan_kategori=f"BATAL MUAT: {cust_done}",
+                            detail_sistem=f"Jadwal {jk_done} | Batal Muat | Sisi: {sisi_bt}",
+                            operator_name=st.session_state.operator,
+                            keterangan=f"Batal muat untuk {cust_done} ({jk_done}): {ket_bt.strip()}",
+                        )
+                        bak_jdw_bt = sinkronkan_realisasi_ke_jadwal_db(jk_done, cust_done, [{
+                            "Part Number": it_bt['Part Number'],
+                            "Nama Produk": it_bt.get('Nama Produk', ''),
+                            "Turun_P": -int(p_add),
+                            "Turun_D": -int(d_add),
+                        }], None)
+                        st.session_state.ltout2_undo_payload = {
+                            "msg": f"Batal muat {format_qty_label(int(p_add), int(d_add), satuan_bt)} {it_bt['Nama Produk']} kembali ke Rak {kol_bt}-{bar_bt}.",
+                            "backup_kolom": backup_bt,
+                            "backup_jadwal": bak_jdw_bt,
+                            "log_ids": [log_id_bt] if log_id_bt is not None else [],
+                        }
+                        core.kirim_notif_telegram(
+                            f"↩️ <b>BATAL MUAT — KEMBALI KE RAK</b>\n"
+                            f"━━━━━━━━━━━━━━━━━━\n"
+                            f"🏢 <b>Customer:</b> {core.escape_html(cust_done)} ({core.escape_html(jk_done)})\n"
+                            f"📦 <b>Item:</b> {core.escape_html(it_bt['Nama Produk'])}\n"
+                            f"🏷️ <b>Lot:</b> <code>{core.escape_html(it_bt['Lot Number'])}</code>\n"
+                            f"📊 <b>Kembali:</b> <b>{format_qty_label(int(p_add), int(d_add), satuan_bt)}</b> ke Rak {kol_bt}-{bar_bt} ({sisi_bt})\n"
+                            f"📝 <b>Alasan:</b> <i>{core.escape_html(ket_bt.strip())}</i>\n"
+                            f"👤 <b>Operator:</b> {core.escape_html(st.session_state.operator)}"
+                        )
+                        if hasattr(core.get_all_racking_data, "clear"):
+                            core.get_all_racking_data.clear()
+                        st.success(
+                            f"✅ {format_qty_label(int(p_add), int(d_add), satuan_bt)} dicatat kembali ke Rak {kol_bt}-{bar_bt}. "
+                            "Realisasi jadwal & laporan pengiriman sudah terkoreksi."
+                        )
+                    except Exception as e_bt:
+                        st.error(f"❌ Gagal mencatat batal muat: {e_bt}")
 
     st.write("")
     if st.button("🏠 KEMBALI KE DAFTAR JADWAL PENGIRIMAN", use_container_width=True):
