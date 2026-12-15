@@ -1,4 +1,5 @@
 import streamlit as st
+import aturan_kemasan as _ak
 import hmac
 import streamlit.components.v1 as components
 import pandas as pd
@@ -351,14 +352,8 @@ def format_keterangan(pecahan, eceran):
 
 def get_satuan_kemasan(part_number):
     """Menentukan label satuan pecahan berdasarkan akhiran Part Number."""
-    pn = clean_str(part_number).upper()
-    if pn.endswith(('D', 'G')):
-        return "dus"
-    if pn.endswith('C'):
-        return "sak"
-    if pn.endswith('A'):
-        return "nictainer"
-    return "qty"
+    # Aturan tunggal di aturan_kemasan.py (D/G=dus, C=sak, A=nictainer, K=impraboard; varian "1P=xxB" ikut kode inti)
+    return _ak.get_satuan_kemasan(part_number).lower()
 
 
 def set_kategori_produk(nama):
@@ -404,7 +399,7 @@ def get_master_konversi(df_master, part_num):
         return 0, 0
     m_row = df_master[df_master['Part Number Clean'] == pn].iloc[0]
     isi_pallet = safe_int(m_row.get('Isi 1 Pallet (pcs)'), 0)
-    col_satuan = 'Sac / Pallet' if pn.endswith('C') else 'Box / Pallet'
+    col_satuan = _ak.kolom_isi_satuan(pn)
     pcs_per_satuan = safe_int(m_row.get(col_satuan), 0)
     return isi_pallet, pcs_per_satuan
 
@@ -1115,7 +1110,7 @@ def get_max_slot(kolom_id, baris_num, records_baris, extra_part=""):
     valid_parts = [clean_str(d.get('Part Number')).upper() for d in records_baris if is_valid_item(d)]
     if clean_str(extra_part):
         valid_parts.append(clean_str(extra_part).upper())
-    is_all_box = bool(valid_parts) and all(pn.endswith(('D', 'G')) for pn in valid_parts)
+    is_all_box = bool(valid_parts) and all(_ak.is_kapasitas_dus(pn) for pn in valid_parts)
     if is_all_box:
         return 32 if baris_num <= 16 else 46
     return 31 if baris_num <= 16 else 44
@@ -1418,13 +1413,20 @@ with tab1:
             st.markdown(f"**2. Eksekusi Inbound (Tujuan: {k_pilih}-{b_pilih})**")
 
             df_master = load_master_produk()
-            daftar_produk = df_master['Nama Barang'].dropna().astype(str).unique().tolist() if not df_master.empty else []
-            pilihan_barang = st.selectbox("Pilih Produk", ["-- Ketik Manual --"] + daftar_produk)
+            # Pilihan produk selalu memuat Part Number (nama produk bisa sama untuk part berbeda, mis. MJS vs CK1)
+            peta_label_produk = {}
+            if not df_master.empty:
+                for _, r_m in df_master.dropna(subset=['Nama Barang']).iterrows():
+                    pn_m = _ak.bersihkan_part(r_m.get('Part Number'))
+                    if pn_m:
+                        peta_label_produk[_ak.label_part(pn_m, clean_str(r_m.get('Nama Barang')))] = (
+                            clean_str(r_m.get('Nama Barang')), pn_m
+                        )
+            pilihan_barang = st.selectbox("Pilih Produk", ["-- Ketik Manual --"] + list(peta_label_produk.keys()))
 
-            if pilihan_barang != "-- Ketik Manual --" and not df_master.empty:
-                in_produk = pilihan_barang
-                match_part = df_master[df_master['Nama Barang'] == pilihan_barang]['Part Number'].values
-                in_part = st.text_input("Part Number (Auto-fill)", value=clean_str(match_part[0]) if len(match_part) > 0 else "", disabled=True)
+            if pilihan_barang != "-- Ketik Manual --" and pilihan_barang in peta_label_produk:
+                in_produk, part_terpilih = peta_label_produk[pilihan_barang]
+                in_part = st.text_input("Part Number (Auto-fill)", value=part_terpilih, disabled=True)
             else:
                 in_produk = st.text_input("Nama Produk (Ketik Manual)")
                 in_part = st.text_input("Part Number (Ketik Manual)")
