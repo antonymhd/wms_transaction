@@ -3,6 +3,8 @@ import re
 
 from .config import PART_KHUSUS_TOP_TIER
 
+import aturan_kemasan as _ak
+
 TAG_BAYANGAN = "[BAYANGAN - OVERCAPACITY]"
 
 
@@ -102,7 +104,7 @@ def get_max_slot(kolom_id: str, baris_num: int, records_baris: list, extra_part:
     if str(extra_part).strip():
         valid_parts.append(str(extra_part).strip().upper())
 
-    is_all_box = bool(valid_parts) and all(pn.endswith(("B", "D", "G")) for pn in valid_parts)
+    is_all_box = bool(valid_parts) and all(_ak.is_kapasitas_dus(pn) for pn in valid_parts)
     return max_dus if is_all_box else max_sac
 
 
