@@ -1,6 +1,8 @@
 # wms_core/transactions.py
 import pandas as pd
 
+import aturan_kemasan as _ak
+
 from .db_store import (
     _fetch_kolom_rows,
     _resolve_kolom_id,
@@ -175,7 +177,7 @@ def proses_inbound_multi_transaction(
         backup_kolom[kol] = [d.copy() for d in existing]
         data_per_kolom[kol] = [d.copy() for d in existing]
 
-    target_clean = str(item_name).strip()
+    target_clean = _ak.kode_keluarga(part_num) or str(item_name).strip()
 
     for idx_alok, item_alok in enumerate(alokasi_list):
         k_pilih = clean_str(item_alok["Kolom"]).upper()
@@ -206,16 +208,17 @@ def proses_inbound_multi_transaction(
         rak_lain = [d for d in all_col if int(float(d.get("Baris", 0) or 0)) != b_int]
 
         existing_items = {
-            str(p.get("Nama Produk", "")).strip()
+            _ak.kode_keluarga(p.get("Part Number")) or str(p.get("Nama Produk", "")).strip()
             for p in rak_ini
-            if str(p.get("Nama Produk", "")).strip()
+            if str(p.get("Part Number", "")).strip() or str(p.get("Nama Produk", "")).strip()
         }
         if len(existing_items) >= 2:
             if target_clean not in existing_items:
                 raise ValueError(
                     f"Rak {k_pilih}-{b_int} sudah terisi {len(existing_items)} jenis item lain. Tidak boleh menambah item baru berbeda!"
                 )
-            item_ujung = str((rak_ini[0] if sisi_masuk == "DEPAN" else rak_ini[-1]).get("Nama Produk", "")).strip()
+            p_ujung = rak_ini[0] if sisi_masuk == "DEPAN" else rak_ini[-1]
+            item_ujung = _ak.kode_keluarga(p_ujung.get("Part Number")) or str(p_ujung.get("Nama Produk", "")).strip()
             if item_ujung != target_clean:
                 raise ValueError(
                     f"Rak {k_pilih}-{b_int} memiliki item lain di posisi {sisi_masuk.lower()}, tidak boleh dikunci dari sisi {sisi_masuk.lower()}!"
@@ -275,7 +278,7 @@ def proses_inbound_batch_transaction(transaction, doc_refs_dict, batch_items: li
         catatan = b_item.get("catatan", "")
         sisi_masuk = b_item.get("sisi_masuk", "BELAKANG")
         approval_qc = b_item.get("approval_qc", "")
-        target_clean = str(item_name).strip()
+        target_clean = _ak.kode_keluarga(part_num) or str(item_name).strip()
 
         for idx_alok, item_alok in enumerate(alokasi_list):
             k_pilih = clean_str(item_alok["Kolom"]).upper()
@@ -308,16 +311,17 @@ def proses_inbound_batch_transaction(transaction, doc_refs_dict, batch_items: li
             rak_lain = [d for d in all_col if int(float(d.get("Baris", 0) or 0)) != b_int]
 
             existing_items = {
-                str(p.get("Nama Produk", "")).strip()
+                _ak.kode_keluarga(p.get("Part Number")) or str(p.get("Nama Produk", "")).strip()
                 for p in rak_ini
-                if str(p.get("Nama Produk", "")).strip()
+                if str(p.get("Part Number", "")).strip() or str(p.get("Nama Produk", "")).strip()
             }
             if len(existing_items) >= 2:
                 if target_clean not in existing_items:
                     raise ValueError(
                         f"Rak {k_pilih}-{b_int} sudah terisi {len(existing_items)} jenis item lain. Tidak boleh menambah item baru berbeda!"
                     )
-                item_ujung = str((rak_ini[0] if sisi_masuk == "DEPAN" else rak_ini[-1]).get("Nama Produk", "")).strip()
+                p_ujung = rak_ini[0] if sisi_masuk == "DEPAN" else rak_ini[-1]
+                item_ujung = _ak.kode_keluarga(p_ujung.get("Part Number")) or str(p_ujung.get("Nama Produk", "")).strip()
                 if item_ujung != target_clean:
                     raise ValueError(
                         f"Rak {k_pilih}-{b_int} memiliki item lain di posisi {sisi_masuk.lower()}, tidak boleh dikunci dari sisi {sisi_masuk.lower()}!"
