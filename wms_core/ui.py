@@ -1250,6 +1250,7 @@ def render_alur_inbound_terpadu(
                             sisi_masuk=sisi_masuk,
                             target_lot=lot_aktif,
                             mode_fifo_retur=is_retur_fifo,
+                            qty_butuh=total_slot_butuh,
                         )
                         in_is_sac = _ak.is_satuan_sak(part_aktif)
 
@@ -1378,13 +1379,50 @@ def render_alur_inbound_terpadu(
                                     ]
                                     man_kolom = st.selectbox("Kolom", options=kol_valid, key=f"man_k_{prefix_app}_{idx_it}_{man_baris}")
 
-                                if st.button(f"➡️ PAKAI RAK {man_kolom}-{man_baris}", use_container_width=True, key=f"btn_man_{prefix_app}_{idx_it}"):
+                                # Isi lorong saat ini (untuk peringatan & catatan OVERRIDE)
+                                isi_lorong_man = sorted(
+                                    [d for d in simulasi_data
+                                     if clean_str(d.get("Kolom")).upper() == man_kolom
+                                     and int(float(d.get("Baris", 0) or 0)) == int(man_baris)
+                                     and clean_str(d.get("Part Number"))],
+                                    key=lambda d: float(d.get("Pallet Ke", 0) or 0),
+                                )
+                                jenis_man = {}
+                                for d_m in isi_lorong_man:
+                                    kel_m = _ak.kode_keluarga(d_m.get("Part Number"))
+                                    jenis_man.setdefault(kel_m, clean_str(d_m.get("Nama Produk")) or kel_m)
+                                kel_target_man = _ak.kode_keluarga(part_aktif)
+                                jenis_lain_man = {k: v for k, v in jenis_man.items() if k != kel_target_man}
+                                if isi_lorong_man:
+                                    p_ujung_man = isi_lorong_man[0] if sisi_masuk == "DEPAN" else isi_lorong_man[-1]
+                                    ujung_beda = _ak.kode_keluarga(p_ujung_man.get("Part Number")) != kel_target_man
+                                else:
+                                    ujung_beda = False
+                                info_lorong_man = (
+                                    f"{len(isi_lorong_man)} palet, {len(jenis_man)} jenis item"
+                                    + (f" ({', '.join(list(jenis_lain_man.values())[:3])} dll)" if jenis_lain_man else "")
+                                ) if isi_lorong_man else "kosong"
+                                st.caption(f"📦 Isi Rak {man_kolom}-{man_baris} saat ini: {info_lorong_man}")
+                                perlu_override = len(jenis_lain_man) >= 2 or (len(jenis_lain_man) >= 1 and ujung_beda)
+                                if perlu_override:
+                                    st.warning(
+                                        "⚠️ Rak ini di luar aturan rekomendasi (sudah berisi item lain / ujung pintu bukan item sejenis). "
+                                        "Transaksi akan ditandai **OVERRIDE** di log & Telegram."
+                                    )
+                                yakin_man = st.checkbox(
+                                    "Saya paham ini di luar rekomendasi sistem",
+                                    key=f"chk_man_{prefix_app}_{idx_it}_{man_kolom}_{man_baris}",
+                                )
+                                if st.button(f"➡️ PAKAI RAK {man_kolom}-{man_baris}", use_container_width=True,
+                                             disabled=not yakin_man, key=f"btn_man_{prefix_app}_{idx_it}"):
                                     man_entry = {
                                         "Kolom": man_kolom,
                                         "Baris": int(man_baris),
                                         "qty_p": qty_p_in,
                                         "qty_c": qty_c_in,
                                         "Status": "👻 Manual / Palet Bayangan",
+                                        "override": True,
+                                        "info_lorong": info_lorong_man,
                                     }
                                     if pc_it:
                                         man_entry["palet_campur"] = pc_it.copy()
@@ -1593,6 +1631,9 @@ def render_alur_inbound_terpadu(
                             "qty_c": val_c,
                             "Status": al["Status"],
                         }
+                        if al.get("override"):
+                            alok_upd["override"] = True
+                            alok_upd["info_lorong"] = al.get("info_lorong", "")
                         if pc_aktif_alok:
                             alok_upd["palet_campur"] = pc_aktif_alok
                         alokasi_aktual.append(alok_upd)
@@ -1621,6 +1662,7 @@ def render_alur_inbound_terpadu(
                         sisi_masuk=sisi_masuk,
                         target_lot=lot_aktif,
                         mode_fifo_retur=is_retur_fifo,
+                        qty_butuh=max(0, sisa_p_belum) + (1 if sisa_c_belum > 0 else 0),
                     )
                     rak_sudah_dipakai = {f"{x['Kolom']}-{x['Baris']}" for x in alokasi_aktual}
 
@@ -1778,13 +1820,23 @@ def render_alur_inbound_terpadu(
 
                             ringkasan_rak = []
                             info_campur_tele = ""
+                            override_tele = ""
                             for al in alok_valid:
+                                teks_ket_al = teks_keterangan
+                                if al.get("override"):
+                                    teks_ket_al += (
+                                        f" | ⚠️ OVERRIDE (manual, di luar rekomendasi) | Isi lorong sebelum: {al.get('info_lorong', '-')}"
+                                    )
+                                    override_tele += (
+                                        f"⚠️ <b>OVERRIDE</b> (manual, di luar rekomendasi): Rak {al['Kolom']}-{al['Baris']} "
+                                        f"— isi sebelumnya: {escape_html(al.get('info_lorong', '-'))}\n"
+                                    )
                                 pc_log = al.get("palet_campur")
                                 if pc_log:
                                     is_pec_cmp = "pecahan" in clean_str(pc_log.get("keterangan")).lower()
                                     tot_unit_cmp = int(pc_log["qty_lama"]) + int(pc_log["qty_baru"])
                                     ket_log_cmp = (
-                                        f"{teks_keterangan} | Campur 2 Lot: "
+                                        f"{teks_ket_al} | Campur 2 Lot: "
                                         f"{pc_log['lot_lama']}={pc_log['qty_lama']} + {pc_log['lot_baru']}={pc_log['qty_baru']}"
                                     )
                                     catat_log_mutasi(
@@ -1815,7 +1867,7 @@ def render_alur_inbound_terpadu(
                                         al["qty_p"],
                                         al["qty_c"],
                                         0,
-                                        teks_keterangan,
+                                        teks_ket_al,
                                     )
 
                                 cmp_str = "1P Campur+" if pc_log else ""
@@ -1833,6 +1885,7 @@ def render_alur_inbound_terpadu(
                                 f"{baris_jenis_tele}"
                                 f"🔖 <b>Lot:</b> <code>{escape_html(lot_aktif)}</code>\n"
                                 f"{info_campur_tele}"
+                                f"{override_tele}"
                                 f"📊 <b>Total Aktual:</b> {tot_p_akt} Pallet{pecahan_tele}{camp_tele_qty}\n"
                                 f"📍 <b>Penempatan:</b> {escape_html(lokasi_gabungan)} ({sisi_str})"
                             )
