@@ -9,6 +9,8 @@ import streamlit as st
 
 from .config import WIB_TZ
 
+import aturan_kemasan as _ak
+
 TAG_CAMPUR_2_LOT_RE = re.compile(r"\[CAMPUR\s*2\s*LOT\s*:\s*([^\]]+)\]", re.IGNORECASE)
 
 
@@ -83,7 +85,7 @@ def parse_keterangan_stok(row_ket) -> tuple[int, int, int]:
     ket_str = clean_str(row_ket).lower()
     if not ket_str or ket_str in {"-", "utuh", "full"}:
         return 1, 0, 0
-    if not any(k in ket_str for k in ("pecahan", "eceran", "dus", "sak", "sac", "box", "pcs")):
+    if not any(k in ket_str for k in ("pecahan", "eceran", "dus", "sak", "sac", "box", "impra", "pcs")):
         return 1, 0, 0
     pec, ec = parse_keterangan(ket_str)
     return 0, pec, ec
@@ -411,14 +413,8 @@ def parse_qc_detail_label(raw_qc_str: str) -> dict:
 # 4. KLASIFIKASI PRODUK & KONVERSI MASTER PCS <-> PALET
 # ==========================================================
 def get_satuan_kemasan(part_num) -> str:
-    p = str(part_num).strip().upper()
-    if p.endswith("C"):
-        return "Sak"
-    if p.endswith("A"):
-        return "Nictainer"
-    if p.endswith(("B", "D", "G")):
-        return "Dus"
-    return "Dus"
+    """Satuan pecahan per kemasan (aturan tunggal di aturan_kemasan.py): Dus / Sak / Nictainer / Impraboard."""
+    return _ak.get_satuan_kemasan(part_num)
 
 
 def ekstrak_gramasi(nama_produk) -> str:
@@ -460,7 +456,7 @@ def get_master_konversi(df_master: pd.DataFrame, part_num: str) -> tuple[int, in
         ),
         0,
     )
-    if pn.endswith("C"):
+    if _ak.is_satuan_sak(pn):
         pcs_per_satuan = _safe_int_val(
             m_row.get(
                 "Pcs_Per_Sac",
