@@ -470,7 +470,63 @@ def fetch_pengiriman_logs(tgl_mulai, tgl_selesai) -> list:
             'Keterangan Log': clean_str(r.get('keterangan')),
             'Jenis Transaksi': clean_str(r.get('jenis_transaksi')),
         })
-    return hasil
+    return terapkan_batal_muat(hasil, semua, df_master)
+
+
+def terapkan_batal_muat(hasil: list, semua_log: list, df_master: pd.DataFrame) -> list:
+    """
+    Palet yang sudah dicatat KELUAR lalu dikembalikan lewat 'Batal Muat' (LTOut2) mengurangi qty kirim
+    pada baris pengiriman yang sama (customer + Part Number + Lot), dimulai dari baris terakhir sebelum batal.
+    """
+    batal_list = []
+    for r in semua_log:
+        if clean_str(r.get('arus')).upper() != "MASUK":
+            continue
+        if "BATAL MUAT" not in clean_str(r.get('jenis_transaksi')).upper():
+            continue
+        dt_b = pd.to_datetime(r.get('waktu_transaksi'), utc=True, errors='coerce')
+        tujuan_b = clean_str(r.get('tujuan_kategori'))
+        cust_b = re.sub(r'^BATAL MUAT:\s*', '', tujuan_b, flags=re.IGNORECASE).strip()
+        batal_list.append({
+            'ts': (dt_b + timedelta(hours=7)).timestamp() if pd.notna(dt_b) else float('inf'),
+            'cust': cust_b,
+            'pn': clean_str(r.get('part_number')).upper(),
+            'lot': clean_str(r.get('lot_number')) or "-",
+            'pcs': safe_int(r.get('total_pcs'), 0),
+            'p': safe_int(r.get('mutasi_pallet'), 0),
+            'd': safe_int(r.get('mutasi_pecahan'), 0),
+        })
+    if not batal_list:
+        return hasil
+
+    for b in sorted(batal_list, key=lambda x: x['ts']):
+        kandidat = sorted(
+            [
+                h for h in hasil
+                if clean_str(h.get('Customer')) == b['cust']
+                and clean_str(h.get('Part Number Asli')).upper() == b['pn']
+                and clean_str(h.get('Lot Number')) == b['lot']
+                and h.get('ts_epoch', 0) <= b['ts']
+                and h.get('Total Pcs', 0) > 0
+            ],
+            key=lambda h: h.get('ts_epoch', 0),
+            reverse=True,
+        )
+        sisa_pcs, sisa_p, sisa_d = b['pcs'], b['p'], b['d']
+        for h in kandidat:
+            if sisa_pcs <= 0:
+                break
+            kurang = min(h['Total Pcs'], sisa_pcs)
+            h['Total Pcs'] = int(h['Total Pcs'] - kurang)
+            kp = min(h.get('Pallet Utuh', 0), sisa_p)
+            kd = min(h.get('Pecahan (Dus/Sak)', 0), sisa_d)
+            h['Pallet Utuh'] = h.get('Pallet Utuh', 0) - kp
+            h['Pecahan (Dus/Sak)'] = h.get('Pecahan (Dus/Sak)', 0) - kd
+            sisa_p -= kp
+            sisa_d -= kd
+            sisa_pcs -= kurang
+            h['Detail Sistem'] = f"{clean_str(h.get('Detail Sistem'))} | Dikurangi Batal Muat {kurang:,} pcs".strip(" |")
+    return [h for h in hasil if h.get('Total Pcs', 0) > 0]
 
 
 def assign_rit_pengiriman(df_logs: pd.DataFrame, gap_menit: int = 30) -> pd.DataFrame:
