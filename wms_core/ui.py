@@ -295,7 +295,7 @@ def render_header_dan_undo(app_title, accent_color, prefix_app, mode_badge="", r
             created_txt = str(undo_rec.get("created_at", ""))
             jam_txt = created_txt[-8:] if len(created_txt) >= 8 else created_txt
             with st.container(border=True):
-                st.success(f"✅ **BERHASIL ({mode_undo}):** {undo_rec.get('action_msg', '')}")
+                st.success(f"✅ **BERHASIL ({mode_undo})**  \n{undo_rec.get('action_msg', '')}")
                 st.caption(f"⏱️ Opsi Undo tersedia selama 30 menit (Input pukul {jam_txt} WIB)")
                 c_u1, c_u2 = st.columns(2)
                 with c_u1:
@@ -319,11 +319,13 @@ def render_header_dan_undo(app_title, accent_color, prefix_app, mode_badge="", r
                                 0,
                                 0,
                                 0,
-                                f"Dibatalkan oleh: {st.session_state.operator} (Shift {shift_aktif})",
+                                f"Dibatalkan oleh: {st.session_state.operator} (Shift {shift_aktif}) | Transaksi: "
+                                + str(undo_rec.get("action_msg", "")).replace("  \n", " | "),
                             )
                             pesan_undo = (
                                 f"⏪ <b>UNDO {mode_undo} - RACK NAVIGATOR</b>\n"
                                 f"━━━━━━━━━━━━━━━━━━\n"
+                                f"🧾 <b>Transaksi Dibatalkan:</b>\n{escape_html(str(undo_rec.get('action_msg', '')).replace('  ' + chr(10), chr(10)))}\n"
                                 f"📍 <b>Kolom Dipulihkan:</b> {', '.join(kol_terdampak)}\n"
                                 f"👤 <b>Operator:</b> {escape_html(st.session_state.operator)} (Shift {shift_aktif})\n"
                                 f"🕒 <b>Waktu:</b> {get_waktu_jkt().strftime('%H:%M:%S WIB')}"
@@ -1836,7 +1838,8 @@ def render_alur_inbound_terpadu(
                             )
                             tag_undo = f" ({meta_it['label']})" if meta_it["kode"] != "REGULER" else ""
                             ringkasan_undo_items.append(
-                                f"[{it_data['item']}{tag_undo} | Lot: {lot_aktif}] {tot_p_akt}P{pecahan_tele}{camp_tele_qty} -> {lokasi_gabungan}"
+                                f"📦 {it_data['item']}{tag_undo} ({part_aktif}) • Lot {lot_aktif} • "
+                                f"{tot_p_akt} Plt{pecahan_tele}{camp_tele_qty} → Rak {lokasi_gabungan} ({sisi_str})"
                             )
 
                         pesan_tele = (
@@ -1854,10 +1857,10 @@ def render_alur_inbound_terpadu(
                         st.session_state.pop("_last_draft_sig", None)
                         get_all_racking_data.clear()
 
-                        msg_sukses = " | ".join(ringkasan_undo_items)
+                        msg_sukses = "MASUK RAK  \n" + "  \n".join(ringkasan_undo_items) + f"  \n👤 {st.session_state.operator}"
                         simpan_undo_firestore(prefix_app, st.session_state.operator, backup_kolom, msg_sukses, mode_label=mode_undo_label)
 
-                        st.toast(msg_sukses, icon="✅")
+                        st.toast(ringkasan_undo_items[0] if len(ringkasan_undo_items) == 1 else f"{len(ringkasan_undo_items)} item masuk rak.", icon="✅")
                         keys_clear = [
                             "kategori", "gramasi", "item", "pilih_part", "mode_transaksi", "in_cart",
                             "in_jenis_inbound", "in_palet_campur", "in_lot", "in_qty_p", "in_qty_c", "in_tipe_c",
@@ -2050,9 +2053,9 @@ def render_alur_pengambilan_terpadu(
 
                     get_all_racking_data.clear()
                     msg_sukses = (
-                        f"[{st.session_state.item} | Lot: {lot_pilih}] "
-                        f"Keluar {selisih_pcs_total:,} Pcs ({keluar_pallet_eq}P {keluar_dus_eq}{satuan}) "
-                        f"dari Rak {k_pilih}-{b_pilih}. Sisa: {sisa_pallet_final}P {sisa_dus_final}{satuan}."
+                        f"📦 {st.session_state.item} ({st.session_state.pilih_part}) • Lot {lot_pilih}  \n"
+                        f"📤 Keluar {keluar_pallet_eq} Plt {keluar_dus_eq} {satuan} ({selisih_pcs_total:,} pcs) dari Rak {k_pilih}-{b_pilih}  \n"
+                        f"📉 Sisa rak: {sisa_pallet_final} Plt {sisa_dus_final} {satuan} • 👤 {st.session_state.operator}"
                     )
                     simpan_undo_firestore(
                         prefix_app, st.session_state.operator, {k_pilih: data_sebelum_update}, msg_sukses, mode_label=mode_undo_label
