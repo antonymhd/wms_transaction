@@ -4,6 +4,8 @@ import math
 import re
 import pandas as pd
 
+import aturan_kemasan as _ak
+
 from .config import BARIS_RAK_UTAMA
 from .db_store import (
     _sync_kolom_to_supabase,
@@ -128,9 +130,10 @@ def hitung_kandidat_rak_inbound(
             slot_map[f"{k}-{b}"].append(d)
 
     part_clean = clean_str(part_num).upper()
-    in_is_sac = part_clean.endswith("C")
+    in_is_sac = _ak.is_satuan_sak(part_clean)
     target_item_clean = clean_str(target_item)
-    target_item_upper = target_item_clean.upper()
+    # Identitas "sejenis" = keluarga Part Number (barang sama beda plant MJS/CK1 tetap sejenis), bukan nama
+    target_keluarga = _ak.kode_keluarga(part_clean) or target_item_clean.upper()
     target_lot_clean = clean_str(target_lot).upper()
     krono_target = _ekstrak_kronologi_lot(target_lot_clean)
     sisi_clean = "DEPAN" if clean_str(sisi_masuk).upper() == "DEPAN" else "BELAKANG"
@@ -161,17 +164,17 @@ def hitung_kandidat_rak_inbound(
         jml_sejenis = 0
 
         for p in pallets_sorted:
-            p_name = clean_str(p.get("Nama Produk"))
+            p_name = _ak.kode_keluarga(p.get("Part Number")) or clean_str(p.get("Nama Produk")).upper()
             p_lot = clean_str(p.get("Lot Number"))
             if p_name:
                 distinct_items.add(p_name)
-                if p_name.upper() == target_item_upper:
+                if p_name == target_keluarga:
                     jml_sejenis += 1
                     if p_lot:
                         sejenis_lots.append(p_lot)
 
             p_part = clean_str(p.get("Part Number")).upper()
-            if p_part.endswith("C"):
+            if _ak.is_satuan_sak(p_part):
                 has_sac = True
                 used_cap += 1.0 / max_sac
             else:
@@ -196,8 +199,8 @@ def hitung_kandidat_rak_inbound(
         # Rak Terisi: wajib item ujung di sisi pintu masuk sejenis
         else:
             pallet_ujung = pallets_sorted[0] if sisi_clean == "DEPAN" else pallets_sorted[-1]
-            item_ujung = clean_str(pallet_ujung.get("Nama Produk"))
-            if item_ujung.upper() != target_item_upper:
+            item_ujung = _ak.kode_keluarga(pallet_ujung.get("Part Number")) or clean_str(pallet_ujung.get("Nama Produk")).upper()
+            if item_ujung != target_keluarga:
                 continue
 
             lot_ujung = clean_str(pallet_ujung.get("Lot Number"))
@@ -317,6 +320,7 @@ def cari_lokasi_stok_hibrida(
     target_item,
     exclude_staging: bool = False,
     exclude_plotted: bool = False,
+    part_num: str = "",
 ) -> pd.DataFrame:
     if not semua_data:
         return pd.DataFrame()
@@ -337,7 +341,12 @@ def cari_lokasi_stok_hibrida(
     df_all["Target_Clean"] = df_all["Target Penerima"].apply(clean_str) if "Target Penerima" in df_all.columns else ""
 
     target_upper = clean_str(target_item).upper()
-    mask_target = (df_all["Nama_Clean"].str.upper() == target_upper) & (df_all["Part_Clean"] != "")
+    part_target = _ak.bersihkan_part(part_num)
+    if part_target:
+        # Part Number adalah kunci unik (nama produk bisa sama untuk part berbeda)
+        mask_target = df_all["Part_Clean"].apply(_ak.bersihkan_part) == part_target
+    else:
+        mask_target = (df_all["Nama_Clean"].str.upper() == target_upper) & (df_all["Part_Clean"] != "")
     if exclude_plotted:
         mask_target = mask_target & (df_all["Jadwal_Clean"] == "") & (df_all["Target_Clean"] == "")
 
@@ -371,7 +380,10 @@ def cari_lokasi_stok_hibrida(
         df_aisle = df_all[(df_all["Kolom_Clean"] == kol) & (df_all["Baris_Int"] == bar)]
         aisle_has_bayangan = any(has_tag_bayangan(c) for c in df_aisle["Catatan"].tolist())
 
-        is_other = ~((df_aisle["Nama_Clean"].str.upper() == target_upper) & (df_aisle["Lot_Clean"] == lot))
+        if part_target:
+            is_other = ~((df_aisle["Part_Clean"].apply(_ak.bersihkan_part) == part_target) & (df_aisle["Lot_Clean"] == lot))
+        else:
+            is_other = ~((df_aisle["Nama_Clean"].str.upper() == target_upper) & (df_aisle["Lot_Clean"] == lot))
         df_penghalang_depan = df_aisle[is_other & (df_aisle["Pallet_Ke_Num"] < min_pos_target)]
         df_penghalang_belakang = df_aisle[is_other & (df_aisle["Pallet_Ke_Num"] > max_pos_target)]
 
@@ -429,8 +441,8 @@ def cari_lokasi_stok_hibrida(
     )
 
 
-def cari_lokasi_stok_outbound_qc(semua_data, target_item, qc_map):
-    df_all_loc = cari_lokasi_stok_hibrida(semua_data, target_item, exclude_staging=True)
+def cari_lokasi_stok_outbound_qc(semua_data, target_item, qc_map, part_num: str = ""):
+    df_all_loc = cari_lokasi_stok_hibrida(semua_data, target_item, exclude_staging=True, part_num=part_num)
     if df_all_loc.empty:
         return pd.DataFrame(), pd.DataFrame()
 
