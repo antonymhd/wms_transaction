@@ -1282,6 +1282,78 @@ def terapkan_aksi_venn_lot(
     return snap_rak, snap_jadwal_sebelum
 
 
+def terapkan_approve_semua_lot(
+    jk: str,
+    pn: str,
+    nm_produk: str,
+    lots: list,
+    customer_rows: list,
+    pic_stamp: str,
+    df_jadwal_semua: pd.DataFrame,
+    all_lot_fifo: list,
+    lot_pool_map: dict,
+):
+    """
+    Approve SEKALIGUS semua lot bebas untuk semua customer item ini pada jadwal ini.
+    Lot yang sudah di-SKIP oleh customer tertentu tidak disentuh untuk customer tsb.
+    Return (snap_rak, snap_jadwal, jumlah_lot_baru).
+    """
+    now_str = get_waktu_jkt().strftime("%Y-%m-%d %H:%M:%S")
+    snap_jadwal_sebelum = [copy.deepcopy(r) for r in customer_rows]
+    df_jadwal_sim = df_jadwal_semua.copy()
+    lot_tersentuh = set()
+
+    for crow in customer_rows:
+        j_id = crow.get("id")
+        app_list = parse_json_list(crow.get("approved_lots"))
+        skip_list = parse_json_list(crow.get("skipped_lots"))
+        sudah = {clean_str(x.get("lot_number")) for x in app_list} | {clean_str(x.get("lot_number")) for x in skip_list}
+        tambah = 0
+        for lo in lots:
+            ln = clean_str(lo["Lot Number"])
+            if ln in sudah:
+                continue
+            app_list.append({
+                "lot_number": ln,
+                "lokasi": lo["Lokasi Detail"],
+                "stok_palet": lo["Stok Palet"],
+                "stok_pecahan": lo["Stok Pecahan"],
+                "total_pcs": lo["Total Pcs"],
+                "pic": pic_stamp,
+                "waktu": now_str,
+                "cadangan": False,
+            })
+            lot_tersentuh.add(ln)
+            tambah += 1
+        if tambah == 0:
+            continue
+        crow_updated = copy.deepcopy(crow)
+        crow_updated["approved_lots"] = app_list
+        cov = hitung_cakupan_customer(crow_updated, lot_pool_map, all_lot_fifo)
+        update_jadwal_pengiriman_fields(j_id, {"status": cov["status_live"], "approved_lots": app_list})
+        mask_sim = df_jadwal_sim['id'] == j_id
+        for idx_s in df_jadwal_sim[mask_sim].index:
+            df_jadwal_sim.at[idx_s, 'approved_lots'] = app_list
+            df_jadwal_sim.at[idx_s, 'Status'] = cov["status_live"]
+
+    snap_rak = {}
+    for ln in sorted(lot_tersentuh):
+        snap_rak = sinkronkan_approval_rak_untuk_lot(jk, pn, ln, df_jadwal_sim, snap_rak)
+
+    if lot_tersentuh:
+        cust_joined = ", ".join(clean_str(r.get("Target Penerima")) for r in customer_rows)
+        catat_log_mutasi(
+            "APPROVAL QC (SEMUA LOT)", "RQC", "0", nm_produk, pn, f"{len(lot_tersentuh)} lot",
+            0, 0, 0,
+            keterangan=f"Approve semua lot ({', '.join(sorted(lot_tersentuh))}) untuk [{cust_joined}] ({jk})",
+            tujuan_kategori=f"APPROVE QC: {cust_joined}",
+            detail_sistem="Approve Semua Lot (lot yang di-skip customer tidak disentuh)",
+            total_pcs=0,
+            operator_name=pic_stamp,
+        )
+    return snap_rak, snap_jadwal_sebelum, len(lot_tersentuh)
+
+
 # ==========================================================
 # 6. GERBANG LOGIN 3 PIC RQC (PIN 4 DIGIT DARI TOML STREAMLIT)
 # ==========================================================
@@ -1757,6 +1829,67 @@ else:
             f"bersama sehingga total stok approved masih **kurang {kurang_total_item:,} pcs** untuk semua customer. "
             "Approve lot berikutnya (urutan FIFO di bawah) untuk customer yang membutuhkan."
         )
+
+    # ----------------------------------------------------------
+    # ✅ APPROVE SEMUA LOT (QC cukup SKIP pengecualian)
+    # ----------------------------------------------------------
+    lots_belum_semua = [
+        lo for lo in all_lot_fifo
+        if any(
+            lo["Lot Number"] not in cust_cov_map[tp]["approved_lot_names"]
+            and lo["Lot Number"] not in cust_cov_map[tp]["skipped_lot_names"]
+            for tp in all_customer_names
+        )
+    ]
+    if lots_belum_semua:
+        with st.container(border=True):
+            st.markdown(f"**✅ Approve Semua Lot** — {len(lots_belum_semua)} lot belum di-approve")
+            st.caption(
+                "Semua lot bebas item ini di-approve untuk semua customer jadwal ini sekaligus. "
+                "Lot yang sudah di-SKIP tidak berubah. Setelah itu cukup SKIP lot yang bermasalah di daftar bawah."
+            )
+            yakin_semua = st.checkbox(
+                "Saya sudah memeriksa lot-lot ini dan semuanya layak kirim",
+                key=f"chk_app_semua_{sel_jk}_{sel_pn}",
+            )
+            if st.button(
+                f"✅ APPROVE SEMUA ({len(lots_belum_semua)} LOT)",
+                type="primary",
+                use_container_width=True,
+                disabled=not yakin_semua,
+                key=f"btn_app_semua_{sel_jk}_{sel_pn}",
+            ):
+                with st.spinner("Meng-approve semua lot..."):
+                    try:
+                        snap_r, snap_j, n_lot = terapkan_approve_semua_lot(
+                            jk=sel_jk,
+                            pn=sel_pn,
+                            nm_produk=nm_item,
+                            lots=lots_belum_semua,
+                            customer_rows=customer_rows,
+                            pic_stamp=pic_audit_stamp,
+                            df_jadwal_semua=df_jadwal_all,
+                            all_lot_fifo=all_lot_fifo,
+                            lot_pool_map=lot_pool_map,
+                        )
+                        clear_rqc_caches()
+                        tot_pal_semua = sum(safe_int(lo["Stok Palet"]) for lo in lots_belum_semua)
+                        tot_pcs_semua = sum(safe_int(lo["Total Pcs"]) for lo in lots_belum_semua)
+                        st.session_state.update({
+                            'undo_rak_dict': snap_r,
+                            'undo_jadwal_rows': snap_j,
+                            'action_msg': (
+                                f"**APPROVE SEMUA LOT** • {nm_item} (`{sel_pn}`)  \n"
+                                f"🏷️ {n_lot} lot • ±{tot_pal_semua} Plt ({tot_pcs_semua:,} pcs): "
+                                + ", ".join(lo["Lot Number"] for lo in lots_belum_semua[:6])
+                                + (" …" if len(lots_belum_semua) > 6 else "")
+                                + f"  \n🏢 Untuk: **{', '.join(all_customer_names)}** • 📅 Jadwal {sel_jk}"
+                            ),
+                            'action_status': 'DONE',
+                        })
+                        st.rerun()
+                    except Exception as e_all:
+                        st.error(f"❌ Gagal approve semua lot: {e_all}")
 
     # ----------------------------------------------------------
     # 🛟 LOT CADANGAN (1 LOT PER ITEM PER JADWAL)
