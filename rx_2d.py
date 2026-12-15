@@ -2835,20 +2835,14 @@ with tab_plot:
                 key="plot_mode_satuan"
             )
 
-            c_buf1, c_buf2 = st.columns([1.4, 2.1])
-            with c_buf1:
-                pakai_buffer_1 = st.checkbox(
-                    "🛡️ +1 Palet Buffer per Customer",
-                    value=True,
-                    help="Menambahkan 1 palet cadangan per customer ke target jadwal agar operator forklift tidak kekurangan stok di lorong.",
-                    key="plot_chk_buffer"
-                )
-            with c_buf2:
-                catatan_ppic_input = st.text_input(
-                    "📝 Catatan PPIC (Opsional):",
-                    placeholder="Cth: Muat jam 08.00 WIB / Ekspedisi ...",
-                    key="plot_catatan_ppic"
-                )
+            # +1 Palet Buffer DIHAPUS: kekurangan di lapangan kini ditangani Lot Cadangan QC,
+            # koreksi "Fisik tidak sesuai" di LTOut2, dan Sisipan Hasil Produksi (target = order sebenarnya).
+            pakai_buffer_1 = False
+            catatan_ppic_input = st.text_input(
+                "📝 Catatan PPIC (Opsional):",
+                placeholder="Cth: Muat jam 08.00 WIB / Ekspedisi ...",
+                key="plot_catatan_ppic"
+            )
 
             konversi_valid = True
             baris_tanpa_nama = False
