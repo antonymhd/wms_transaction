@@ -1,4 +1,5 @@
 import streamlit as st
+import aturan_kemasan as _ak
 import streamlit.components.v1 as components
 import pandas as pd
 from supabase import create_client, Client
@@ -849,7 +850,7 @@ def parse_keterangan_stok(row_ket):
     if mp:
         val_pecahan += int(mp.group(1))
     else:
-        mp_unit = re.search(r'(\d+)\s*(?:dus|box|sak|sac)', ket_str)
+        mp_unit = re.search(r'(\d+)\s*(?:dus|box|sak|sac|impraboard|impra)', ket_str)
         if mp_unit:
             val_pecahan += int(mp_unit.group(1))
 
@@ -872,7 +873,7 @@ def hitung_pcs_baris(row_ket, part_num):
     pn = str(part_num).strip().upper()
     jml_utuh, val_pecahan, val_eceran = parse_keterangan_stok(row_ket)
     master_info = master_dict.get(pn, {'ip': 0, 'pb': 0, 'ps': 0})
-    pss = master_info['pb'] if pn.endswith(('D', 'G')) else master_info['ps']
+    pss = master_info['pb'] if not _ak.is_satuan_sak(pn) else master_info['ps']
     return (jml_utuh * master_info['ip']) + (val_pecahan * pss) + val_eceran
 
 def parse_keterangan(ket_str):
@@ -890,14 +891,8 @@ def format_keterangan(pecahan, eceran):
     return " | ".join(parts)
 
 def get_satuan_kemasan(part_number):
-    pn = clean_str(part_number).upper()
-    if pn.endswith(('D', 'G')):
-        return "dus"
-    if pn.endswith('C'):
-        return "sak"
-    if pn.endswith('A'):
-        return "nictainer"
-    return "qty"
+    # Aturan tunggal di aturan_kemasan.py (D/G=dus, C=sak, A=nictainer, K=impraboard; varian "1P=xxB" ikut kode inti)
+    return _ak.get_satuan_kemasan(part_number).lower()
 
 def get_master_konversi(df_master, part_num):
     pn = clean_str(part_num).upper()
@@ -905,7 +900,7 @@ def get_master_konversi(df_master, part_num):
         return 0, 0
     m_row = df_master[df_master['Part Number Clean'] == pn].iloc[0]
     isi_pallet = safe_int(m_row.get('Isi 1 Pallet (pcs)'), 0)
-    col_satuan = 'Sac / Pallet' if pn.endswith('C') else 'Box / Pallet'
+    col_satuan = _ak.kolom_isi_satuan(pn)
     pcs_per_satuan = safe_int(m_row.get(col_satuan), 0)
     return isi_pallet, pcs_per_satuan
 
@@ -1050,7 +1045,7 @@ def get_max_slot(kolom_id, baris_num, records_baris, extra_part=""):
     valid_parts = [clean_str(d.get('Part Number')).upper() for d in records_baris if is_valid_item(d)]
     if clean_str(extra_part):
         valid_parts.append(clean_str(extra_part).upper())
-    is_all_box = bool(valid_parts) and all(pn.endswith(('D', 'G')) for pn in valid_parts)
+    is_all_box = bool(valid_parts) and all(_ak.is_kapasitas_dus(pn) for pn in valid_parts)
     if is_all_box:
         return 32 if baris_num <= 16 else 46
     return 31 if baris_num <= 16 else 44
@@ -1377,8 +1372,8 @@ def build_picking_cards(kolom, baris, df_sub, prod_col):
         prod_name = str(df_item[prod_col].dropna().values[0]).strip() if prod_col in df_item.columns and len(df_item[prod_col].dropna().values) > 0 else "-"
 
         master_info = master_dict.get(pn, {'ip': 0, 'pb': 0, 'ps': 0})
-        pss = master_info['pb'] if pn.endswith(('D', 'G')) else master_info['ps']
-        satuan_pecahan = "Dus" if pn.endswith(('D', 'G')) else "Sak"
+        pss = master_info['pb'] if not _ak.is_satuan_sak(pn) else master_info['ps']
+        satuan_pecahan = _ak.get_satuan_kemasan(pn)
 
         df_item['Lot_Clean'] = df_item['Lot Number'].fillna('-').astype(str).str.strip()
         df_item['Tgl_Sort'] = df_item['Lot_Clean'].apply(parse_lot_date)
@@ -1740,8 +1735,8 @@ if tipe_cari in ["Berdasarkan Produk", "Berdasarkan Part Number"]:
 
                 pn_clean = str(part_num).strip().upper()
                 master_info = master_dict.get(pn_clean, {'ip': 0, 'pb': 0, 'ps': 0})
-                pss = master_info['pb'] if pn_clean.endswith(('D', 'G')) else master_info['ps']
-                sat_fifo = "Dus" if pn_clean.endswith(('D', 'G')) else "Sak"
+                pss = master_info['pb'] if not _ak.is_satuan_sak(pn_clean) else master_info['ps']
+                sat_fifo = _ak.get_satuan_kemasan(pn_clean)
 
                 jml_utuh, val_pecahan, val_eceran = 0, 0, 0
                 campur_fifo = {}
@@ -1855,7 +1850,7 @@ def process_matrix_data(df, search_term, search_lot_term, prod_col):
                 sku = len(p_valid.unique())
 
                 if not p_valid.empty:
-                    is_all_box = bool(p_valid.str.upper().str.endswith(('D', 'G')).all())
+                    is_all_box = bool(p_valid.apply(_ak.is_kapasitas_dus).all())
 
                 if term_clean:
                     m_part = (p_series.str.lower() == term_clean).any()
@@ -1972,8 +1967,8 @@ def show_rack_detail(k, b, info):
                 val_pecahan += dp
                 val_eceran += de
 
-            sc = "Dus" if pnc.endswith(('D', 'G')) else "Sak"
-            pss = master_info['pb'] if pnc.endswith(('D', 'G')) else master_info['ps']
+            sc = _ak.get_satuan_kemasan(pnc)
+            pss = master_info['pb'] if not _ak.is_satuan_sak(pnc) else master_info['ps']
 
             if master_info['ip'] > 0:
                 tot = (jml_utuh * master_info['ip']) + (val_pecahan * pss) + val_eceran
@@ -2001,7 +1996,7 @@ def show_rack_detail(k, b, info):
             pairs_c = parse_tag_campur_2_lot(r_c.get('Catatan', ''))
             p_ke_c = safe_int(r_c.get('Pallet Ke'), 0)
             pn_c = clean_str(r_c.get('Part Number')).upper()
-            sat_c = "Dus" if pn_c.endswith(('D', 'G')) else "Sak"
+            sat_c = _ak.get_satuan_kemasan(pn_c)
             if pairs_c:
                 rinc_c = " + ".join(f"`{lk}` (**{qv} {sat_c}**)" for lk, qv in pairs_c)
                 info_campur_list.append(f"Palet Ke-{p_ke_c}: {rinc_c}")
@@ -2995,7 +2990,7 @@ with tab_plot:
                     if pcs_satuan_master <= 0 and isi_pallet_master > 0:
                         st.error(
                             f"❌ Isi per {satuan_plot} untuk `{part_plot_clean}` belum ada di `Master_Produk.csv` "
-                            f"(kolom `{'Sac / Pallet' if part_plot_clean.endswith('C') else 'Box / Pallet'}`), "
+                            f"(kolom `{_ak.kolom_isi_satuan(part_plot_clean)}`), "
                             f"sehingga jumlah {satuan_plot} dari luar rak tidak bisa dikonversi ke pcs."
                         )
                         konversi_valid = False
