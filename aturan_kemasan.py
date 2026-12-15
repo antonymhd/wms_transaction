@@ -108,3 +108,22 @@ def badge_kemasan(part_number) -> str:
     ikon = {"Dus": "📦", "Sak": "👝", "Nictainer": "🗃️", "Impraboard": "🟦"}.get(sat, "📦")
     var = varian_palet(part_number)
     return f"[{ikon} {sat.upper()}{' ' + var if var else ''}]"
+
+
+# ----------------------------------------------------------
+# IDENTITAS RESMI (UNTUK COA & LAPORAN KE CUSTOMER)
+# ----------------------------------------------------------
+# Varian palet "1P=xxB" / "1P=xxS" hanya siasat penataan gudang. Di dokumen resmi (COA, laporan
+# pengiriman) produk ditampilkan dengan kode & nama aslinya. Konversi pcs TETAP memakai Part Number varian.
+POLA_VARIAN_NAMA = re.compile(r"\s+\d+\s*P\s*=\s*\d+\s*[A-Z]+\s*$", re.IGNORECASE)
+
+
+def kode_resmi(part_number) -> str:
+    """'CK1CN1202501D 1P=15B' -> 'CK1CN1202501D'."""
+    return kode_inti(part_number)
+
+
+def nama_resmi(nama_barang) -> str:
+    """'Cup Natural 150ml, 2.5gr (CK1), KIPAS 1P=15B' -> 'Cup Natural 150ml, 2.5gr (CK1), KIPAS'."""
+    n = " ".join(str(nama_barang or "").split())
+    return POLA_VARIAN_NAMA.sub("", n).strip()
