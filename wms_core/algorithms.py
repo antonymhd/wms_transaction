@@ -302,6 +302,14 @@ def hitung_kandidat_rak_inbound(
                 # Urutan lot terbalik: lot masuk LEBIH TUA dari lot di ujung pintu masuk
                 # (BELAKANG) / LEBIH MUDA dari ujung (DEPAN) -> FIFO terbalik, diturunkan prioritasnya
                 krono_ujung_r = _ekstrak_kronologi_lot(lot_ujung) if lot_ujung else None
+                # SAMBUNG SHIFT SEBELUMNYA: ujung lorong = item sejenis dari lot yang sama / shift sebelumnya
+                # (maks 1 hari lebih tua). Lorong ini TIDAK boleh dilewati walau sisa slot sedikit.
+                sambung = 0
+                if sama_lot_ujung:
+                    sambung = 1
+                elif krono_target is not None and krono_ujung_r is not None and krono_ujung_r <= krono_target:
+                    if 0 <= (krono_target[0] - krono_ujung_r[0]).days <= 1:
+                        sambung = 1
                 terbalik = 0
                 if krono_target is not None and krono_ujung_r is not None and not sama_lot_ujung:
                     if sisi_clean == "BELAKANG" and krono_ujung_r > krono_target:
@@ -329,6 +337,8 @@ def hitung_kandidat_rak_inbound(
                     status = f"🟡 Lanjut Ekor {sisi_clean.title()} ({len(distinct_items)} Item)"
                     isi_eksisting = f"{len(distinct_items)} jenis item | {jml_sejenis}P sejenis di ujung {sisi_clean.lower()}"
                     sub_sort = (terbalik * 2 + 1, 0 if sama_lot_any else 1, min_jarak_hari, -newest_rank, tidak_muat * 10.0 - used_cap, (k, b))
+                if sambung:
+                    status = "🔗 Sambung Shift Sebelumnya • " + status
                 if terbalik:
                     status += " ⚠️ Lot lebih tua dari ujung"
                 if tidak_muat:
@@ -347,6 +357,7 @@ def hitung_kandidat_rak_inbound(
                 "SubSort": sub_sort,
                 "MaxTarget": max_target,
                 "SisaSlot": sisa_slot_pallet,
+                "Sambung": (sambung if (not mode_fifo_retur and prio == 1) else 0),
             }
         )
 
@@ -357,15 +368,21 @@ def hitung_kandidat_rak_inbound(
     # Lorong yang MUAT seluruh hasil produksi didahulukan dari lorong yang hanya sisa sedikit slot
     # (lorong sisa 1-3 slot butuh banyak dorong/rapatkan palet di lapangan -> dulu sering di-"Lewati").
     # Mode Retur/OK Treatment tidak memakai aturan ini (urutan kronologi lot lebih penting).
+    # PENGECUALIAN: lorong "Sambung Shift Sebelumnya" selalu di paling atas walau sisa slot sedikit
+    # (diisi penuh dulu, sisanya baru ke lorong berikutnya).
+    if "Sambung" not in df_kand.columns:
+        df_kand["Sambung"] = 0
+    df_kand["Sambung"] = df_kand["Sambung"].fillna(0).astype(int)
     if qty_butuh > 0 and not mode_fifo_retur:
-        df_kand["TidakMuat"] = (df_kand["SisaSlot"] < qty_butuh).astype(int)
+        df_kand["TidakMuat"] = ((df_kand["SisaSlot"] < qty_butuh) & (df_kand["Sambung"] == 0)).astype(int)
     else:
         df_kand["TidakMuat"] = 0
+    df_kand["UrutSambung"] = 1 - df_kand["Sambung"]
     return (
         df_kand
         .sort_values(
-            by=["ZonePenalty", "TidakMuat", "Priority", "SubSort", "Kolom", "Baris"],
-            ascending=[True, True, True, True, True, True],
+            by=["ZonePenalty", "UrutSambung", "TidakMuat", "Priority", "SubSort", "Kolom", "Baris"],
+            ascending=[True, True, True, True, True, True, True],
         )
         .reset_index(drop=True)
     )
