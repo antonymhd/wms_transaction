@@ -116,7 +116,19 @@ def hitung_kandidat_rak_inbound(
     sisi_masuk: str = "BELAKANG",
     target_lot: str = "",
     mode_fifo_retur: bool = False,
+    qty_butuh: int = 0,
 ) -> pd.DataFrame:
+    """
+    Urutan rekomendasi (Priority -> SubSort):
+      ZonePenalty : zona benar dulu (Preform 1-16, Cup 17-28, JDO tingkat teratas).
+      1 = lorong yang UJUNG pintunya item sejenis (keluarga Part Number). Murni dulu, lalu lorong campur.
+          Di dalamnya: urutan lot tidak terbalik -> lot sama -> tanggal lot terdekat ->
+          MUAT seluruh qty (lot tidak terpecah) -> lorong terpenuh.
+      2 = lorong kosong (tingkat rendah dulu: A sebelum B, lalu nomor baris).
+      4 = TOLERANSI 2 JENIS: lorong berisi tepat 1 jenis item lain; yang muat seluruh qty & sisanya paling pas.
+    qty_butuh: jumlah slot palet yang akan masuk (untuk aturan lot tidak terpecah). 0 = abaikan.
+    """
+    qty_butuh = max(0, int(qty_butuh or 0))
     slot_map = {
         f"{k}-{b}": []
         for b in BARIS_RAK_UTAMA
@@ -201,6 +213,26 @@ def hitung_kandidat_rak_inbound(
             pallet_ujung = pallets_sorted[0] if sisi_clean == "DEPAN" else pallets_sorted[-1]
             item_ujung = _ak.kode_keluarga(pallet_ujung.get("Part Number")) or clean_str(pallet_ujung.get("Nama Produk")).upper()
             if item_ujung != target_keluarga:
+                # TOLERANSI 2 JENIS (hanya inbound reguler): lorong berisi tepat 1 jenis item lain
+                if mode_fifo_retur or len(distinct_items) != 1:
+                    continue
+                muat_semua = (qty_butuh <= 0) or (sisa_slot_pallet >= qty_butuh)
+                nama_lain = clean_str(pallet_ujung.get("Nama Produk")) or item_ujung
+                kandidat_rak.append(
+                    {
+                        "Loc": loc,
+                        "Kolom": k,
+                        "Baris": b,
+                        "Priority": 4,
+                        "ZonePenalty": zone_penalty,
+                        "Status": "🟠 Toleransi 2 Jenis" + ("" if muat_semua else " (tidak muat semua)"),
+                        "IsiEksisting": f"1 jenis lain: {nama_lain[:40]} | sisa {sisa_slot_pallet} slot",
+                        "UsedCap": used_cap,
+                        "SubSort": (0 if muat_semua else 1, sisa_slot_pallet, 0, 0, 0.0, (k, b)),  # muat & paling pas dulu
+                        "MaxTarget": max_target,
+                        "SisaSlot": sisa_slot_pallet,
+                    }
+                )
                 continue
 
             lot_ujung = clean_str(pallet_ujung.get("Lot Number"))
@@ -265,6 +297,17 @@ def hitung_kandidat_rak_inbound(
             # Mode Inbound Reguler (Produksi Baru)
             else:
                 prio = 1
+                # Lot tidak terpecah: lorong yang muat seluruh qty didahulukan
+                tidak_muat = 0 if (qty_butuh <= 0 or sisa_slot_pallet >= qty_butuh) else 1
+                # Urutan lot terbalik: lot masuk LEBIH TUA dari lot di ujung pintu masuk
+                # (BELAKANG) / LEBIH MUDA dari ujung (DEPAN) -> FIFO terbalik, diturunkan prioritasnya
+                krono_ujung_r = _ekstrak_kronologi_lot(lot_ujung) if lot_ujung else None
+                terbalik = 0
+                if krono_target is not None and krono_ujung_r is not None and not sama_lot_ujung:
+                    if sisi_clean == "BELAKANG" and krono_ujung_r > krono_target:
+                        terbalik = 1
+                    elif sisi_clean == "DEPAN" and krono_ujung_r < krono_target:
+                        terbalik = 1
                 kandidat_lots = [lot_ujung] if lot_ujung else []
                 kandidat_lots.extend(sejenis_lots)
                 min_jarak_hari = min(
@@ -280,11 +323,16 @@ def hitung_kandidat_rak_inbound(
                     else:
                         status = "🟢 Gabung Item Sama (Beda Lot)"
                         isi_eksisting = f"{jml_sejenis} Pallet (Lot {lot_ujung or 'lain'})"
-                    sub_sort = (0, 0 if sama_lot_any else 1, min_jarak_hari, -newest_rank, -used_cap, (k, b))
+                    # (bentuk tuple 6 elemen dijaga sama dgn kandidat lain agar bisa diurutkan bersama)
+                    sub_sort = (terbalik * 2 + 0, 0 if sama_lot_any else 1, min_jarak_hari, -newest_rank, tidak_muat * 10.0 - used_cap, (k, b))
                 else:
                     status = f"🟡 Lanjut Ekor {sisi_clean.title()} ({len(distinct_items)} Item)"
                     isi_eksisting = f"{len(distinct_items)} jenis item | {jml_sejenis}P sejenis di ujung {sisi_clean.lower()}"
-                    sub_sort = (1, 0 if sama_lot_any else 1, min_jarak_hari, -newest_rank, -used_cap, (k, b))
+                    sub_sort = (terbalik * 2 + 1, 0 if sama_lot_any else 1, min_jarak_hari, -newest_rank, tidak_muat * 10.0 - used_cap, (k, b))
+                if terbalik:
+                    status += " ⚠️ Lot lebih tua dari ujung"
+                if tidak_muat:
+                    isi_eksisting += f" | sisa {sisa_slot_pallet} slot (tidak muat {qty_butuh})"
 
         kandidat_rak.append(
             {
