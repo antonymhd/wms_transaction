@@ -1247,36 +1247,89 @@ def alokasi_prioritas_pecahan_item(
             "auto_chk": False,
         })
 
-    entries.sort(key=lambda e: (0 if e["eff_d"] > 0 else 1, e["idx"]))
-
     if unit_per_palet > 0:
+        # ==========================================================
+        # HABISKAN PER LORONG (FIFO tingkat lorong)
+        # 1. Lorong siap ambil (terhalang paling sedikit) dulu.
+        # 2. Lorong yang memuat LOT TERTUA dulu (tanggal lot tertua di lorong tsb).
+        # 3. Di antara lorong yg sama-sama memuat lot tertua: yang PALING BANYAK memuat lot tertua tsb
+        #    (operator berpindah lorong sesedikit mungkin); bila sama, lorong yg bisa dikosongkan penuh.
+        # 4. Di dalam lorong: ambil semua item sejenis (lot tua -> muda) sebelum pindah lorong.
+        #    Hanya lorong terakhir yang diambil sebagian (pecahan dulu, lalu palet utuh, lalu bongkar 1 palet).
+        # ==========================================================
         rem_units = max(0, (sisa_target_p * unit_per_palet) + sisa_target_d)
 
-        for ent in entries:
-            if rem_units <= 0:
-                break
-            if ent["eff_d"] > 0:
-                take_d = min(ent["eff_d"], rem_units)
-                ent["auto_d"] = take_d
-                rem_units -= take_d
+        def _tgl(e):
+            return e["row"].get("Tgl_Sort")
 
+        lorong_map = {}
         for ent in entries:
-            if rem_units < unit_per_palet:
-                break
-            if ent["eff_p"] > 0:
-                need_p = rem_units // unit_per_palet
-                take_p = min(ent["eff_p"], need_p)
-                ent["auto_p"] = take_p
-                rem_units -= take_p * unit_per_palet
+            lorong_map.setdefault(core.clean_str(ent["row"].get("Lokasi")), []).append(ent)
 
-        if rem_units > 0:
-            for ent in entries:
+        info_lorong = []
+        for lok, ents in lorong_map.items():
+            ents.sort(key=lambda e: (_tgl(e), e["idx"]))
+            tgl_tertua = _tgl(ents[0])
+            units_lot_tertua = sum(
+                (e["eff_p"] * unit_per_palet) + e["eff_d"] for e in ents if _tgl(e) == tgl_tertua
+            )
+            units_total = sum((e["eff_p"] * unit_per_palet) + e["eff_d"] for e in ents)
+            info_lorong.append({
+                "lok": lok,
+                "ents": ents,
+                "terhalang": min(safe_int(e["row"].get("Terhalang"), 0) for e in ents),
+                "tgl_tertua": tgl_tertua,
+                "units_lot_tertua": units_lot_tertua,
+                "units_total": units_total,
+                "idx_min": min(e["idx"] for e in ents),
+            })
+
+        while rem_units > 0:
+            sisa_lorong = [x for x in info_lorong if x["units_total"] > 0 and not x.get("dipakai")]
+            if not sisa_lorong:
+                break
+            sisa_lorong.sort(key=lambda x: (
+                x["terhalang"],
+                x["tgl_tertua"],
+                -x["units_lot_tertua"],
+                0 if x["units_total"] <= rem_units else 1,
+                x["idx_min"],
+            ))
+            lor = sisa_lorong[0]
+            lor["dipakai"] = True
+            urutan_lorong = sum(1 for x in info_lorong if x.get("dipakai"))
+            for ent in lor["ents"]:
+                ent["urutan"] = (urutan_lorong, _tgl(ent), ent["idx"])
+
+            if rem_units >= lor["units_total"]:
+                # Ambil HABIS seluruh item sejenis di lorong ini
+                for ent in lor["ents"]:
+                    ent["auto_p"] = ent["eff_p"]
+                    ent["auto_d"] = ent["eff_d"]
+                rem_units -= lor["units_total"]
+                continue
+
+            # Lorong terakhir: ambil sebagian (pecahan dulu agar tidak membongkar palet utuh)
+            for ent in lor["ents"]:
                 if rem_units <= 0:
                     break
-                sisa_p_rak = ent["eff_p"] - ent["auto_p"]
-                if sisa_p_rak > 0:
-                    ent["auto_d"] += rem_units
-                    rem_units = 0
+                if ent["eff_d"] > 0:
+                    take_d = min(ent["eff_d"], rem_units)
+                    ent["auto_d"] = take_d
+                    rem_units -= take_d
+            for ent in lor["ents"]:
+                if rem_units < unit_per_palet:
+                    break
+                if ent["eff_p"] > 0:
+                    take_p = min(ent["eff_p"], rem_units // unit_per_palet)
+                    ent["auto_p"] = take_p
+                    rem_units -= take_p * unit_per_palet
+            if rem_units > 0:
+                for ent in lor["ents"]:
+                    if ent["eff_p"] - ent["auto_p"] > 0:
+                        ent["auto_d"] += rem_units
+                        rem_units = 0
+                        break
     else:
         rem_p = max(0, sisa_target_p)
         rem_d = max(0, sisa_target_d)
@@ -1288,7 +1341,8 @@ def alokasi_prioritas_pecahan_item(
             rem_d -= take_d
             rem_p -= take_p
 
-    entries.sort(key=lambda e: e["idx"])
+    # Tampilkan kartu sesuai urutan kunjungan lorong (lorong 1 habis dulu, lalu lorong 2, ...)
+    entries.sort(key=lambda e: e.get("urutan", (9999, e["row"].get("Tgl_Sort"), e["idx"])))
 
     for ent in entries:
         ent["auto_chk"] = (ent["auto_p"] > 0 or ent["auto_d"] > 0)
