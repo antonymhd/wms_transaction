@@ -123,7 +123,18 @@ def kode_resmi(part_number) -> str:
     return kode_inti(part_number)
 
 
+# Keterangan kemasan internal yang tidak ditampilkan di dokumen resmi
+POLA_KEMASAN_NAMA = re.compile(r"\s*[\(\[]?\s*\bimpraboard\b\s*[\)\]]?", re.IGNORECASE)
+
+
 def nama_resmi(nama_barang) -> str:
-    """'Cup Natural 150ml, 2.5gr (CK1), KIPAS 1P=15B' -> 'Cup Natural 150ml, 2.5gr (CK1), KIPAS'."""
+    """
+    Nama untuk COA / laporan resmi (tanpa siasat & keterangan kemasan internal):
+    'Cup Natural 150ml, 2.5gr (CK1), KIPAS 1P=15B'       -> 'Cup Natural 150ml, 2.5gr (CK1), KIPAS'
+    'Cup Color White 180ml, 3.5gr, Wings (Impraboard)'   -> 'Cup Color White 180ml, 3.5gr, Wings'
+    """
     n = " ".join(str(nama_barang or "").split())
-    return POLA_VARIAN_NAMA.sub("", n).strip()
+    n = POLA_VARIAN_NAMA.sub("", n)
+    n = POLA_KEMASAN_NAMA.sub("", n)
+    n = re.sub(r"\s+,", ",", n)
+    return re.sub(r"[\s,]+$", "", " ".join(n.split())).strip()
