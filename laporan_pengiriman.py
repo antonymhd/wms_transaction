@@ -1082,14 +1082,37 @@ if rows_for_coa:
                                         key=f"coa_cert_{ks}_{tgl_g.isoformat() if tgl_g else 'x'}",
                                     )
                                 with c_g2:
-                                    st.dataframe(
-                                        pd.DataFrame([
-                                            {"Shift": sh, "Production Lot": ", ".join(v["lots"]) or "-",
-                                             "Delivery Quantity": f"{v['qty']:,} pcs" if v["qty"] else "-"}
-                                            for sh, v in tabel_g.items()
-                                        ] + [{"Shift": "TOTAL", "Production Lot": "", "Delivery Quantity": f"{total_g:,} pcs"}]),
-                                        hide_index=True, use_container_width=True,
+                                    # Tabel bisa diedit QC (mis. barang Bongkaran tanpa No. Lot: isi lot, shift & qty
+                                    # dari catatan manual delivery). Beberapa lot dalam 1 shift dipisah koma.
+                                    df_tabel_awal = pd.DataFrame([
+                                        {"Shift": sh, "Production Lot": ", ".join(v["lots"]), "Delivery Quantity (pcs)": int(v["qty"])}
+                                        for sh, v in tabel_g.items()
+                                    ])
+                                    df_tabel_edit = st.data_editor(
+                                        df_tabel_awal,
+                                        hide_index=True,
+                                        use_container_width=True,
+                                        num_rows="fixed",
+                                        disabled=["Shift"],
+                                        column_config={
+                                            "Production Lot": st.column_config.TextColumn(
+                                                "Production Lot", help="Beberapa lot dalam 1 shift pisahkan dengan koma"
+                                            ),
+                                            "Delivery Quantity (pcs)": st.column_config.NumberColumn(
+                                                "Delivery Quantity (pcs)", min_value=0, step=1, format="%d"
+                                            ),
+                                        },
+                                        key=f"coa_tabel_{ks}_{i_g}",
                                     )
+                                    tabel_g = {}
+                                    for _, r_t in df_tabel_edit.iterrows():
+                                        lots_t = [x.strip().upper() for x in str(r_t.get("Production Lot") or "").split(",") if x.strip()]
+                                        tabel_g[str(r_t["Shift"])] = {
+                                            "lots": lots_t,
+                                            "qty": int(pd.to_numeric(r_t.get("Delivery Quantity (pcs)"), errors="coerce") or 0),
+                                        }
+                                    total_g = sum(v["qty"] for v in tabel_g.values())
+                                    st.caption(f"TOTAL COA ini: **{total_g:,} pcs** — tabel bisa diedit (lot, qty).")
                                 if tak_baku_g:
                                     st.warning(
                                         "⚠️ Lot tidak sesuai format baku 9 karakter (Mesin 1–6, Grup A–D, Shift 1–3, DDMMYY), "
@@ -1097,9 +1120,11 @@ if rows_for_coa:
                                         + ", ".join(f"`{l}` → Shift {sh}" for l, sh in tak_baku_g)
                                     )
                                 if tanpa_shift_g:
-                                    st.error(
-                                        "❌ Shift tidak terbaca, lot TIDAK masuk tabel COA: "
+                                    st.warning(
+                                        "✍️ Lot/shift tidak terbaca otomatis (mis. barang Bongkaran): "
                                         + ", ".join(f"`{l}` ({q:,} pcs)" for l, q in tanpa_shift_g)
+                                        + ". Isi **Production Lot** & **Delivery Quantity** pada baris shift yang sesuai "
+                                        "di tabel, berdasarkan catatan manual delivery."
                                     )
                             rencana_coa.append({"tgl": tgl_prod_g, "cert": clean_str(cert_g), "tabel": tabel_g, "total": total_g})
 
@@ -1120,6 +1145,13 @@ if rows_for_coa:
                     if btn_kirim:
                         if cert_kosong:
                             st.error("❌ Isi **Certificate No.** di setiap COA terlebih dahulu.")
+                        elif total_semua != total_kirim:
+                            st.error(
+                                f"❌ Total di tabel COA {total_semua:,} pcs belum sama dengan total terkirim {total_kirim:,} pcs. "
+                                "Lengkapi / koreksi qty di tabel shift."
+                            )
+                        elif any(v["qty"] > 0 and not v["lots"] for rc in rencana_coa for v in rc["tabel"].values()):
+                            st.error("❌ Ada baris shift berisi qty tetapi Production Lot kosong.")
                         elif cert_dobel:
                             st.error("❌ Certificate No. tidak boleh sama antar COA.")
                         else:
