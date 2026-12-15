@@ -266,6 +266,9 @@ def shift_dari_lot(lot: str) -> str:
 
 def tanggal_dari_lot(lot: str):
     s = re.sub(r"\s+", "", str(lot or "")).upper()
+    if "BONGKARAN" in s:
+        # Barang dari plant lain: 6 digit di akhir = tanggal KEDATANGAN, bukan tanggal produksi -> QC isi manual
+        return None
     m = re.search(r"(\d{2})(\d{2})(\d{2})$", s)
     if not m:
         return None
