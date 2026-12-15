@@ -212,7 +212,7 @@ def proses_inbound_multi_transaction(
             for p in rak_ini
             if str(p.get("Part Number", "")).strip() or str(p.get("Nama Produk", "")).strip()
         }
-        if len(existing_items) >= 2:
+        if len(existing_items) >= 2 and not item_alok.get("override"):
             if target_clean not in existing_items:
                 raise ValueError(
                     f"Rak {k_pilih}-{b_int} sudah terisi {len(existing_items)} jenis item lain. Tidak boleh menambah item baru berbeda!"
@@ -315,7 +315,7 @@ def proses_inbound_batch_transaction(transaction, doc_refs_dict, batch_items: li
                 for p in rak_ini
                 if str(p.get("Part Number", "")).strip() or str(p.get("Nama Produk", "")).strip()
             }
-            if len(existing_items) >= 2:
+            if len(existing_items) >= 2 and not item_alok.get("override"):
                 if target_clean not in existing_items:
                     raise ValueError(
                         f"Rak {k_pilih}-{b_int} sudah terisi {len(existing_items)} jenis item lain. Tidak boleh menambah item baru berbeda!"
