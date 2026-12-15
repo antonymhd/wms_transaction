@@ -6,6 +6,8 @@ from io import BytesIO
 import pandas as pd
 import streamlit as st
 
+import aturan_kemasan as _ak
+
 from .algorithms import hitung_kandidat_rak_inbound
 from .config import BARIS_RAK_UTAMA, NAMA_DATABASE, PART_KHUSUS_TOP_TIER, db
 from .db_store import (
@@ -567,13 +569,13 @@ def render_pemilihan_produk(df_master: pd.DataFrame, allow_back_to_slide1: bool 
         st.caption(f"{st.session_state.kategori} | {st.session_state.gramasi}")
 
         df_item = df_aktif[(df_aktif["Kategori"] == st.session_state.kategori) & (df_aktif["Gramasi"] == st.session_state.gramasi)]
-        kemasan_badge = {"D": "[📦 DUS] ", "G": "[📦 DUS] ", "C": "[👝 SAK] ", "A": "[🗃️ NICTAINER] "}
         for idx, row in df_item.iterrows():
             nama_brg = row["Nama Barang"]
-            part_num = str(row["Part Number"]).strip().upper()
-            tipe_kemasan = kemasan_badge.get(part_num[-1], "") if part_num else ""
+            part_num = _ak.bersihkan_part(row["Part Number"])
+            tipe_kemasan = (_ak.badge_kemasan(part_num) + " ") if part_num else ""
             if st.button(
-                f"{tipe_kemasan}{format_nama_warna_bold(nama_brg)}",
+                # Part Number selalu ditampilkan: nama produk bisa sama untuk part berbeda (mis. MJS vs CK1)
+                f"{tipe_kemasan}{format_nama_warna_bold(nama_brg)}\n🔖 {part_num}",
                 use_container_width=True,
                 key=f"btn_item_{idx}_{len(in_cart)}",
             ):
@@ -1247,7 +1249,7 @@ def render_alur_inbound_terpadu(
                             target_lot=lot_aktif,
                             mode_fifo_retur=is_retur_fifo,
                         )
-                        in_is_sac = part_aktif.endswith("C")
+                        in_is_sac = _ak.is_satuan_sak(part_aktif)
 
                         if df_kandidat.empty:
                             semua_item_siap = False
@@ -1497,7 +1499,7 @@ def render_alur_inbound_terpadu(
                 pc_it = it_data.get("palet_campur")
                 satuan_c = it_data["in_tipe_c"]
                 part_aktif = str(it_data["pilih_part"]).strip().upper()
-                in_is_sac = part_aktif.endswith("C")
+                in_is_sac = _ak.is_satuan_sak(part_aktif)
                 lot_aktif = str(it_data["in_lot"] or "").strip()
                 meta_it = _meta_jenis_inbound(it_data.get("jenis_inbound"), jenis_log)
                 is_retur_fifo = bool(it_data.get("mode_fifo_retur")) or meta_it["mode_fifo_retur"]
@@ -1884,7 +1886,10 @@ def render_alur_pengambilan_terpadu(
     init_d = int(st.session_state.get(reset_keys["max_d"]) or 0)
     catatan_rak_lama = st.session_state.get(reset_keys["catatan"]) or ""
 
-    row_m = df_master[df_master["Nama Barang"] == st.session_state.item]
+    part_sesi = _ak.bersihkan_part(st.session_state.get("pilih_part"))
+    row_m = df_master[df_master["Part Number"].apply(_ak.bersihkan_part) == part_sesi] if part_sesi else pd.DataFrame()
+    if row_m.empty:
+        row_m = df_master[df_master["Nama Barang"] == st.session_state.item]
     total_pcs_pallet = int(row_m.iloc[0]["Total_Pcs_Pallet"]) if not row_m.empty and int(row_m.iloc[0]["Total_Pcs_Pallet"]) > 0 else 1
     pcs_per_box = int(row_m.iloc[0]["Pcs_Per_Box"]) if not row_m.empty and int(row_m.iloc[0]["Pcs_Per_Box"]) > 0 else 1
     pcs_per_sac = int(row_m.iloc[0]["Pcs_Per_Sac"]) if not row_m.empty and int(row_m.iloc[0]["Pcs_Per_Sac"]) > 0 else 1
