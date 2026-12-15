@@ -353,11 +353,19 @@ def hitung_kandidat_rak_inbound(
     if not kandidat_rak:
         return pd.DataFrame()
 
+    df_kand = pd.DataFrame(kandidat_rak)
+    # Lorong yang MUAT seluruh hasil produksi didahulukan dari lorong yang hanya sisa sedikit slot
+    # (lorong sisa 1-3 slot butuh banyak dorong/rapatkan palet di lapangan -> dulu sering di-"Lewati").
+    # Mode Retur/OK Treatment tidak memakai aturan ini (urutan kronologi lot lebih penting).
+    if qty_butuh > 0 and not mode_fifo_retur:
+        df_kand["TidakMuat"] = (df_kand["SisaSlot"] < qty_butuh).astype(int)
+    else:
+        df_kand["TidakMuat"] = 0
     return (
-        pd.DataFrame(kandidat_rak)
+        df_kand
         .sort_values(
-            by=["ZonePenalty", "Priority", "SubSort", "Kolom", "Baris"],
-            ascending=[True, True, True, True, True],
+            by=["ZonePenalty", "TidakMuat", "Priority", "SubSort", "Kolom", "Baris"],
+            ascending=[True, True, True, True, True, True],
         )
         .reset_index(drop=True)
     )
