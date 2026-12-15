@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 import pandas as pd
 from postgrest.exceptions import APIError
 import streamlit as st
+import aturan_kemasan as _ak
 from supabase import Client, create_client
 
 # ==========================================================
@@ -386,14 +387,8 @@ def klasifikasi_kategori_palet(part_num: str, nama_produk: str = "", baris: int 
 
 
 def get_satuan_kemasan(part_number: str) -> str:
-    pn = clean_str(part_number).upper()
-    if pn.endswith(('D', 'G')):
-        return "dus"
-    if pn.endswith('C'):
-        return "sak"
-    if pn.endswith('A'):
-        return "nictainer"
-    return "qty"
+    # Aturan tunggal di aturan_kemasan.py (D/G=dus, C=sak, A=nictainer, K=impraboard; varian "1P=xxB" ikut kode inti)
+    return _ak.get_satuan_kemasan(part_number).lower()
 
 
 def get_master_konversi(part_num: str):
@@ -402,7 +397,7 @@ def get_master_konversi(part_num: str):
     if not info:
         return 0, 0
     isi_pallet = safe_int(info.get('ip'), 0)
-    pcs_per_satuan = safe_int(info.get('pb') if pn.endswith(('D', 'G')) else info.get('ps'), 0)
+    pcs_per_satuan = safe_int(info.get('pb') if not _ak.is_satuan_sak(pn) else info.get('ps'), 0)
     return isi_pallet, pcs_per_satuan
 
 
@@ -437,7 +432,7 @@ def parse_keterangan_stok(row_ket):
     ket_str = clean_str(row_ket).lower()
     if not ket_str or ket_str in ['nan', 'none', '-', 'utuh', 'full']:
         return 1, 0, 0
-    if not any(k in ket_str for k in ['pecahan', 'eceran', 'dus', 'sak', 'pcs']):
+    if not any(k in ket_str for k in ['pecahan', 'eceran', 'dus', 'sak', 'impra', 'pcs']):
         return 1, 0, 0
 
     val_pecahan = 0
@@ -447,7 +442,7 @@ def parse_keterangan_stok(row_ket):
     if mp:
         val_pecahan += int(mp.group(1))
     else:
-        mp_unit = re.search(r'(\d+)\s*(?:dus|box|sak|sac)', ket_str)
+        mp_unit = re.search(r'(\d+)\s*(?:dus|box|sak|sac|impraboard|impra)', ket_str)
         if mp_unit:
             val_pecahan += int(mp_unit.group(1))
 
@@ -465,6 +460,23 @@ def parse_keterangan_stok(row_ket):
             val_pecahan += int(nums[0])
 
     return 0, val_pecahan, val_eceran
+
+
+def ringkas_aksi_lot(aksi: str, nm_item: str, pn: str, sat: str, lot_obj: dict, customers: list, jk: str, alasan: str = "") -> str:
+    """Pesan notifikasi aksi QC yang lengkap: item, Part Number, lot, qty, lokasi, customer, jadwal."""
+    qty_txt = format_qty_ringkas(
+        safe_int(lot_obj.get("Stok Palet")), safe_int(lot_obj.get("Stok Pecahan")), sat, safe_int(lot_obj.get("Total Pcs"))
+    )
+    lokasi_txt = clean_str(lot_obj.get("Lokasi Detail"))
+    if len(lokasi_txt) > 80:
+        lokasi_txt = lokasi_txt[:80] + "…"
+    alasan_txt = f" — alasan: {clean_str(alasan)}" if clean_str(alasan) else ""
+    return (
+        f"**{aksi}** • {nm_item} (`{pn}`)  \n"
+        f"🏷️ Lot **`{clean_str(lot_obj.get('Lot Number'))}`** • {qty_txt}"
+        + (f" • 📍 {lokasi_txt}" if lokasi_txt else "")
+        + f"  \n🏢 Untuk: **{', '.join(customers) if customers else '-'}** • 📅 Jadwal {jk}{alasan_txt}"
+    )
 
 
 def format_qty_ringkas(palet: int, pecahan: int, satuan: str, pcs: int = 0) -> str:
@@ -1344,7 +1356,7 @@ with top_b2:
         st.rerun()
 
 if st.session_state['action_status'] == 'DONE':
-    st.toast(f"Berhasil: {st.session_state['action_msg']}", icon="✅")
+    st.toast(f"Berhasil: {st.session_state['action_msg'].split('  ')[0].replace('**', '')}", icon="✅")
     has_undo_data = bool(
         st.session_state.get('undo_rak_dict') or
         st.session_state.get('undo_jadwal_rows')
@@ -1357,7 +1369,7 @@ if st.session_state['action_status'] == 'DONE':
                 with st.spinner("Memulihkan data..."):
                     rak_snap = copy.deepcopy(st.session_state.get('undo_rak_dict') or {})
                     jadwal_snap = copy.deepcopy(st.session_state.get('undo_jadwal_rows') or [])
-                    pesan_batal = st.session_state['action_msg']
+                    pesan_batal = st.session_state['action_msg'].replace('**', '').replace('`', '').replace('  \n', ' | ')
 
                     for kol_u, dat_u in rak_snap.items():
                         save_kolom_to_supabase(kol_u, dat_u)
@@ -1812,7 +1824,7 @@ else:
                                 st.session_state.update({
                                     'undo_rak_dict': snap_r,
                                     'undo_jadwal_rows': snap_j,
-                                    'action_msg': f"Lot '{kandidat_cadangan['Lot Number']}' disiapkan sebagai LOT CADANGAN.",
+                                    'action_msg': ringkas_aksi_lot("🛟 LOT CADANGAN", nm_item, sel_pn, sat_item, kandidat_cadangan, all_customer_names, sel_jk),
                                     'action_status': 'DONE',
                                 })
                                 st.rerun()
@@ -1919,7 +1931,7 @@ else:
                             st.session_state.update({
                                 'undo_rak_dict': snap_r,
                                 'undo_jadwal_rows': snap_j,
-                                'action_msg': f"Lot '{lt_name}' di-APPROVE untuk {', '.join(unfulfilled_non_skip_custs)}.",
+                                'action_msg': ringkas_aksi_lot("APPROVE", nm_item, sel_pn, sat_item, lot_obj, unfulfilled_non_skip_custs, sel_jk),
                                 'action_status': 'DONE',
                             })
                             st.rerun()
@@ -1971,7 +1983,7 @@ else:
                                     st.session_state.update({
                                         'undo_rak_dict': snap_r,
                                         'undo_jadwal_rows': snap_j,
-                                        'action_msg': f"Lot '{lt_name}' di-APPROVE untuk {', '.join(sel_cust_approve)}.",
+                                        'action_msg': ringkas_aksi_lot("APPROVE", nm_item, sel_pn, sat_item, lot_obj, sel_cust_approve, sel_jk),
                                         'action_status': 'DONE',
                                     })
                                     st.rerun()
@@ -2032,7 +2044,7 @@ else:
                                     st.session_state.update({
                                         'undo_rak_dict': snap_r,
                                         'undo_jadwal_rows': snap_j,
-                                        'action_msg': f"Lot '{lt_name}' di-SKIP ({clean_str(alasan_skip_final)}) untuk {', '.join(sel_cust_skip)}.",
+                                        'action_msg': ringkas_aksi_lot("SKIP", nm_item, sel_pn, sat_item, lot_obj, sel_cust_skip, sel_jk, alasan_skip_final),
                                         'action_status': 'DONE',
                                     })
                                     st.rerun()
@@ -2066,7 +2078,7 @@ else:
                                 st.session_state.update({
                                     'undo_rak_dict': snap_r,
                                     'undo_jadwal_rows': snap_j,
-                                    'action_msg': f"Status Lot '{lt_name}' di-reset kembali netral.",
+                                    'action_msg': ringkas_aksi_lot("RESET (netral)", nm_item, sel_pn, sat_item, lot_obj, all_customer_names, sel_jk),
                                     'action_status': 'DONE',
                                 })
                                 st.rerun()
