@@ -4,7 +4,9 @@ import aturan_kemasan as _ak
 import pandas as pd
 import re
 import copy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import json
+import time
 from supabase import create_client
 import wms_core as core
 from wms_core.db_store import hapus_draft_inbound, muat_draft_inbound
@@ -507,6 +509,225 @@ def proses_outbound_langsung_supabase(
     }
 
 
+# ==========================================================
+# SISIPKAN DARI LUAR RAK (BARANG LANGSUNG DARI PRODUKSI, TANPA INBOUND)
+# ==========================================================
+# Sama sifatnya dengan outbound LTOut biasa: TANPA approval QC & tanpa jadwal.
+# Barang dimuat langsung dari produksi (tidak pernah masuk rak), jadi stok rak TIDAK berubah.
+# Tercatat KELUAR dengan lokasi "PRODUKSI" -> di laporan pengiriman sumbernya "Produksi Langsung"
+# dan tujuannya "Tanpa Jadwal (LTOut) — <catatan>", sama seperti outbound LTOut biasa.
+JENIS_LOG_SISIPAN_LTOUT = "OUTBOUND LANGSUNG (PRODUKSI LANGSUNG)"
+ZONA_WIB_LTOUT = timezone(timedelta(hours=7))
+def konversi_item_ltout(part_number: str, nama_item: str) -> dict:
+    """Konversi palet/pecahan/pcs dari Master Produk (rumus sama dengan slide 3 LTOut)."""
+    pn = core.clean_str(part_number).upper()
+    row_m = pd.DataFrame()
+    if not df_master.empty:
+        if 'Part Number' in df_master.columns and pn:
+            row_m = df_master[df_master['Part Number'].apply(core.clean_str).str.upper() == pn]
+        if row_m.empty and 'Nama Barang' in df_master.columns:
+            row_m = df_master[df_master['Nama Barang'].apply(core.clean_str) == core.clean_str(nama_item)]
+    r0 = row_m.iloc[0] if not row_m.empty else {}
+    total_pcs_pallet = safe_int(r0.get('Total_Pcs_Pallet'), 0) if len(row_m) else 0
+    if total_pcs_pallet <= 0 and len(row_m):
+        total_pcs_pallet = safe_int(r0.get('Isi 1 Pallet (pcs)'), 1)
+    total_pcs_pallet = max(1, total_pcs_pallet)
+    pcs_per_box = safe_int(r0.get('Pcs_Per_Box'), 0) if len(row_m) else 0
+    if pcs_per_box <= 0 and len(row_m):
+        pcs_per_box = safe_int(r0.get('Box / Pallet'), 1)
+    pcs_per_sac = safe_int(r0.get('Pcs_Per_Sac'), 0) if len(row_m) else 0
+    if pcs_per_sac <= 0 and len(row_m):
+        pcs_per_sac = safe_int(r0.get('Sac / Pallet'), 1)
+    satuan = core.get_satuan_kemasan(pn) or "Dus"
+    pcs_per_pecahan = max(1, pcs_per_sac if satuan.lower() == "sak" else pcs_per_box)
+    return {
+        "satuan": satuan,
+        "pcs_pallet": total_pcs_pallet,
+        "pcs_pecahan": pcs_per_pecahan,
+        "unit_per_palet": max(1, total_pcs_pallet // pcs_per_pecahan),
+    }
+
+
+def catat_sisipan_ltout(entries: list, catatan: str, operator_name: str) -> list:
+    """Catat KELUAR langsung dari produksi (tanpa inbound, tanpa QC). Return: daftar log_id."""
+    sb = get_sb_client()
+    log_ids = []
+    for ent in entries:
+        sat_k = (core.clean_str(ent.get("Satuan")) or "dus")[0].upper()
+        teks = (
+            f"Op: {operator_name} | Sisipan Langsung dari Produksi (tanpa inbound): "
+            f"{safe_int(ent.get('Turun_P'), 0)}P {safe_int(ent.get('Turun_D'), 0)}{sat_k} "
+            f"(Lot {ent.get('Lot Number', '-')})"
+            + (f" | Catatan: {core.clean_str(catatan)}" if core.clean_str(catatan) else "")
+        )
+        row_log = {
+            "waktu_transaksi": datetime.now(timezone.utc).isoformat(),
+            "arus": "KELUAR",
+            "jenis_transaksi": JENIS_LOG_SISIPAN_LTOUT,
+            "lokasi_rak": "PRODUKSI",
+            "kolom": "PRODUKSI",
+            "baris": 0,
+            "part_number": core.clean_str(ent.get("Part Number")).upper(),
+            "nama_produk": core.clean_str(ent.get("Nama Produk")),
+            "lot_number": core.clean_str(ent.get("Lot Number")) or "-",
+            "mutasi_pallet": safe_int(ent.get("Turun_P"), 0),
+            "mutasi_pecahan": safe_int(ent.get("Turun_D"), 0),
+            "mutasi_eceran": 0,
+            "total_pcs": safe_int(ent.get("Total_Pcs"), 0),
+            "tujuan_kategori": "OUTBOUND LANGSUNG",
+            "detail_sistem": teks,
+            "operator": core.clean_str(operator_name) or "Operator Outbound",
+            "keterangan": teks,
+        }
+        res_l = sb.table(core.DB_LOG_MUTASI).insert(row_log).execute()
+        log_id = (res_l.data or [{}])[0].get("id")
+        if log_id is not None:
+            log_ids.append(log_id)
+    return log_ids
+
+
+def batalkan_sisipan_ltout(log_ids: list):
+    """Batal: log diubah jadi arus KOREKSI [DIBATALKAN UNDO] (jejak audit tetap ada)."""
+    sb = get_sb_client()
+    for lid in [i for i in (log_ids or []) if i is not None]:
+        res = sb.table(core.DB_LOG_MUTASI).select("id,jenis_transaksi").eq("id", lid).execute()
+        for r in (res.data or []):
+            jenis_lama = core.clean_str(r.get("jenis_transaksi"))
+            if "DIBATALKAN UNDO" not in jenis_lama.upper():
+                sb.table(core.DB_LOG_MUTASI).update({
+                    "arus": "KOREKSI", "jenis_transaksi": f"{jenis_lama} [DIBATALKAN UNDO]",
+                }).eq("id", lid).execute()
+
+
+def render_sisipan_luar_rak_ltout():
+    """Layar: barang dimuat langsung dari produksi (tidak lewat rak)."""
+    if st.button("🔙 KEMBALI KE MENU OUTBOUND", key="btn_back_sisipan_ltout"):
+        st.session_state.mode_transaksi = "OUTBOUND"
+        pindah_slide(1)
+        st.rerun()
+
+    st.markdown("### 🏭 Sisipkan dari Luar Rak (Langsung dari Produksi)")
+    st.caption(
+        "Untuk barang yang dimuat **langsung dari produksi tanpa inbound** (tidak pernah masuk rak). "
+        "**Stok rak tidak berubah.** Sama seperti outbound LTOut biasa: tanpa jadwal & tanpa approval QC."
+    )
+
+    hasil = st.session_state.get("sisipan_ltout_terakhir")
+    if hasil:
+        with st.container(border=True):
+            st.success(hasil["msg"])
+            if st.button("↩️ BATALKAN SISIPAN INI (salah input)", key="btn_batal_sisipan_ltout"):
+                try:
+                    batalkan_sisipan_ltout(hasil.get("log_ids"))
+                    core.kirim_notif_telegram(
+                        f"↩️ <b>SISIPAN LUAR RAK DIBATALKAN</b>\n👤 {core.escape_html(st.session_state.operator)}\n"
+                        f"{core.escape_html(hasil['msg'])}"
+                    )
+                    st.session_state.sisipan_ltout_terakhir = None
+                    st.toast("Sisipan dibatalkan.", icon="↩️")
+                    st.rerun()
+                except Exception as e_bt:
+                    st.error(f"❌ Gagal membatalkan: {e_bt}")
+
+    hari_ini = datetime.now(ZONA_WIB_LTOUT).date()
+    peta_item = {}
+    if not df_master.empty and 'Part Number' in df_master.columns:
+        for _, r_m in df_master.iterrows():
+            pn_m = _ak.bersihkan_part(r_m.get('Part Number'))
+            nm_m = core.clean_str(r_m.get('Nama Barang'))
+            if pn_m and nm_m:
+                peta_item[_ak.label_part(pn_m, nm_m)] = (pn_m, nm_m, core.clean_str(r_m.get('Kategori')))
+
+    with st.container(border=True):
+        st.markdown("**1. Item & Lot Produksi**")
+        pilih_lbl = st.selectbox("Item", ["-- Pilih Item --"] + sorted(peta_item.keys()), key="sisip_lt_item")
+        if pilih_lbl not in peta_item:
+            st.info("Pilih item yang dimuat langsung dari produksi.")
+            return
+        pn_k, nm_k, kat_k = peta_item[pilih_lbl]
+        kv = konversi_item_ltout(pn_k, nm_k)
+        sat_k, upp_k = kv["satuan"], kv["unit_per_palet"]
+        st.caption(f"{_ak.badge_kemasan(pn_k)} | 1 palet = {upp_k} {sat_k} = {kv['pcs_pallet']:,} pcs")
+
+        jml_lot = st.radio("Jumlah lot berbeda", [1, 2, 3], horizontal=True, key="sisip_lt_jml_lot")
+        entri, err = [], []
+        for i_l in range(int(jml_lot)):
+            kp = f"sisip_lt_{i_l}"
+            st.markdown(f"**Lot {i_l + 1}**")
+            c1, c2, c3, c4 = st.columns(4)
+            mesin = c1.selectbox("Mesin", ["1", "2", "3", "4", "5", "6"], key=f"{kp}_m")
+            grup = c2.selectbox("Grup", ["A", "B", "C", "D"], key=f"{kp}_g")
+            shift = c3.selectbox("Shift", ["1", "2", "3"], key=f"{kp}_s")
+            tgl_p = c4.date_input("Tgl Produksi", value=hari_ini, max_value=hari_ini, key=f"{kp}_t")
+            lot_l = f"{mesin}{grup}{shift}{tgl_p.strftime('%d%m%y')}"
+            st.markdown(core.badge_hari_produksi_html(lot_l), unsafe_allow_html=True)
+            if (hari_ini - tgl_p).days > 1:
+                st.warning("⚠️ Tanggal produksi lebih lama dari kemarin. Barang lama seharusnya sudah ada di rak — pastikan ini memang hasil produksi baru.")
+            q1, q2 = st.columns(2)
+            qp = int(q1.number_input("Palet Utuh", min_value=0, step=1, value=0, key=f"{kp}_p"))
+            qd = int(q2.number_input(f"Pecahan ({sat_k})", min_value=0, max_value=max(upp_k - 1, 0), step=1, value=0, key=f"{kp}_d"))
+            if qp > 0 or qd > 0:
+                entri.append({
+                    "Part Number": pn_k, "Nama Produk": nm_k, "Kategori": kat_k, "Lot Number": lot_l,
+                    "Turun_P": qp, "Turun_D": qd, "Satuan": sat_k,
+                    "Total_Pcs": qp * kv["pcs_pallet"] + qd * kv["pcs_pecahan"],
+                })
+        lots = [e["Lot Number"] for e in entri]
+        if len(lots) != len(set(lots)):
+            err.append("Ada lot yang sama diinput lebih dari sekali.")
+        if not entri:
+            err.append("Isi qty palet/pecahan minimal pada 1 lot.")
+
+    catatan_sp = core.clean_str(st.text_input(
+        "Nama Customer / Keterangan (wajib)", placeholder="Cth: PT Dalwa — DO 12345", key="sisip_lt_catatan"
+    ))
+    if not catatan_sp:
+        err.append("Isi Nama Customer / Keterangan (tampil di laporan pengiriman).")
+
+    for e_msg in err:
+        st.error(f"❌ {e_msg}") if e_msg != "Isi qty palet/pecahan minimal pada 1 lot." else st.info(e_msg)
+
+    sig = json.dumps([catatan_sp, entri], sort_keys=True, default=str)
+    kunci = st.session_state.get("_sisip_lt_kunci") or {}
+    baru_dikirim = kunci.get("sig") == sig and (time.time() - float(kunci.get("waktu", 0))) < 90
+    if baru_dikirim:
+        st.warning("⏳ Sisipan yang sama baru saja dicatat. Cek pesan di atas agar tidak tercatat DOBEL.")
+
+    if st.button("✅ CATAT SISIPAN DARI LUAR RAK", type="primary", use_container_width=True,
+                 disabled=bool(err) or baru_dikirim, key="btn_catat_sisipan_ltout") and not err and not baru_dikirim:
+        st.session_state["_sisip_lt_kunci"] = {"sig": sig, "waktu": time.time()}
+        with st.spinner("Mencatat sisipan dari luar rak..."):
+            try:
+                log_ids = catat_sisipan_ltout(entri, catatan_sp, st.session_state.operator)
+                baris = [
+                    f"{e['Nama Produk']} ({e['Part Number']}) • Lot {e['Lot Number']} • "
+                    f"{e['Turun_P']} Palet" + (f" + {e['Turun_D']} {e['Satuan']}" if e['Turun_D'] else "")
+                    + f" ({e['Total_Pcs']:,} pcs)"
+                    for e in entri
+                ]
+                msg = (
+                    f"🏭 **Sisipan langsung dari produksi tercatat KELUAR**"
+                    + (f" — {catatan_sp}" if catatan_sp else "") + "  \n"
+                    + "  \n".join(f"• {b}" for b in baris)
+                    + f"  \n👤 {st.session_state.operator}"
+                )
+                core.kirim_notif_telegram(
+                    f"🏭 <b>OUTBOUND LANGSUNG DARI PRODUKSI (LTOut, tanpa inbound)</b>\n"
+                    f"━━━━━━━━━━━━━━━━━━\n"
+                    + (f"🏢 <b>Customer / Keterangan:</b> {core.escape_html(catatan_sp)}\n" if catatan_sp else "")
+                    + f"👤 <b>Operator:</b> {core.escape_html(st.session_state.operator)}\n"
+                    + "\n".join(f"• {core.escape_html(b)}" for b in baris)
+                )
+                st.session_state.sisipan_ltout_terakhir = {"msg": msg, "log_ids": log_ids}
+                for i_l in range(3):
+                    for suf in ("_p", "_d"):
+                        st.session_state.pop(f"sisip_lt_{i_l}{suf}", None)
+                st.rerun()
+            except Exception as e_sp:
+                st.session_state["_sisip_lt_kunci"] = None
+                st.error(f"❌ Gagal mencatat sisipan: {e_sp}")
+
+
 def pindah_slide(tujuan):
     st.session_state.slide = tujuan
 
@@ -646,6 +867,11 @@ if st.session_state.slide == 1:
         pindah_slide(2)
         st.rerun()
 
+    if st.button("🏭 SISIPKAN DARI LUAR RAK (LANGSUNG DARI PRODUKSI)", use_container_width=True, key="btn_start_sisipan_ltout"):
+        st.session_state.mode_transaksi = "SISIPAN"
+        pindah_slide(2)
+        st.rerun()
+
     st.divider()
     st.markdown("### 1. Pilih Lokasi Rak")
 
@@ -703,6 +929,9 @@ if st.session_state.slide == 1:
 # ==========================================================
 # ALUR INBOUND BONGKARAN (SLIDE 2 - 7)
 # ==========================================================
+elif st.session_state.get("mode_transaksi") == "SISIPAN":
+    render_sisipan_luar_rak_ltout()
+
 elif is_bongkaran_mode:
     if st.session_state.slide in (2, 3, 4):
         render_pemilihan_produk(
@@ -824,9 +1053,12 @@ elif st.session_state.slide == 2:
             campur_txt = f"\n🔀 Komposisi: {item_rak['Campur_Detail']}" if item_rak.get('Campur_Detail') else ""
             catatan_txt = f"\n🔖 Catatan Rak: {item_rak['Catatan_Display']}" if item_rak.get('Catatan_Display') else ""
             catatan_txt += f"\n🚪 Ambil dari: {item_rak.get('Akses', 'DEPAN')}"
+            info_tgl = core.info_hari_produksi(item_rak['Lot Number'])
+            ikon_tgl = "📦" if info_tgl["jenis"] == "BONGKARAN" else ("📅" if info_tgl["tanggal"] else "❔")
             btn_label = (
                 f"☑️ {item_rak['Nama Produk']}\n"
-                f"🏷️ Lot: {item_rak['Lot Number']}{campur_badge}  |  Stok: {item_rak['Pallet']} Pallet{teks_pec}{teks_ec}{campur_txt}{catatan_txt}"
+                f"🏷️ Lot: {item_rak['Lot Number']}{campur_badge}  |  Stok: {item_rak['Pallet']} Pallet{teks_pec}{teks_ec}\n"
+                f"{ikon_tgl} {info_tgl['label']}{campur_txt}{catatan_txt}"
             )
             if st.button(btn_label, key=f"sel_prod_lot_{idx}", use_container_width=True):
                 st.session_state.item = item_rak['Nama Produk']
@@ -892,6 +1124,7 @@ elif st.session_state.slide == 3:
     with st.container(border=True):
         st.markdown(core.format_nama_warna_bold(st.session_state.item))
         st.markdown(f"**Lokasi Rak:** `{k_pilih}-{b_pilih}`  |  **Lot:** `{lot_pilih}`")
+        st.markdown(core.badge_hari_produksi_html(lot_pilih), unsafe_allow_html=True)
         if campur_detail_pilih:
             st.caption(f"🔀 Komposisi Palet Campur: **{campur_detail_pilih}**")
         akses_pilih = core.clean_str(st.session_state.get("pilih_akses")) or "DEPAN (Siap Ambil)"
