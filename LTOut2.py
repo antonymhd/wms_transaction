@@ -1757,28 +1757,31 @@ def bersihkan_label_qc_sisa_lot_tidak_terpakai(affected_pns: set, backup_kolom_a
                     if lt_r:
                         active_lot_tags.setdefault((pn_r, lt_r), []).append(f"{jk_r}:{tp_r} [{pic_r}]")
 
-        for kol in KOLOM_RACKING_AG:
-            recs, ver = load_kolom_supabase(kol)
-            changed = False
-            for slot in recs:
-                pn_s = core.clean_str(slot.get("Part Number")).upper()
-                if pn_s not in affected_pns:
-                    continue
-                if core.clean_str(slot.get("Jadwal Kirim")) != "" or core.clean_str(slot.get("Target Penerima")) != "":
-                    continue
-                app_s = core.clean_str(slot.get("Approval QC"))
-                if not app_s.upper().startswith("RELEASED QC"):
-                    continue
-                lt_s = core.clean_str(slot.get("Lot Number")) or "-"
-                tags = list(dict.fromkeys(active_lot_tags.get((pn_s, lt_s), [])))
-                new_lbl = ("RELEASED QC | " + ", ".join(tags)) if tags else ""
-                if app_s != new_lbl:
-                    if kol not in backup_kolom_acc:
-                        backup_kolom_acc[kol] = copy.deepcopy(recs)
-                    slot["Approval QC"] = new_lbl
-                    changed = True
-            if changed:
-                save_kolom_supabase(kol, recs, expected_version=ver)
+        # Hanya baris palet yang berlabel RELEASED QC untuk part terdampak yang dibaca & diubah
+        # (sebelumnya: membaca 7 kolom rak penuh & menulis ulang kolom yang berubah -> lambat & memicu
+        # "data diperbarui operator lain"). updated_at tidak diubah karena ini hanya label informasi.
+        res_lbl = (
+            supabase.table(TBL_STOK_RAK)
+            .select("id,part_number,lot_number,approval_qc,jadwal_kirim,target_penerima")
+            .in_("part_number", sorted(affected_pns))
+            .in_("kolom", KOLOM_RACKING_AG)
+            .ilike("approval_qc", "RELEASED QC%")
+            .limit(5000)
+            .execute()
+        )
+        per_label = {}
+        for r in (res_lbl.data or []):
+            if core.clean_str(r.get("jadwal_kirim")) or core.clean_str(r.get("target_penerima")):
+                continue
+            pn_s = core.clean_str(r.get("part_number")).upper()
+            lt_s = core.clean_str(r.get("lot_number")) or "-"
+            tags = list(dict.fromkeys(active_lot_tags.get((pn_s, lt_s), [])))
+            new_lbl = ("RELEASED QC | " + ", ".join(tags)) if tags else ""
+            if core.clean_str(r.get("approval_qc")) != new_lbl:
+                per_label.setdefault(new_lbl, []).append(r["id"])
+        for lbl, ids in per_label.items():
+            for i in range(0, len(ids), 200):
+                supabase.table(TBL_STOK_RAK).update({"approval_qc": lbl}).in_("id", ids[i:i + 200]).execute()
     except Exception:
         pass
 
