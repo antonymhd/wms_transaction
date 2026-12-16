@@ -18,6 +18,9 @@ from .rules import (
     get_kolom_valid_baris,
     has_tag_bayangan,
     hitung_zone_penalty,
+    jenis_zona_produk,
+    kunci_posisi_tingkat,
+    TINGKAT_BAWAH,
     is_rak_valid_untuk_produk,
 )
 from .utils import (
@@ -109,6 +112,10 @@ def _lot_punya_irisan(lot_a: str, lot_b: str) -> bool:
     return bool(parts_a and parts_b and (parts_a & parts_b))
 
 
+# Zona "pilihan terakhir" per jenis produk (lihat rules.hitung_zone_penalty)
+ZONA_TERAKHIR = {"CUP": 3, "PREFORM": 2, "JDO": 3, "LAIN": 1}
+
+
 def hitung_kandidat_rak_inbound(
     semua_data,
     target_item,
@@ -120,7 +127,9 @@ def hitung_kandidat_rak_inbound(
 ) -> pd.DataFrame:
     """
     Urutan rekomendasi (Priority -> SubSort):
-      ZonePenalty : zona benar dulu (Preform 1-16, Cup 17-28, JDO tingkat teratas).
+      ZonePenalty : berat di bawah, ringan di atas (lihat rules.hitung_zone_penalty):
+                    Preform A-D (baris 1-16 dulu), Cup tingkat atas dulu, JDO hanya tingkat teratas.
+                    Lorong Sambung Shift & lorong Cup A-D (baris 17-28) yang ujungnya Cup sejenis = zona 0.
       1 = lorong yang UJUNG pintunya item sejenis (keluarga Part Number). Murni dulu, lalu lorong campur.
           Di dalamnya: urutan lot tidak terbalik -> lot sama -> tanggal lot terdekat ->
           MUAT seluruh qty (lot tidak terpecah) -> lorong terpenuh.
@@ -161,6 +170,9 @@ def hitung_kandidat_rak_inbound(
             continue
 
         zone_penalty = hitung_zone_penalty(k, b, target_item_clean, part_clean)
+        if zone_penalty >= 99:
+            continue
+        pos_tk = kunci_posisi_tingkat(k, b, target_item_clean, part_clean)
         max_sac, max_dus = _kapasitas_baris(b)
         max_target = max_sac if in_is_sac else max_dus
 
@@ -205,7 +217,7 @@ def hitung_kandidat_rak_inbound(
             prio = 3 if mode_fifo_retur else 2
             status = "⚪ Lorong Kosong"
             isi_eksisting = f"Kosong (Kapasitas {max_target} Pallet)"
-            pos_sort = (b, k) if (mode_fifo_retur and sisi_clean == "DEPAN") else (k, b)
+            pos_sort = (b, pos_tk[0]) if (mode_fifo_retur and sisi_clean == "DEPAN") else pos_tk
             sub_sort = (0, 0, 0, 0, 0.0, pos_sort)
 
         # Rak Terisi: wajib item ujung di sisi pintu masuk sejenis
@@ -224,16 +236,31 @@ def hitung_kandidat_rak_inbound(
                         "Kolom": k,
                         "Baris": b,
                         "Priority": 4,
-                        "ZonePenalty": zone_penalty,
-                        "Status": "🟠 Toleransi 2 Jenis" + ("" if muat_semua else " (tidak muat semua)"),
+                        # Toleransi 2 jenis baru dipakai setelah SEMUA lorong kosong/sejenis di zona layak habis,
+                        # tetapi tetap sebelum zona "pilihan terakhir" (Cup: zona JDO, Preform: tingkat atas).
+                        "ZonePenalty": (
+                            (ZONA_TERAKHIR.get(jenis_zona_produk(target_item_clean, part_clean), 3) - 0.5)
+                            if zone_penalty < ZONA_TERAKHIR.get(jenis_zona_produk(target_item_clean, part_clean), 3)
+                            else zone_penalty + 0.5
+                        ),
+                        "Status": "🟠 Toleransi 2 Jenis" + ("" if muat_semua else " (tidak muat semua)") + (
+                            " ⚠️ Preform di tingkat atas (hati-hati, berat)"
+                            if jenis_zona_produk(target_item_clean, part_clean) == "PREFORM" and k not in TINGKAT_BAWAH
+                            else ""
+                        ),
                         "IsiEksisting": f"1 jenis lain: {nama_lain[:40]} | sisa {sisa_slot_pallet} slot",
                         "UsedCap": used_cap,
-                        "SubSort": (0 if muat_semua else 1, sisa_slot_pallet, 0, 0, 0.0, (k, b)),  # muat & paling pas dulu
+                        "SubSort": (0 if muat_semua else 1, sisa_slot_pallet, 0, 0, 0.0, pos_tk),  # muat & paling pas dulu
+                        "UrutTingkat": pos_tk,
                         "MaxTarget": max_target,
                         "SisaSlot": sisa_slot_pallet,
                     }
                 )
                 continue
+
+            # Cup boleh MELANJUTKAN lorong A-D baris 17-28 yang ujungnya Cup sejenis (setara tingkat atas)
+            if jenis_zona_produk(target_item_clean, part_clean) == "CUP" and k in TINGKAT_BAWAH and 17 <= b <= 28:
+                zone_penalty = 0
 
             lot_ujung = clean_str(pallet_ujung.get("Lot Number"))
             sama_lot_ujung = _lot_punya_irisan(target_lot_clean, lot_ujung)
@@ -253,7 +280,7 @@ def hitung_kandidat_rak_inbound(
                     else:
                         status = f"🟢 Gabung Lot Sama (Ujung {sisi_clean.title()})"
                         isi_eksisting = f"{len(distinct_items)} jenis item | Lot {target_lot_clean} di ujung {sisi_clean.lower()}"
-                    pos_sort = (b, k) if sisi_clean == "DEPAN" else (k, b)
+                    pos_sort = (b, pos_tk[0]) if sisi_clean == "DEPAN" else pos_tk
                     sub_sort = (0 if len(distinct_items) == 1 else 1, 0, 0, -used_cap, 0.0, pos_sort)
                 else:
                     krono_ujung = _ekstrak_kronologi_lot(lot_ujung)
@@ -267,7 +294,7 @@ def hitung_kandidat_rak_inbound(
                         umur_key = -krono_ujung[0].toordinal()
                         shift_key = -krono_ujung[1]
                         ket_umur = "Lot Lebih Tua" if krono_ujung < krono_target else "Lot Setara"
-                        pos_sort = (k, b)
+                        pos_sort = pos_tk
                     else:
                         # Dari depan: Lot eksisting di bagian paling depan wajib lebih muda (atau setara) dari barang kembali
                         if krono_ujung < krono_target:
@@ -275,7 +302,7 @@ def hitung_kandidat_rak_inbound(
                         umur_key = krono_ujung[0].toordinal()
                         shift_key = krono_ujung[1]
                         ket_umur = "Lot Lebih Muda" if krono_ujung > krono_target else "Lot Setara"
-                        pos_sort = (b, k)
+                        pos_sort = (b, pos_tk[0])
 
                     prio = 2
                     if len(distinct_items) == 1:
@@ -332,23 +359,28 @@ def hitung_kandidat_rak_inbound(
                         status = "🟢 Gabung Item Sama (Beda Lot)"
                         isi_eksisting = f"{jml_sejenis} Pallet (Lot {lot_ujung or 'lain'})"
                     # (bentuk tuple 6 elemen dijaga sama dgn kandidat lain agar bisa diurutkan bersama)
-                    sub_sort = (terbalik * 2 + 0, 0 if sama_lot_any else 1, min_jarak_hari, -newest_rank, tidak_muat * 10.0 - used_cap, (k, b))
+                    sub_sort = (terbalik * 2 + 0, 0 if sama_lot_any else 1, min_jarak_hari, -newest_rank, tidak_muat * 10.0 - used_cap, pos_tk)
                 else:
                     status = f"🟡 Lanjut Ekor {sisi_clean.title()} ({len(distinct_items)} Item)"
                     isi_eksisting = f"{len(distinct_items)} jenis item | {jml_sejenis}P sejenis di ujung {sisi_clean.lower()}"
-                    sub_sort = (terbalik * 2 + 1, 0 if sama_lot_any else 1, min_jarak_hari, -newest_rank, tidak_muat * 10.0 - used_cap, (k, b))
+                    sub_sort = (terbalik * 2 + 1, 0 if sama_lot_any else 1, min_jarak_hari, -newest_rank, tidak_muat * 10.0 - used_cap, pos_tk)
                 if sambung:
                     status = "🔗 Sambung Shift Sebelumnya • " + status
+                    zone_penalty = 0  # lorong sambung tetap diutamakan walau di luar zona utama
                 if terbalik:
                     status += " ⚠️ Lot lebih tua dari ujung"
                 if tidak_muat:
                     isi_eksisting += f" | sisa {sisa_slot_pallet} slot (tidak muat {qty_butuh})"
+
+        if jenis_zona_produk(target_item_clean, part_clean) == "PREFORM" and k not in TINGKAT_BAWAH:
+            status += " ⚠️ Preform di tingkat atas (hati-hati, berat)"
 
         kandidat_rak.append(
             {
                 "Loc": loc,
                 "Kolom": k,
                 "Baris": b,
+                "UrutTingkat": pos_tk,
                 "Priority": prio,
                 "ZonePenalty": zone_penalty,
                 "Status": status,
@@ -381,8 +413,8 @@ def hitung_kandidat_rak_inbound(
     return (
         df_kand
         .sort_values(
-            by=["ZonePenalty", "UrutSambung", "TidakMuat", "Priority", "SubSort", "Kolom", "Baris"],
-            ascending=[True, True, True, True, True, True, True],
+            by=["ZonePenalty", "UrutSambung", "TidakMuat", "Priority", "SubSort", "UrutTingkat"],
+            ascending=[True, True, True, True, True, True],
         )
         .reset_index(drop=True)
     )
