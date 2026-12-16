@@ -41,15 +41,40 @@ def is_rak_valid_untuk_produk(kolom, baris_int: int, part_num) -> bool:
     return True
 
 
+TINGKAT_BAWAH = ("A", "B", "C", "D")
+
+
+def jenis_zona_produk(target_item, part_num) -> str:
+    """JDO / PREFORM / CUP / LAIN. JDO ditentukan dari daftar Part Number khusus; sisanya dari nama barang."""
+    p = str(part_num).strip().upper()
+    if p in PART_KHUSUS_TOP_TIER:
+        return "JDO"
+    nama_upper = str(target_item).strip().upper()
+    if nama_upper.startswith("PREFORM"):
+        return "PREFORM"
+    if nama_upper.startswith("CUP"):
+        return "CUP"
+    return "LAIN"
+
+
 def hitung_zone_penalty(kolom, baris_int: int, target_item, part_num) -> int:
+    """
+    ATURAN ZONA (makin kecil makin diutamakan). Prinsip: barang BERAT di BAWAH, barang RINGAN di ATAS.
+      PREFORM (berat)  : 0 = A-D baris 1-16 | 1 = A-D baris 17-28 | 2 = tingkat atas non-JDO (peringatan)
+                         | 99 = tingkat teratas (zona JDO) -> tidak direkomendasikan
+      CUP (ringan)     : 0 = tingkat atas non-JDO (E/F) | 1 = A-D baris 17-28 | 2 = A-D baris 1-16
+                         | 3 = tingkat teratas (zona JDO), paling akhir karena JDO tidak punya tempat lain
+      JDO              : hanya tingkat teratas (F5-16, lalu E1-4, lalu G17-28)
+    Pengecualian (diatur di algoritma): lorong Sambung Shift, dan lorong Cup A-D baris 17-28
+    yang ujungnya Cup sejenis, diperlakukan sebagai zona 0.
+    """
     if not is_rak_ada_secara_fisik(kolom, baris_int):
         return 999
 
     k = str(kolom).strip().upper()
-    p = str(part_num).strip().upper()
-    nama_upper = str(target_item).strip().upper()
+    jenis = jenis_zona_produk(target_item, part_num)
 
-    if p in PART_KHUSUS_TOP_TIER:
+    if jenis == "JDO":
         if k == "F" and 5 <= baris_int <= 16:
             return 0
         if k == "E" and 1 <= baris_int <= 4:
@@ -58,18 +83,38 @@ def hitung_zone_penalty(kolom, baris_int: int, target_item, part_num) -> int:
             return 2
         return 99
 
-    in_jdo_zone = is_zona_jdo(k, baris_int)
-    if nama_upper.startswith("PREFORM"):
-        if not in_jdo_zone and 1 <= baris_int <= 16:
-            return 0
-        return 1 if (not in_jdo_zone and 17 <= baris_int <= 28) else 2
+    di_jdo = is_zona_jdo(k, baris_int)
+    di_bawah = k in TINGKAT_BAWAH
 
-    if nama_upper.startswith("CUP"):
-        if not in_jdo_zone and 17 <= baris_int <= 28:
-            return 0
-        return 1 if (not in_jdo_zone and 1 <= baris_int <= 16) else 2
+    if jenis == "PREFORM":
+        if di_jdo:
+            return 99
+        if di_bawah:
+            return 0 if baris_int <= 16 else 1
+        return 2
 
-    return 1 if in_jdo_zone else 0
+    if jenis == "CUP":
+        if di_jdo:
+            return 3
+        if not di_bawah:
+            return 0
+        return 1 if baris_int >= 17 else 2
+
+    return 1 if di_jdo else 0
+
+
+def kunci_posisi_tingkat(kolom, baris_int: int, target_item, part_num) -> tuple:
+    """
+    Urutan pengisian di dalam zona yang sama -> (kunci_tingkat, baris).
+    Preform & lainnya mengisi dari BAWAH ke atas (A, B, C, D).
+    Cup yang turun ke tingkat A-D mengisi dari ATAS ke bawah (D, C, B, A),
+    sehingga tingkat paling bawah tetap tersedia untuk Preform.
+    """
+    k = str(kolom).strip().upper()
+    kunci = ord(k[0]) if k else 0
+    if jenis_zona_produk(target_item, part_num) == "CUP" and k in TINGKAT_BAWAH:
+        kunci = -kunci
+    return (kunci, int(baris_int))
 
 
 def hitung_blok_ujung(pallets_sorted: list, target_item_clean: str, sisi_masuk: str) -> int:
