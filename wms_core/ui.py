@@ -1270,6 +1270,27 @@ def render_alur_inbound_terpadu(
                             if rak_skip_list:
                                 df_kandidat = df_kandidat[~df_kandidat["Loc"].isin(rak_skip_list)].reset_index(drop=True)
 
+                            # Pilihan rak operator (dropdown): ditukar posisinya dengan rak alternatif.
+                            # Rak asal tidak hilang, hanya pindah ke posisi rak pengganti.
+                            daftar_tukar = list(it_data.get("in_rak_tukar") or [])
+                            if daftar_tukar and not df_kandidat.empty:
+                                urutan_loc = list(df_kandidat["Loc"])
+                                for loc_asal, loc_ganti in daftar_tukar:
+                                    if loc_asal in urutan_loc and loc_ganti in urutan_loc:
+                                        i_a, i_g = urutan_loc.index(loc_asal), urutan_loc.index(loc_ganti)
+                                        urutan_loc[i_a], urutan_loc[i_g] = urutan_loc[i_g], urutan_loc[i_a]
+                                df_kandidat = (
+                                    df_kandidat.set_index("Loc").loc[urutan_loc].reset_index()
+                                )
+                            peta_sambung = (
+                                {r["Loc"]: int(r.get("Sambung") or 0) for r in df_kandidat.to_dict("records")}
+                                if not df_kandidat.empty else {}
+                            )
+                            sambung_ditukar = {
+                                loc_ganti: loc_asal for loc_asal, loc_ganti in daftar_tukar
+                                if peta_sambung.get(loc_asal) and loc_asal in peta_sambung and loc_ganti in peta_sambung
+                            }
+
                             total_kapasitas_gudang = int(df_kandidat["SisaSlot"].sum()) if not df_kandidat.empty else 0
                             if total_kapasitas_gudang < total_slot_butuh:
                                 semua_item_siap = False
@@ -1316,6 +1337,36 @@ def render_alur_inbound_terpadu(
                                             alok_item["palet_campur"] = pc_it.copy()
                                         rencana_alokasi.append(alok_item)
 
+                                loc_terpakai = {f"{a['Kolom']}-{a['Baris']}" for a in rencana_alokasi}
+                                loc_alternatif = [l for l in df_kandidat["Loc"] if l not in loc_terpakai][:3]
+                                peta_kand_info = {r["Loc"]: r for r in df_kandidat.to_dict("records")}
+
+                                def _render_ganti_rak(loc_now, i_alok_now):
+                                    """Dropdown 'Ganti Rak': hanya rak rekomendasi (maks. 3 alternatif berikutnya)."""
+                                    if loc_now in sambung_ditukar:
+                                        st.error(
+                                            f"⚠️ Rak {sambung_ditukar[loc_now]} adalah lorong SAMBUNG SHIFT SEBELUMNYA "
+                                            f"(lot shift sebelumnya ada di sana). Sebaiknya jangan diganti."
+                                        )
+                                    if not loc_alternatif:
+                                        return
+                                    def _lbl(l):
+                                        inf = peta_kand_info.get(l) or {}
+                                        if l == loc_now:
+                                            return f"📍 {l} (dipakai sekarang)"
+                                        return f"🔁 {l} · sisa {int(inf.get('SisaSlot') or 0)} slot · {inf.get('IsiEksisting', '')}"
+                                    pilih = st.selectbox(
+                                        "🔁 Ganti Rak (rekomendasi lain)",
+                                        options=[loc_now] + loc_alternatif,
+                                        format_func=_lbl,
+                                        key=f"ganti_{prefix_app}_{idx_it}_{i_alok_now}_{loc_now}",
+                                    )
+                                    if peta_sambung.get(loc_now) and pilih == loc_now:
+                                        st.caption("🔗 Lorong sambung shift sebelumnya — diutamakan agar lot tidak tercecer.")
+                                    if pilih != loc_now:
+                                        it_data.setdefault("in_rak_tukar", []).append([loc_now, pilih])
+                                        st.rerun()
+
                                 for i_alok, al in enumerate(rencana_alokasi, 1):
                                     loc_str = f"{al['Kolom']}-{al['Baris']}"
                                     teks_pec = f" + {al['qty_c']} {satuan_c}" if al["qty_c"] > 0 else ""
@@ -1335,6 +1386,7 @@ def render_alur_inbound_terpadu(
                                             if al.get("palet_campur"):
                                                 st.caption(f"🔀 Urutan depan: Palet Campur `{al['palet_campur']['lot_number']}`")
                                             st.caption(f"Kondisi rak: {al['IsiEksisting']}")
+                                            _render_ganti_rak(loc_str, i_alok)
                                             st.markdown('<div class="btn-compact">', unsafe_allow_html=True)
                                             if st.button("🚫 Lewati Rak Ini", key=f"skip_{prefix_app}_{idx_it}_{loc_str}_{i_alok}", use_container_width=True):
                                                 it_data.setdefault("in_rak_skip", []).append(loc_str)
@@ -1348,6 +1400,7 @@ def render_alur_inbound_terpadu(
                                                 if al.get("palet_campur"):
                                                     st.caption(f"🔀 Urutan depan: Palet Campur `{al['palet_campur']['lot_number']}`")
                                                 st.caption(f"Kondisi rak: {al['IsiEksisting']}")
+                                                _render_ganti_rak(loc_str, i_alok)
                                             with c_skip:
                                                 st.markdown('<div class="btn-compact">', unsafe_allow_html=True)
                                                 if st.button("🚫 Lewati", key=f"skip_{prefix_app}_{idx_it}_{loc_str}_{i_alok}", use_container_width=True):
@@ -1355,14 +1408,21 @@ def render_alur_inbound_terpadu(
                                                     st.rerun()
                                                 st.markdown("</div>", unsafe_allow_html=True)
 
-                        if rak_skip_list:
+                        daftar_tukar_aktif = list(it_data.get("in_rak_tukar") or [])
+                        if rak_skip_list or daftar_tukar_aktif:
                             c_sk1, c_sk2 = st.columns([3.0, 1.6])
                             with c_sk1:
-                                st.caption(f"🚫 Dilewati: **{', '.join(rak_skip_list)}**")
+                                info_reset = []
+                                if rak_skip_list:
+                                    info_reset.append(f"🚫 Dilewati: **{', '.join(rak_skip_list)}**")
+                                if daftar_tukar_aktif:
+                                    info_reset.append("🔁 Diganti: " + ", ".join(f"**{a} → {b}**" for a, b in daftar_tukar_aktif))
+                                st.caption("  \n".join(info_reset))
                             with c_sk2:
                                 st.markdown('<div class="btn-compact">', unsafe_allow_html=True)
                                 if st.button("↩️ Reset", key=f"reset_skip_{prefix_app}_{idx_it}", use_container_width=True):
                                     it_data["in_rak_skip"] = []
+                                    it_data["in_rak_tukar"] = []
                                     st.rerun()
                                 st.markdown("</div>", unsafe_allow_html=True)
 
