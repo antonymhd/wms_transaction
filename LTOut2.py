@@ -689,6 +689,37 @@ def format_qty_label(palet: int, pecahan: int, satuan: str) -> str:
     return " + ".join(parts)
 
 
+def _ke_unit(palet: int, pecahan: int, unit_per_palet: int) -> int:
+    """Palet + pecahan -> total unit (dus/sak). Tanpa konversi palet: hitung palet saja."""
+    return (int(palet) * unit_per_palet) + int(pecahan) if unit_per_palet > 0 else int(palet)
+
+
+def _cb_sisa_aktual(key_fisik_u, key_chk_take, key_tp, key_td, key_sisa_p, key_sisa_d, unit_per_palet):
+    """
+    Operator mengisi SISA AKTUAL lot di rak setelah mengambil.
+    Fisik lot sebelum diambil = jumlah yang diambil + sisa aktual -> disimpan sebagai acuan selisih.
+    """
+    ss = st.session_state
+    ambil_on = bool(ss.get(key_chk_take, False))
+    tp = int(ss.get(key_tp, 0) or 0) if ambil_on else 0
+    td = int(ss.get(key_td, 0) or 0) if ambil_on else 0
+    sp = int(ss.get(key_sisa_p, 0) or 0)
+    sd = int(ss.get(key_sisa_d, 0) or 0)
+    ss[key_fisik_u] = _ke_unit(tp, td, unit_per_palet) + _ke_unit(sp, sd, unit_per_palet)
+
+
+def _cb_reset_fisik(key_fisik_u):
+    st.session_state.pop(key_fisik_u, None)
+
+
+def _fisik_awal_dari_draft(prev_fisik: dict, sys_total_u: int, unit_per_palet: int) -> int:
+    """Fisik lot (unit) dari draft lama yang menyimpan selisih Kekurangan/Kelebihan."""
+    if not prev_fisik or bool(prev_fisik.get("is_aktual", True)):
+        return sys_total_u
+    du = _ke_unit(safe_int(prev_fisik.get("selisih_p", 0), 0), safe_int(prev_fisik.get("selisih_d", 0), 0), unit_per_palet)
+    return max(0, sys_total_u - du) if prev_fisik.get("selisih_tipe") == "Kekurangan" else sys_total_u + du
+
+
 def units_to_pd(total_units: int, unit_per_palet: int) -> tuple:
     if total_units <= 0:
         return 0, 0
@@ -2680,9 +2711,10 @@ elif st.session_state.slide == 2:
             st.error("🚫 Belum ada palet berstatus **APPROVED QC** yang siap dikeluarkan untuk customer ini.")
     else:
         st.caption(
-            "📋 *Pecahan dus/sak diprioritaskan keluar lebih dulu. Jika **Fisik Sesuai** tidak dicentang, pilih "
-            "**Kekurangan** (otomatis kurangi rak ini, tambah di rak berikutnya, & keluarkan sisa selisih sebagai **EC**) "
-            "atau **Kelebihan** (otomatis tambah stok ke rak ini sebagai **EC** & kurangi pengambilan di rak berikutnya).*"
+            "📋 *Pecahan dus/sak diprioritaskan keluar lebih dulu. Setelah mengambil, cocokkan sisa lot di lorong dengan "
+            "angka **'harus tinggal'**. Jika beda, lepas centang **Fisik Sesuai** lalu isi **Sisa Aktual**: sistem otomatis "
+            "menghitung **Kekurangan** (dialihkan ke rak berikutnya, selisih dicatat **EC**) atau **Kelebihan** "
+            "(stok rak ditambah sebagai **EC** & pengambilan rak berikutnya dikurangi).*"
         )
 
         saved_items_map = {}
@@ -2748,22 +2780,17 @@ elif st.session_state.slide == 2:
             key_tp = f"tp_{jk_aktif}_{cust_aktif}_{row_uid}_{idx_row}"
             key_td = f"td_{jk_aktif}_{cust_aktif}_{row_uid}_{idx_row}"
             key_chk_fisik = f"chk_fisik_{jk_aktif}_{cust_aktif}_{row_uid}_{idx_row}"
-            key_tipe_sel = f"sel_tipe_{jk_aktif}_{cust_aktif}_{row_uid}_{idx_row}"
-            key_sel_p = f"sel_p_{jk_aktif}_{cust_aktif}_{row_uid}_{idx_row}"
-            key_sel_d = f"sel_d_{jk_aktif}_{cust_aktif}_{row_uid}_{idx_row}"
+            key_fisik_u = f"fisik_u_{jk_aktif}_{cust_aktif}_{row_uid}_{idx_row}"
+            key_sisa_p = f"sisa_p_{jk_aktif}_{cust_aktif}_{row_uid}_{idx_row}"
+            key_sisa_d = f"sisa_d_{jk_aktif}_{cust_aktif}_{row_uid}_{idx_row}"
 
             cur_fisik_ok = st.session_state.get(key_chk_fisik, def_fisik_ok)
-            cur_tipe_sel = st.session_state.get(key_tipe_sel, def_selisih_tipe)
-            cur_sel_p = safe_int(st.session_state.get(key_sel_p, def_selisih_p), 0)
-            cur_sel_d = safe_int(st.session_state.get(key_sel_d, def_selisih_d), 0)
 
-            sys_total_u = (max_p * unit_per_palet) + max_d if unit_per_palet > 0 else max_p
+            sys_total_u = _ke_unit(max_p, max_d, unit_per_palet)
+            if key_fisik_u not in st.session_state:
+                st.session_state[key_fisik_u] = _fisik_awal_dari_draft(prev_fisik, sys_total_u, unit_per_palet)
             if not cur_fisik_ok:
-                delta_u_now = (cur_sel_p * unit_per_palet) + cur_sel_d if unit_per_palet > 0 else cur_sel_p
-                if cur_tipe_sel == "Kekurangan":
-                    eff_total_u = max(0, sys_total_u - delta_u_now)
-                else:
-                    eff_total_u = sys_total_u + delta_u_now
+                eff_total_u = max(0, int(st.session_state[key_fisik_u]))
                 eff_max_p, eff_max_d = units_to_pd(eff_total_u, unit_per_palet)
             else:
                 eff_total_u = sys_total_u
@@ -2846,6 +2873,10 @@ elif st.session_state.slide == 2:
                         f"<span style='font-size:13px;'>{akses_badge}  |  Stok Sistem: <b>{stok_rak_txt}</b>{qc_txt}</span>",
                         unsafe_allow_html=True
                     )
+                    st.markdown(
+                        core.badge_hari_produksi_html(lot_now, lot_item.get("warna_tgl")),
+                        unsafe_allow_html=True
+                    )
                 with c_top2:
                     ikut_turun = st.checkbox(
                         "✅ Ambil",
@@ -2886,8 +2917,21 @@ elif st.session_state.slide == 2:
                     is_fisik_sesuai = st.checkbox(
                         "Fisik Sesuai",
                         value=def_fisik_ok,
-                        key=key_chk_fisik
+                        key=key_chk_fisik,
+                        on_change=_cb_reset_fisik,
+                        args=(key_fisik_u,),
                     )
+
+                ambil_u_now = _ke_unit(val_tp, val_td, unit_per_palet) if ikut_turun else 0
+                harus_p, harus_d = units_to_pd(max(0, eff_total_u - ambil_u_now), unit_per_palet)
+                harus_txt = format_qty_label(harus_p, harus_d, satuan) or "0 (habis)"
+                st.markdown(
+                    f"<div style='background:rgba(16,185,129,0.10);border-left:4px solid #10B981;padding:5px 9px;"
+                    f"border-radius:6px;font-size:14px;margin:2px 0 6px 0;'>👀 Sisa Lot <code>{core.escape_html(lot_now)}</code> "
+                    f"di Rak {core.escape_html(loc_str)} harus tinggal: <b>{harus_txt}</b> "
+                    f"<span style='font-size:12px;opacity:0.8;'>— cek fisik lorong; jika beda, lepas centang Fisik Sesuai</span></div>",
+                    unsafe_allow_html=True
+                )
 
                 if ikut_turun and unit_per_palet > 1:
                     tot_ambil_u = (int(val_tp) * unit_per_palet) + int(val_td)
@@ -2905,36 +2949,39 @@ elif st.session_state.slide == 2:
 
                 if not is_fisik_sesuai:
                     st.markdown("---")
-                    selisih_tipe = st.radio(
-                        f"⚖️ Jenis Selisih Fisik di RAK {loc_str} (Lot `{lot_now}`):",
-                        options=["Kekurangan", "Kelebihan"],
-                        index=0 if def_selisih_tipe == "Kekurangan" else 1,
-                        horizontal=True,
-                        key=key_tipe_sel
-                    )
-
-                    max_ec_d = (unit_per_palet - 1) if unit_per_palet > 1 else 999
-                    max_ec_p = max_p if selisih_tipe == "Kekurangan" else 99
+                    st.markdown(f"**⚖️ Sisa AKTUAL Lot `{lot_now}` di Rak {loc_str}** (setelah palet diambil):")
+                    # Sisa yang ditampilkan = fisik lot - yang diambil (ikut berubah bila jumlah ambil diubah)
+                    fisik_u_now = max(0, int(st.session_state.get(key_fisik_u, sys_total_u)))
+                    sisa_p_tamp, sisa_d_tamp = units_to_pd(max(0, fisik_u_now - ambil_u_now), unit_per_palet)
+                    max_sisa_d = (unit_per_palet - 1) if unit_per_palet > 1 else 999
+                    sisa_d_tamp = min(sisa_d_tamp, max_sisa_d)
+                    if st.session_state.get(key_sisa_p) != sisa_p_tamp:
+                        st.session_state[key_sisa_p] = sisa_p_tamp
+                    if st.session_state.get(key_sisa_d) != sisa_d_tamp:
+                        st.session_state[key_sisa_d] = sisa_d_tamp
+                    args_cb = (key_fisik_u, key_chk_take, key_tp, key_td, key_sisa_p, key_sisa_d, unit_per_palet)
 
                     c_ec1, c_ec2 = st.columns(2)
                     with c_ec1:
-                        sel_p_val = st.number_input(
-                            f"{selisih_tipe} Palet Utuh",
-                            min_value=0,
-                            max_value=max_ec_p,
-                            value=min(max_ec_p, def_selisih_p),
-                            step=1,
-                            key=key_sel_p
+                        st.number_input(
+                            "Sisa Palet Utuh Aktual", min_value=0, max_value=999, step=1,
+                            key=key_sisa_p, on_change=_cb_sisa_aktual, args=args_cb,
                         )
                     with c_ec2:
-                        sel_d_val = st.number_input(
-                            f"{selisih_tipe} Pecahan ({sat_title})",
-                            min_value=0,
-                            max_value=max_ec_d,
-                            value=min(max_ec_d, def_selisih_d),
-                            step=1,
-                            key=key_sel_d
+                        st.number_input(
+                            f"Sisa Pecahan Aktual ({sat_title})", min_value=0, max_value=max_sisa_d, step=1,
+                            key=key_sisa_d, on_change=_cb_sisa_aktual, args=args_cb,
                         )
+
+                    # Selisih dihitung OTOMATIS: fisik (ambil + sisa aktual) dibanding stok sistem
+                    delta_fisik_u = fisik_u_now - sys_total_u
+                    selisih_tipe = "Kekurangan" if delta_fisik_u < 0 else "Kelebihan"
+                    sel_p_val, sel_d_val = units_to_pd(abs(delta_fisik_u), unit_per_palet)
+                    fisik_p_txt = format_qty_label(*units_to_pd(fisik_u_now, unit_per_palet), satuan) or "0"
+                    st.caption(
+                        f"Fisik lot sebelum diambil = diambil + sisa aktual = **{fisik_p_txt}** "
+                        f"(sistem: {stok_rak_txt})."
+                    )
 
                     cat_selisih = st.text_input(
                         "📝 Keterangan Selisih Fisik (Opsional):",
@@ -2945,7 +2992,8 @@ elif st.session_state.slide == 2:
 
                     if sel_p_val == 0 and sel_d_val == 0:
                         over_cap_errors.append(
-                            f"Rak **{loc_str}** (Lot `{lot_now}`): centang **Fisik Sesuai** dilepas, isi jumlah **{selisih_tipe}** minimal 1 Palet atau 1 {sat_title}."
+                            f"Rak **{loc_str}** (Lot `{lot_now}`): **Fisik Sesuai** dilepas tetapi sisa aktual sama dengan sistem. "
+                            f"Ubah **Sisa Aktual** sesuai fisik, atau centang lagi **Fisik Sesuai**."
                         )
                     elif selisih_tipe == "Kekurangan":
                         short_check_u = (sel_p_val * unit_per_palet) + sel_d_val if unit_per_palet > 0 else sel_p_val
@@ -3057,18 +3105,15 @@ elif st.session_state.slide == 2:
                 uid_scan = f"{r_scan['Lokasi']}_{pn_now}_{r_scan['Lot Number']}"
                 prev_f_scan = saved_lot_actual_map.get(uid_scan) or {}
                 k_f_ok = f"chk_fisik_{jk_aktif}_{cust_aktif}_{uid_scan}_{idx_scan}"
-                k_f_tp = f"sel_tipe_{jk_aktif}_{cust_aktif}_{uid_scan}_{idx_scan}"
-                k_f_sp = f"sel_p_{jk_aktif}_{cust_aktif}_{uid_scan}_{idx_scan}"
-                k_f_sd = f"sel_d_{jk_aktif}_{cust_aktif}_{uid_scan}_{idx_scan}"
+                k_f_fu = f"fisik_u_{jk_aktif}_{cust_aktif}_{uid_scan}_{idx_scan}"
 
                 is_ok_sc = st.session_state.get(k_f_ok, bool(prev_f_scan.get("is_aktual", True)))
-                tp_sc = st.session_state.get(k_f_tp, prev_f_scan.get("selisih_tipe", "Kekurangan"))
-                sp_sc = safe_int(st.session_state.get(k_f_sp, prev_f_scan.get("selisih_p", 0)), 0)
-                sd_sc = safe_int(st.session_state.get(k_f_sd, prev_f_scan.get("selisih_d", 0)), 0)
-
                 if not is_ok_sc:
-                    du_sc = (sp_sc * unit_per_palet) + sd_sc if unit_per_palet > 0 else sp_sc
-                    delta_units_map[uid_scan] = -du_sc if tp_sc == "Kekurangan" else du_sc
+                    sys_u_sc = _ke_unit(safe_int(r_scan["Pallet"], 0), safe_int(r_scan["Dus"], 0), unit_per_palet)
+                    fu_sc = st.session_state.get(k_f_fu)
+                    if fu_sc is None:
+                        fu_sc = _fisik_awal_dari_draft(prev_f_scan, sys_u_sc, unit_per_palet)
+                    delta_units_map[uid_scan] = int(fu_sc) - sys_u_sc
 
             baseline_entries = alokasi_prioritas_pecahan_item(
                 df_pn_rows=df_pn_rows,
@@ -3127,7 +3172,41 @@ elif st.session_state.slide == 2:
                 tot_sel_p_item = 0
                 tot_sel_d_item = 0
 
+                # Hari produksi: warna per tanggal (tertua = warna pertama) + ringkasan jumlah rak per tanggal
+                peta_warna_tgl = core.peta_warna_hari_produksi(df_pn_rows["Lot Number"].tolist())
+                for l_x in primary_lots + backup_lots:
+                    l_x["warna_tgl"] = peta_warna_tgl.get(core.info_hari_produksi(l_x["row"]["Lot Number"])["tanggal"])
+                hitung_tgl = {}
+                for l_x in primary_lots:
+                    tg = core.info_hari_produksi(l_x["row"]["Lot Number"])["tanggal"]
+                    hitung_tgl[tg] = hitung_tgl.get(tg, 0) + 1
+                if hitung_tgl:
+                    chip_tgl = []
+                    for tg in sorted([t for t in hitung_tgl if t]) + ([None] if None in hitung_tgl else []):
+                        w_tg = peta_warna_tgl.get(tg, "#64748B")
+                        nm_tg = f"{tg.day} {core.utils._BULAN_ID[tg.month - 1]} {tg.year}" if tg else "Tanggal tidak terbaca"
+                        chip_tgl.append(
+                            f"<span style='background:{w_tg};color:white;padding:2px 8px;border-radius:10px;font-size:12px;'>"
+                            f"📅 {nm_tg} ({hitung_tgl[tg]} rak)</span>"
+                        )
+                    st.markdown(
+                        f"<div style='font-size:13px;margin-bottom:6px;'>Hari produksi yang dimuat "
+                        f"(<b>{len(hitung_tgl)}</b> tanggal = perkiraan jumlah COA): {' '.join(chip_tgl)}</div>",
+                        unsafe_allow_html=True,
+                    )
+
+                tgl_sebelumnya = "__awal__"
                 for l_prim in primary_lots:
+                    tgl_kartu = core.info_hari_produksi(l_prim["row"]["Lot Number"])["tanggal"]
+                    if len(hitung_tgl) > 1 and tgl_kartu != tgl_sebelumnya:
+                        nm_k = (f"{tgl_kartu.day} {core.utils._BULAN_ID[tgl_kartu.month - 1]} {tgl_kartu.year}"
+                                if tgl_kartu else "Tanggal tidak terbaca")
+                        st.markdown(
+                            f"<div style='border-bottom:2px solid {l_prim.get('warna_tgl') or '#64748B'};"
+                            f"font-weight:600;font-size:13px;margin:8px 0 4px 0;'>📅 Produksi {nm_k}</div>",
+                            unsafe_allow_html=True,
+                        )
+                    tgl_sebelumnya = tgl_kartu
                     sp, sd = render_lot_pick_card(l_prim, unit_per_palet=unit_per_palet, is_backup_lot=False)
                     tot_sel_p_item += sp
                     tot_sel_d_item += sd
