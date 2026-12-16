@@ -1,3 +1,4 @@
+import time
 # wms_core/ui.py
 import hmac
 import re
@@ -1807,7 +1808,25 @@ def render_alur_inbound_terpadu(
         if not semua_item_valid:
             st.error("⚠️ Pastikan setiap item memiliki minimal 1 kuantitas aktual pada rak tujuan.")
         else:
-            if st.button("📥 MASUKKAN KE DATABASE SEKARANG", type="primary", use_container_width=True, key=f"btn_exec_inb_{prefix_app}"):
+            # PENGAMAN DOBEL SIMPAN: transaksi identik yang baru saja dikirim (< 90 detik) diblokir.
+            # Penyebab umum: tombol ditekan 2x saat sistem masih memproses (layar belum berganti).
+            kunci_simpan = st.session_state.get("_inb_kunci_simpan") or {}
+            baru_dikirim = (
+                kunci_simpan.get("sig") == draft_sig_s7
+                and (time.time() - float(kunci_simpan.get("waktu", 0))) < 90
+            )
+            if baru_dikirim:
+                st.warning(
+                    "⏳ Transaksi yang sama baru saja dikirim. Cek dulu pesan BERHASIL / Log sebelum mengirim ulang, "
+                    "agar palet tidak tercatat DOBEL."
+                )
+                if st.button("Saya sudah cek, transaksi BELUM masuk → izinkan kirim ulang",
+                             key=f"btn_buka_kunci_inb_{prefix_app}"):
+                    st.session_state["_inb_kunci_simpan"] = None
+                    st.rerun()
+            if st.button("📥 MASUKKAN KE DATABASE SEKARANG", type="primary", use_container_width=True,
+                         key=f"btn_exec_inb_{prefix_app}", disabled=baru_dikirim) and not baru_dikirim:
+                st.session_state["_inb_kunci_simpan"] = {"sig": draft_sig_s7, "waktu": time.time()}
                 with st.spinner("Memasukkan data aktual ke rak..."):
                     qc_map = get_qc_approval_map()
                     shift_op = get_shift_aktif_sekarang()
@@ -1996,8 +2015,10 @@ def render_alur_inbound_terpadu(
                         st.rerun()
 
                     except ValueError as err:
+                        st.session_state["_inb_kunci_simpan"] = None  # gagal -> boleh kirim ulang
                         st.error(f"❌ Validasi Kapasitas: {err}")
                     except Exception as err:
+                        st.session_state["_inb_kunci_simpan"] = None
                         st.error(f"❌ Kesalahan Sistem: {err}")
 
 
