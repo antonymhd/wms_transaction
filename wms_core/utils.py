@@ -650,3 +650,90 @@ def tentukan_sisi_ambil(pallet_lorong: list, pallet_grup: list) -> dict:
 def sisi_dari_akses(akses_str) -> str:
     """Membaca sisi ambil dari label AksesPintu / teks log ('BELAKANG' -> BELAKANG, selain itu DEPAN)."""
     return "BELAKANG" if "BELAKANG" in clean_str(akses_str).upper() else "DEPAN"
+
+
+# ==========================================================
+# HARI PRODUKSI DARI NOMOR LOT (untuk kartu rak LTOut / LTOut2, selaras dengan COA)
+# ==========================================================
+_BULAN_ID = ("Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des")
+_SHIFT_ROMAWI = ("I", "II", "III")
+WARNA_HARI_PRODUKSI = ("#059669", "#2563EB", "#7C3AED", "#D97706", "#DB2777", "#0891B2")
+
+
+def _tgl_ddmmyy(teks6: str):
+    try:
+        dd, mm, yy = int(teks6[0:2]), int(teks6[2:4]), int(teks6[4:6])
+        return datetime(2000 + yy, mm, dd).date()
+    except (ValueError, TypeError):
+        return None
+
+
+def _fmt_tgl_id(tgl) -> str:
+    return f"{tgl.day} {_BULAN_ID[tgl.month - 1]} {tgl.year}"
+
+
+def info_hari_produksi(lot_number) -> dict:
+    """
+    Menerjemahkan nomor lot menjadi info hari produksi (seperti pengelompokan COA: 1 COA = 1 tanggal produksi).
+      '1A2151226'                    -> Produksi 15 Des 2026 · Shift II · Mesin 1 · Grup A
+      'Bongkaran Cikarang 151226'    -> Datang 15 Des 2026 · Bongkaran Cikarang
+      '1A3141226 + 1A1151226' (campur) -> tanggal tertua sebagai kunci, label memuat kedua lot
+    Return: {"tanggal": date|None, "jenis": "PRODUKSI"/"BONGKARAN"/"TIDAK_TERBACA", "label": str}
+    """
+    s = re.sub(r"\s+", " ", str(lot_number or "")).strip()
+    if not s:
+        return {"tanggal": None, "jenis": "TIDAK_TERBACA", "label": "Tanggal produksi tidak terbaca"}
+
+    bagian = [p.strip() for p in re.split(r"\s*[+|]\s*", s) if p.strip()]
+    if len(bagian) > 1:
+        info_bagian = [info_hari_produksi(p) for p in bagian]
+        tgl_ada = [i["tanggal"] for i in info_bagian if i["tanggal"]]
+        return {
+            "tanggal": min(tgl_ada) if tgl_ada else None,
+            "jenis": info_bagian[0]["jenis"],
+            "label": "Campur: " + " + ".join(
+                i["label"].replace("Produksi ", "").split(" · Mesin")[0] for i in info_bagian
+            ),
+        }
+
+    if "BONGKARAN" in s.upper():
+        m_b = re.search(r"(\d{6})\s*$", s)
+        tgl_b = _tgl_ddmmyy(m_b.group(1)) if m_b else None
+        asal = re.sub(r"(?i)bongkaran", "", s[: m_b.start()] if m_b else s).strip()
+        if tgl_b:
+            return {"tanggal": tgl_b, "jenis": "BONGKARAN",
+                    "label": f"Datang {_fmt_tgl_id(tgl_b)} · Bongkaran {asal}".rstrip()}
+        return {"tanggal": None, "jenis": "BONGKARAN", "label": f"Bongkaran {asal} (tanggal datang tidak terbaca)".strip()}
+
+    m = re.fullmatch(r"([1-9])([A-Za-z])([1-3])(\d{6})", s.replace(" ", ""))
+    if m:
+        tgl = _tgl_ddmmyy(m.group(4))
+        if tgl:
+            return {
+                "tanggal": tgl, "jenis": "PRODUKSI",
+                "label": f"Produksi {_fmt_tgl_id(tgl)} · Shift {_SHIFT_ROMAWI[int(m.group(3)) - 1]} "
+                         f"· Mesin {m.group(1)} · Grup {m.group(2).upper()}",
+            }
+
+    m2 = re.search(r"(\d{6})\s*$", s)
+    tgl2 = _tgl_ddmmyy(m2.group(1)) if m2 else None
+    if tgl2:
+        return {"tanggal": tgl2, "jenis": "PRODUKSI", "label": f"Produksi {_fmt_tgl_id(tgl2)}"}
+    return {"tanggal": None, "jenis": "TIDAK_TERBACA", "label": "Tanggal produksi tidak terbaca"}
+
+
+def badge_hari_produksi_html(lot_number, warna: str = None) -> str:
+    """Badge HTML kecil berisi label hari produksi; warna dipakai untuk membedakan tanggal."""
+    info = info_hari_produksi(lot_number)
+    ikon = "📦" if info["jenis"] == "BONGKARAN" else ("📅" if info["tanggal"] else "❔")
+    w = warna or ("#64748B" if not info["tanggal"] else WARNA_HARI_PRODUKSI[0])
+    return (
+        f"<span style='background:{w};color:white;padding:2px 8px;border-radius:10px;"
+        f"font-size:12px;font-weight:600;'>{ikon} {escape_html(info['label'])}</span>"
+    )
+
+
+def peta_warna_hari_produksi(daftar_lot) -> dict:
+    """{tanggal: warna} — tanggal tertua mendapat warna pertama."""
+    tgl_unik = sorted({info_hari_produksi(l)["tanggal"] for l in daftar_lot} - {None})
+    return {t: WARNA_HARI_PRODUKSI[i % len(WARNA_HARI_PRODUKSI)] for i, t in enumerate(tgl_unik)}
