@@ -1426,9 +1426,19 @@ def render_alur_inbound_terpadu(
                                     st.rerun()
                                 st.markdown("</div>", unsafe_allow_html=True)
 
-                        if not rencana_alokasi:
-                            with st.expander(f"👻 Pilih Lorong Manual / Paksa Masuk{' (Item ' + str(idx_it + 1) + ')' if len(in_cart) > 1 else ''}"):
-                                st.caption("Gunakan jika palet masuk ke lorong tertentu yang di sistem terlihat penuh (1A–28G).")
+                        # Pilih lorong manual SELALU tersedia (sementara), terutama untuk input susulan:
+                        # palet sudah ditaruh operator sehingga rak aktual sudah pasti -> tidak perlu Lewati berkali-kali.
+                        if True:
+                            judul_manual = (
+                                "✋ Rak Aktual Lain / Input Susulan (Pilih Rak Sendiri)"
+                                if rencana_alokasi
+                                else "👻 Pilih Lorong Manual / Paksa Masuk"
+                            )
+                            with st.expander(f"{judul_manual}{' (Item ' + str(idx_it + 1) + ')' if len(in_cart) > 1 else ''}"):
+                                st.caption(
+                                    "Gunakan jika palet SUDAH ditaruh di rak tertentu (input susulan), atau lorong yang di sistem "
+                                    "terlihat penuh tetapi fisik masih muat (1A–28G). Tercatat OVERRIDE di log & Telegram."
+                                )
                                 c_m1, c_m2 = st.columns(2)
                                 with c_m1:
                                     man_baris = st.selectbox("Baris (1–28)", options=BARIS_RAK_UTAMA, key=f"man_b_{prefix_app}_{idx_it}")
