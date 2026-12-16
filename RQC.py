@@ -644,7 +644,7 @@ def update_jadwal_pengiriman_fields(j_id: int, fields_dict: dict):
         supabase.table(TBL_JADWAL_PENGIRIMAN).update(fallback_payload).eq("id", j_id).execute()
 
 
-@st.cache_data(ttl=15)
+@st.cache_data(ttl=120)  # stok rak dimuat ulang tiap 2 menit / tombol Refresh (memuat ribuan baris itu lambat)
 def load_all_rak_ag() -> pd.DataFrame:
     semua = []
     step = 1000
@@ -681,7 +681,7 @@ def load_all_rak_ag() -> pd.DataFrame:
     return df
 
 
-@st.cache_data(ttl=15)
+@st.cache_data(ttl=60)
 def load_jadwal_aktif() -> pd.DataFrame:
     try:
         res = (
@@ -1115,6 +1115,13 @@ def sinkronkan_approval_rak_untuk_lot(
     all_jadwal_df: pd.DataFrame,
     snapshot_kolom_acc: dict = None
 ) -> dict:
+    """
+    Memperbarui label 'Approval QC' HANYA pada baris palet lot tsb (1 query baca + 1 query update),
+    bukan membaca & menulis ulang seluruh kolom rak. Label ini sifatnya informasi; whitelist outbound
+    tetap dari approved_lots di jadwal. updated_at sengaja TIDAK diubah agar tidak memicu
+    'data diperbarui operator lain' di LTOut/LTOut2.
+    Snapshot UNDO disimpan di snapshot_kolom_acc['__label__'] = [{id, approval_qc}, ...].
+    """
     if snapshot_kolom_acc is None:
         snapshot_kolom_acc = {}
 
@@ -1136,39 +1143,55 @@ def sinkronkan_approval_rak_untuk_lot(
 
     new_qc_label = ("RELEASED QC | " + ", ".join(dict.fromkeys(approved_tags))) if approved_tags else ""
 
-    df_rak_now = load_all_rak_ag()
-    if df_rak_now.empty:
-        return snapshot_kolom_acc
-
-    kolom_terlibat = sorted(
-        df_rak_now[
-            (df_rak_now['Part Number'] == pn_clean) &
-            (df_rak_now['Lot Number'] == lot_clean) &
-            (df_rak_now['Jadwal Kirim'] == "") &
-            (df_rak_now['Target Penerima'] == "")
-        ]['Kolom'].unique().tolist()
+    res = (
+        supabase.table(TBL_STOK_RAK)
+        .select("id,kolom,lot_number,approval_qc,jadwal_kirim,target_penerima")
+        .eq("part_number", pn_clean)
+        .in_("kolom", KOLOM_RACKING_AG)
+        .limit(5000)
+        .execute()
     )
+    ids_ubah = []
+    snap_list = snapshot_kolom_acc.setdefault("__label__", [])
+    sudah_snap = {x["id"] for x in snap_list}
+    for r in (res.data or []):
+        if (clean_str(r.get("lot_number")) or "-") != lot_clean:
+            continue
+        if clean_str(r.get("jadwal_kirim")) or clean_str(r.get("target_penerima")):
+            continue
+        if clean_str(r.get("approval_qc")) == new_qc_label:
+            continue
+        ids_ubah.append(r["id"])
+        if r["id"] not in sudah_snap:
+            snap_list.append({"id": r["id"], "approval_qc": clean_str(r.get("approval_qc"))})
+            sudah_snap.add(r["id"])
 
-    for kol in kolom_terlibat:
-        arr = load_kolom_from_supabase(kol)
-        if kol not in snapshot_kolom_acc:
-            snapshot_kolom_acc[kol] = copy.deepcopy(arr)
-        ver_k = st.session_state['kolom_versions'].get(kol)
-        changed = False
-        for slot in arr:
-            if (
-                clean_str(slot.get('Part Number')).upper() == pn_clean and
-                (clean_str(slot.get('Lot Number')) or "-") == lot_clean and
-                clean_str(slot.get('Jadwal Kirim')) == "" and
-                clean_str(slot.get('Target Penerima')) == ""
-            ):
-                if clean_str(slot.get('Approval QC')) != new_qc_label:
-                    slot['Approval QC'] = new_qc_label
-                    changed = True
-        if changed:
-            save_kolom_to_supabase(kol, arr, expected_version=ver_k)
+    for i in range(0, len(ids_ubah), 200):
+        supabase.table(TBL_STOK_RAK).update({"approval_qc": new_qc_label}).in_("id", ids_ubah[i:i + 200]).execute()
 
     return snapshot_kolom_acc
+
+
+def pulihkan_snapshot_rak(rak_snap: dict):
+    """UNDO: format baru (label per baris) dipulihkan per id; format lama (seluruh kolom) tetap didukung."""
+    for kol_u, dat_u in (rak_snap or {}).items():
+        if kol_u == "__label__":
+            per_label = {}
+            for ent in dat_u:
+                per_label.setdefault(ent.get("approval_qc", ""), []).append(ent["id"])
+            for lbl, ids in per_label.items():
+                for i in range(0, len(ids), 200):
+                    supabase.table(TBL_STOK_RAK).update({"approval_qc": lbl}).in_("id", ids[i:i + 200]).execute()
+        else:
+            save_kolom_to_supabase(kol_u, dat_u)
+
+
+def clear_cache_jadwal():
+    """Setelah approve/skip/reset: stok rak tidak berubah, cukup muat ulang jadwal (jauh lebih cepat)."""
+    try:
+        load_jadwal_aktif.clear()
+    except Exception:
+        pass
 
 
 def terapkan_aksi_venn_lot(
@@ -1493,8 +1516,7 @@ if st.session_state['action_status'] == 'DONE':
                     jadwal_snap = copy.deepcopy(st.session_state.get('undo_jadwal_rows') or [])
                     pesan_batal = st.session_state['action_msg'].replace('**', '').replace('`', '').replace('  \n', ' | ')
 
-                    for kol_u, dat_u in rak_snap.items():
-                        save_kolom_to_supabase(kol_u, dat_u)
+                    pulihkan_snapshot_rak(rak_snap)
 
                     for j_prev in jadwal_snap:
                         j_id_u = j_prev.get("id")
@@ -1922,7 +1944,7 @@ else:
                             all_lot_fifo=all_lot_fifo,
                             lot_pool_map=lot_pool_map,
                         )
-                        clear_rqc_caches()
+                        clear_cache_jadwal()
                         tot_pal_semua = sum(safe_int(lo["Stok Palet"]) for lo in lots_belum_semua)
                         tot_pcs_semua = sum(safe_int(lo["Total Pcs"]) for lo in lots_belum_semua)
                         st.session_state.update({
@@ -1964,7 +1986,7 @@ else:
                             pic_stamp=pic_audit_stamp, df_jadwal_semua=df_jadwal_all,
                             all_lot_fifo=all_lot_fifo, lot_pool_map=lot_pool_map,
                         )
-                        clear_rqc_caches()
+                        clear_cache_jadwal()
                         st.session_state.update({
                             'undo_rak_dict': snap_r,
                             'undo_jadwal_rows': snap_j,
@@ -2041,7 +2063,7 @@ else:
                                     lot_pool_map=lot_pool_map,
                                     cadangan=True,
                                 )
-                                clear_rqc_caches()
+                                clear_cache_jadwal()
                                 st.session_state.update({
                                     'undo_rak_dict': snap_r,
                                     'undo_jadwal_rows': snap_j,
@@ -2148,7 +2170,7 @@ else:
                                 all_lot_fifo=all_lot_fifo,
                                 lot_pool_map=lot_pool_map,
                             )
-                            clear_rqc_caches()
+                            clear_cache_jadwal()
                             st.session_state.update({
                                 'undo_rak_dict': snap_r,
                                 'undo_jadwal_rows': snap_j,
@@ -2182,7 +2204,7 @@ else:
                                 all_lot_fifo=all_lot_fifo,
                                 lot_pool_map=lot_pool_map,
                             )
-                            clear_rqc_caches()
+                            clear_cache_jadwal()
                             st.session_state.update({
                                 'undo_rak_dict': snap_r,
                                 'undo_jadwal_rows': snap_j,
@@ -2234,7 +2256,7 @@ else:
                                         all_lot_fifo=all_lot_fifo,
                                         lot_pool_map=lot_pool_map,
                                     )
-                                    clear_rqc_caches()
+                                    clear_cache_jadwal()
                                     st.session_state.update({
                                         'undo_rak_dict': snap_r,
                                         'undo_jadwal_rows': snap_j,
@@ -2295,7 +2317,7 @@ else:
                                         all_lot_fifo=all_lot_fifo,
                                         lot_pool_map=lot_pool_map,
                                     )
-                                    clear_rqc_caches()
+                                    clear_cache_jadwal()
                                     st.session_state.update({
                                         'undo_rak_dict': snap_r,
                                         'undo_jadwal_rows': snap_j,
