@@ -138,3 +138,28 @@ def nama_resmi(nama_barang) -> str:
     n = POLA_KEMASAN_NAMA.sub("", n)
     n = re.sub(r"\s+,", ",", n)
     return re.sub(r"[\s,]+$", "", " ".join(n.split())).strip()
+
+
+# ==========================================================
+# KATEGORI QC (dipakai Approval QC & Laporan/COA untuk membatasi produk per PIC)
+# ==========================================================
+KATEGORI_QC = ("Cup Natural", "Cup Color", "Cup Printing", "All Preform")
+_KATA_WARNA = (
+    "COLOR", "COLOUR", "MERAH", "BIRU", "HIJAU", "KUNING", "COKLAT", "COKELAT", "PUTIH", "HITAM",
+    "ORANGE", "UNGU", "PINK", "GOLD", "SILVER", "TOSCA", "MAROON", "RED", "BLUE", "GREEN", "YELLOW",
+)
+
+
+def kategori_qc(part_number, nama_produk="", meta="") -> str:
+    """Cup Natural / Cup Color / Cup Printing / All Preform dari Part Number + nama (+ teks master)."""
+    import re as _re
+    gab = f"{str(part_number or '').upper()} {str(nama_produk or '').upper()} {str(meta or '').upper()}"
+    if "MOUNTEA" in gab and _re.search(r"2[.,]9|3[.,]1", gab):
+        return "Cup Color"
+    if "PREFORM" in gab or "PFM" in gab:
+        return "All Preform"
+    if "PRINTING" in gab or "PRINT" in gab or "PRT" in gab:
+        return "Cup Printing"
+    if any(_re.search(rf"\b{w}\b", gab) for w in _KATA_WARNA):
+        return "Cup Color"
+    return "Cup Natural"
