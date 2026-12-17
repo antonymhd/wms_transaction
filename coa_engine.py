@@ -64,7 +64,7 @@ ISIAN_EDIT = [
     ("part_no", "Part No", "kirim"),
     ("colour", "Colour", "kirim"),
     ("pic", "PIC", "kirim"),
-    ("composition", "Composition", "coa_preform"),
+    ("composition", "Composition", "kirim"),
     ("grade", "Grade (bahan baku)", "coa"),
     ("vendor", "Vendor (bahan baku)", "coa"),
     ("lot_bahan", "Lot bahan baku", "coa"),
@@ -670,18 +670,21 @@ def cek_risiko_sheet(xlsx_bytes: bytes, sheet_name: str) -> list:
 def baca_isian_sheet(xlsx_bytes: bytes, sheet_name: str) -> dict:
     """
     Untuk form COA adaptif: isian mana yang ADA di sheet ini + nilai bawaan master.
-    Return {"tersedia": [kunci ISIAN_EDIT yang ada barisnya], "nilai": {kunci: teks ('' bila kosong)}}.
+    Return {"tersedia": [kunci ISIAN_EDIT yang ada barisnya], "nilai": {kunci: teks ('' bila kosong)},
+            "rumus": [kunci yang selnya berisi rumus Excel (terisi otomatis, tidak ditimpa)]}.
     """
     wb = _muat_wb(xlsx_bytes)
     ws = wb[sheet_name]
     peta = deteksi_peta_sheet(ws)
-    tersedia, nilai = [], {}
+    tersedia, nilai, rumus = [], {}, []
     for k, _, _ in ISIAN_EDIT:
         if k in peta["fields"]:
             tersedia.append(k)
             v = _buang_colon_depan(ws[peta["fields"][k]].value)
+            if _is_formula(v):
+                rumus.append(k)
             nilai[k] = "" if v is None or _is_formula(v) else re.sub(r"\s+", " ", str(v)).strip()
-    return {"tersedia": tersedia, "nilai": nilai}
+    return {"tersedia": tersedia, "nilai": nilai, "rumus": rumus}
 
 
 def baca_isian_master(xlsx_bytes: bytes, sheet_name: str) -> dict:
