@@ -1,3 +1,4 @@
+import time
 # LTOut2.py
 import copy
 import json
@@ -2351,6 +2352,9 @@ if st.session_state.slide == 1:
                     st.session_state.out_jadwal_pilih = pilih_jadwal
                     st.session_state.out_customer_pilih = cust_name
                     st.session_state.pop("_auto_alloc_sig_map", None)
+                    # Picking list selalu dari data rak TERBARU (bukan salinan cache s.d. 5 menit)
+                    if hasattr(core.get_all_racking_data, "clear"):
+                        core.get_all_racking_data.clear()
                     pindah_slide(2)
                     st.rerun()
 
@@ -3356,7 +3360,32 @@ elif st.session_state.slide == 2:
                 + f" dari **{len(daftar_eksekusi)} lokasi rak**.  \n{status_akt_ringkas}{sortir_preview_line}"
             )
 
-            if st.button("🚚 KONFIRMASI BARANG KELUAR (OUTBOUND)", type="primary", use_container_width=True):
+            # PENGAMAN DOBEL KONFIRMASI: muatan identik yang baru saja dikirim (< 90 detik) diblokir.
+            sig_konfirmasi = json.dumps([
+                jk_aktif, cust_aktif,
+                sorted(
+                    [str(x.get("Lokasi", f"{x.get('Kolom', '')}-{x.get('Baris', '')}")), str(x.get("Lot Number", "")),
+                     safe_int(x.get("Turun_P"), 0), safe_int(x.get("Turun_D"), 0)]
+                    for x in daftar_eksekusi
+                ),
+            ], default=str)
+            kunci_out = st.session_state.get("_out_kunci_konfirmasi") or {}
+            baru_dikonfirmasi = (
+                kunci_out.get("sig") == sig_konfirmasi
+                and (time.time() - float(kunci_out.get("waktu", 0))) < 90
+            )
+            if baru_dikonfirmasi:
+                st.warning(
+                    "⏳ Muatan yang sama baru saja dikonfirmasi. Cek dulu ringkasan / log sebelum mengirim ulang, "
+                    "agar stok tidak terpotong DOBEL."
+                )
+                if st.button("Saya sudah cek, BELUM tercatat → izinkan kirim ulang", key="btn_buka_kunci_out"):
+                    st.session_state["_out_kunci_konfirmasi"] = None
+                    st.rerun()
+
+            if st.button("🚚 KONFIRMASI BARANG KELUAR (OUTBOUND)", type="primary", use_container_width=True,
+                         disabled=baru_dikonfirmasi) and not baru_dikonfirmasi:
+                st.session_state["_out_kunci_konfirmasi"] = {"sig": sig_konfirmasi, "waktu": time.time()}
                 with st.spinner("Memotong stok rak & mencatat transaksi KELUAR / EC..."):
                     try:
                         backup_kolom, ringkasan_eks, ringkasan_ec = eksekusi_outbound_keluar_supabase(
@@ -3575,8 +3604,10 @@ elif st.session_state.slide == 2:
                         st.rerun()
 
                     except ValueError as err:
+                        st.session_state["_out_kunci_konfirmasi"] = None  # gagal -> boleh kirim ulang
                         st.error(f"❌ Validasi Stok: {err}")
                     except Exception as err:
+                        st.session_state["_out_kunci_konfirmasi"] = None
                         st.error(f"❌ Kesalahan Sistem: {err}")
 
 # ==========================================================
@@ -3757,6 +3788,18 @@ elif st.session_state.slide == 3:
                         st.error(f"❌ Gagal mencatat batal muat: {e_bt}")
 
     st.write("")
+    if jk_done not in ("", "-") and cust_done not in ("", "-"):
+        if st.button(f"➡️ LANJUT AMBIL RAK BERIKUTNYA ({cust_done})", type="primary", use_container_width=True,
+                     key="btn_lanjut_rak_berikutnya"):
+            # Langsung kembali ke picking list customer yang sama, dengan data rak terbaru
+            st.session_state.out_jadwal_pilih = jk_done
+            st.session_state.out_customer_pilih = cust_done
+            st.session_state.pop("_auto_alloc_sig_map", None)
+            st.session_state.out_last_summary = None
+            if hasattr(core.get_all_racking_data, "clear"):
+                core.get_all_racking_data.clear()
+            pindah_slide(2)
+            st.rerun()
     if st.button("🏠 KEMBALI KE DAFTAR JADWAL PENGIRIMAN", use_container_width=True):
         st.session_state.out_last_summary = None
         pindah_slide(1)
