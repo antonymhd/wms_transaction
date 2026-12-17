@@ -1474,7 +1474,7 @@ def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
                 "Tarikan rak": f"{a['p']}P" + (f" + {a['d']} {a['sat']}" if a["d"] else ""),
                 "Stok rak (item ini)": f"{stok_pn[a['pn']]}P",
                 "Cek": ("⚠️ Sudah terjadwal di tanggal ini" if a["ada"] else
-                        (f"⚠️ Kurang ±{kurang}P (tunggu produksi)" if kurang > 0 else "✅")),
+                        (f"🏭 Item ini kurang ±{kurang}P (total semua customer) → muat fresh dari produksi" if kurang > 0 else "✅")),
             })
         st.dataframe(pd.DataFrame(tabel), hide_index=True, use_container_width=True)
 
