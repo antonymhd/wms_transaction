@@ -11,6 +11,7 @@ import copy
 import math
 import hmac
 import html
+import difflib
 from datetime import datetime, timedelta, timezone
 import plotly.express as px
 
@@ -1206,6 +1207,329 @@ def hitung_ringkasan_stok_bebas_item(df_rak: pd.DataFrame, part_num: str, isi_pa
         "terkunci_p": int(terkunci_p),
         "terkunci_d": int(terkunci_d),
     }
+
+# ----------------------------------------------------------
+# TEMPEL JADWAL DARI SHEET CSD (banyak item & customer sekaligus)
+# Kolom yang dipakai: Pelanggan | Spesifikasi Produk | Spesifikasi 1 (ml) | Spesifikasi 2 (gr) | Quantity (pcs)
+# Kolom lain (antrian, jam, ekspedisi, kode) diabaikan.
+# ----------------------------------------------------------
+TBL_ALIAS_CSD = 'alias_produk_csd'
+_POLA_GR = re.compile(r'^\d+(?:[.,]\d+)?\s*gr?$', re.IGNORECASE)
+_POLA_ML = re.compile(r'^\d+(?:[.,]\d+)?\s*ml$', re.IGNORECASE)
+_KATA_ABAI_CSD = {"new", "dia", "mm", "sisa", "space", "the", "dan", "and", "amdk", "sak", "box", "dus"}
+_JENIS_CSD = ("cup", "preform", "cap", "botol", "galon", "tutup")
+
+
+def _angka_satuan(teks: str, satuan: str):
+    m = re.search(r'(\d+(?:[.,]\d+)?)\s*' + satuan + r'\b', clean_str(teks).lower())
+    return float(m.group(1).replace(',', '.')) if m else None
+
+
+def _qty_csd(teks: str):
+    """'569.100' / '569,100' / '9600' -> int pcs (None bila bukan angka)."""
+    s = re.sub(r'[.,\s]', '', clean_str(teks))
+    return int(s) if s.isdigit() and int(s) > 0 else None
+
+
+def urai_jadwal_csd(teks: str) -> list:
+    """
+    Mengurai blok yang di-copy dari sheet CSD (tab-separated).
+    Patokan tiap baris produk = sel gram (Spesifikasi 2); sel di kirinya Spesifikasi 1, Spesifikasi Produk, Pelanggan,
+    dan sel di kanannya Quantity. Pelanggan kosong = ikut baris di atasnya. Baris tanpa gram = catatan item di atasnya.
+    """
+    hasil, cust_terakhir = [], ""
+    for baris in clean_str(teks).replace('\r', '').split('\n'):
+        sel = [clean_str(x).strip('"').strip() for x in baris.split('\t')]
+        if not any(sel):
+            continue
+        idx = next((i for i, v in enumerate(sel) if _POLA_GR.match(v)), None)
+        if idx is None:
+            idx_ml = next((i for i, v in enumerate(sel) if _POLA_ML.match(v)), None)
+            idx = idx_ml + 1 if idx_ml is not None else None
+        if idx is None or idx < 1:
+            isi = " ".join(v for v in sel if v)
+            if hasil and isi and not re.search(r'pelanggan|spesifikasi|quantity', isi, re.IGNORECASE):
+                hasil[-1]["catatan"] = (hasil[-1]["catatan"] + "; " + isi).strip("; ")
+            continue
+        gr = sel[idx]
+        ml = sel[idx - 1] if idx >= 1 else ""
+        produk = sel[idx - 2] if idx >= 2 else ""
+        cust = sel[idx - 3] if idx >= 3 else ""
+        qty = next((q for q in (_qty_csd(v) for v in sel[idx + 1: idx + 4]) if q), None)
+        if not produk or not qty:
+            continue
+        if cust:
+            cust_terakhir = cust
+        hasil.append({"customer": cust or cust_terakhir, "produk": produk, "ml": ml, "gr": gr, "pcs": qty, "catatan": ""})
+    return hasil
+
+
+def kunci_alias_csd(produk: str, ml: str, gr: str) -> str:
+    return re.sub(r'[^a-z0-9.]', '', f"{produk}{ml}{gr}".lower().replace(',', '.'))
+
+
+def kandidat_pn_csd(produk: str, ml: str, gr: str, master_list: list) -> list:
+    """Urutan kandidat [(skor, pn, nama)] dari Master_Produk berdasarkan ml, gram, jenis & kata kunci."""
+    teks = f"{produk} {ml} {gr}"
+    v_ml, v_gr = _angka_satuan(teks, "ml"), _angka_satuan(teks, "gr")
+    low = clean_str(produk).lower()
+    jenis = next((j for j in _JENIS_CSD if j in low), "")
+    kata = [w for w in re.findall(r'[a-z]+', low) if len(w) >= 3 and w not in _KATA_ABAI_CSD and w != jenis]
+    pakai_sak = bool(re.search(r'\bsak\b', low))
+    pakai_box = bool(re.search(r'\b(box|dus)\b', low))
+    out = []
+    for pn, nama in master_list:
+        nm = clean_str(nama).lower()
+        if jenis and jenis not in nm:
+            continue
+        m_ml, m_gr = _angka_satuan(nm, "ml"), _angka_satuan(nm, "gr")
+        if v_ml is not None and (m_ml is None or abs(m_ml - v_ml) > 0.01):
+            continue
+        if v_gr is not None and (m_gr is None or abs(m_gr - v_gr) > 0.001):
+            continue
+        rapat = re.sub(r'[^a-z]', '', nm)
+        skor = 0.0
+        for w in kata:
+            if w in rapat:
+                skor += 1.0
+            elif len(w) >= 5:
+                # Ejaan CSD sering beda (okkyjellimax vs OKKY JELLY MAXX, blackcurant vs BLACKCURRANT)
+                m_lcs = difflib.SequenceMatcher(None, w, rapat).find_longest_match(0, len(w), 0, len(rapat))
+                if m_lcs.size / len(w) >= 0.6:
+                    skor += m_lcs.size / len(w)
+        skor -= 0.01 * len(nm)  # seri -> pilih nama paling ringkas (tanpa varian tambahan)
+        if " 1p=" in f" {nm}":
+            skor -= 0.5
+        if pakai_sak and pn.endswith("C"):
+            skor += 1
+        if pakai_box and pn.endswith("D"):
+            skor += 1
+        out.append((skor, pn, nama))
+    out.sort(key=lambda x: (-x[0], x[1]))
+    return out
+
+
+@st.cache_data(ttl=300)
+def load_alias_csd():
+    """{kunci: part_number}; None bila tabel belum dibuat."""
+    try:
+        res = supabase.table(TBL_ALIAS_CSD).select("kunci,part_number").limit(5000).execute()
+        return {clean_str(r.get("kunci")): clean_str(r.get("part_number")).upper() for r in (res.data or [])}
+    except Exception:
+        return None
+
+
+def simpan_alias_csd(pasangan: dict, contoh: dict):
+    if not pasangan:
+        return
+    now_iso = datetime.now(timezone.utc).isoformat()
+    try:
+        supabase.table(TBL_ALIAS_CSD).upsert(
+            [{"kunci": k, "part_number": v, "teks_contoh": contoh.get(k, ""), "updated_at": now_iso} for k, v in pasangan.items()],
+            on_conflict="kunci",
+        ).execute()
+        load_alias_csd.clear()
+    except Exception as e:
+        st.toast(f"⚠️ Kamus pencocokan belum tersimpan ({e})", icon="⚠️")
+
+
+def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
+    with st.expander("📋 Tempel dari Jadwal CSD — banyak item & customer sekaligus", expanded=True):
+        st.caption(
+            "Di sheet harian CSD, blok baris jadwal (minimal kolom **Pelanggan** s/d **Quantity**; lebih lebar juga boleh), "
+            "Ctrl+C, lalu tempel di bawah. Botol & barang yang tidak ada di Master_Produk otomatis dilewati."
+        )
+        c_t1, c_t2 = st.columns([1, 3])
+        with c_t1:
+            tgl_csd = st.date_input("Tanggal Jadwal Kirim:", value=get_waktu_jkt().date() + timedelta(days=1),
+                                    format="DD/MM/YYYY", key="csd_tgl")
+        with c_t2:
+            teks_csd = st.text_area("Tempel blok dari sheet CSD di sini:", height=140, key="csd_teks",
+                                    placeholder="TRMS Kletek\tCup natural JDO Diamond New DIA 70,5mm\t145ml\t2,7gr\t569.700 ...")
+        if not clean_str(teks_csd):
+            return
+        baris_csd = urai_jadwal_csd(teks_csd)
+        if not baris_csd:
+            st.warning("Tidak ada baris produk yang terbaca. Pastikan kolom Spesifikasi 2 (gram) dan Quantity ikut ter-copy.")
+            return
+
+        df_m = load_master_produk()
+        if df_m.empty:
+            st.error("❌ Master_Produk.csv tidak ditemukan.")
+            return
+        df_m = df_m.dropna(subset=['Nama Barang', 'Part Number']).copy()
+        df_m['PN'] = df_m['Part Number'].apply(clean_str).str.upper()
+        df_m = df_m.drop_duplicates(subset=['PN'])
+        master_list = list(zip(df_m['PN'], df_m['Nama Barang'].apply(clean_str)))
+        nama_pn = dict(master_list)
+        opsi_tampil = sorted(f"{pn} — {nm}" for pn, nm in master_list)
+        tampil = lambda pn: f"{pn} — {nama_pn[pn]}" if pn in nama_pn else None
+
+        kamus = load_alias_csd()
+        if kamus is None:
+            st.caption("ℹ️ Tabel kamus `alias_produk_csd` belum dibuat, jadi pilihan PN belum diingat untuk hari berikutnya.")
+            kamus = {}
+
+        rows = []
+        for b in baris_csd:
+            kunci = kunci_alias_csd(b["produk"], b["ml"], b["gr"])
+            pn, status = "", ""
+            if kamus.get(kunci) in nama_pn:
+                pn, status = kamus[kunci], "✅ Sudah dikenal"
+            else:
+                kand = kandidat_pn_csd(b["produk"], b["ml"], b["gr"], master_list)
+                if "botol" in b["produk"].lower() or "galon" in b["produk"].lower():
+                    status = "⏭️ Bukan barang rak"
+                elif not kand:
+                    status = "❌ Tidak ada di master — pilih manual / lewati"
+                elif len(kand) == 1 or kand[0][0] - kand[1][0] >= 0.5:
+                    pn, status = kand[0][1], "🟡 Tebakan — cek"
+                else:
+                    pn, status = kand[0][1], f"🟡 {sum(1 for k in kand if kand[0][0] - k[0] < 0.5)} kandidat mirip — pilih yang benar"
+            rows.append({
+                "Ikut": bool(pn),
+                "Customer": b["customer"],
+                "Dari CSD": f"{b['produk']} | {b['ml']} | {b['gr']}".replace("|  |", "|"),
+                "Produk WMS": tampil(pn),
+                "Qty (pcs)": int(b["pcs"]),
+                "Catatan": b["catatan"],
+                "Status": status,
+                "_kunci": kunci,
+            })
+        df_awal = pd.DataFrame(rows)
+        st.markdown(f"**Hasil baca: {len(df_awal)} baris.** Cek kolom *Produk WMS* yang 🟡/❌, lalu centang *Ikut*.")
+        df_ed = st.data_editor(
+            df_awal,
+            column_config={
+                "Ikut": st.column_config.CheckboxColumn("Ikut", width="small"),
+                "Customer": st.column_config.TextColumn("Customer", width="medium"),
+                "Dari CSD": st.column_config.TextColumn("Dari sheet CSD", width="large"),
+                "Produk WMS": st.column_config.SelectboxColumn("Produk WMS (PN — Nama)", options=opsi_tampil, width="large"),
+                "Qty (pcs)": st.column_config.NumberColumn("Qty (pcs)", min_value=0, step=100, format="%d"),
+                "Catatan": st.column_config.TextColumn("Catatan", width="medium"),
+                "Status": st.column_config.TextColumn("Status cocok", width="medium"),
+                "_kunci": None,
+            },
+            disabled=["Dari CSD", "Status"],
+            hide_index=True,
+            use_container_width=True,
+            key=f"csd_editor_{abs(hash(teks_csd)) % 10**8}",
+        )
+
+        # ---------- Ringkasan per customer × item + cek stok + cek jadwal yang sudah ada ----------
+        tgl_str = tgl_csd.strftime("%d-%m-%Y")
+        df_j = load_jadwal_pengiriman_from_supabase()
+        sudah_ada = set()
+        if not df_j.empty and 'Jadwal Kirim' in df_j.columns:
+            aktif = df_j[(df_j['Jadwal Kirim'] == tgl_str) & (~df_j['Status'].str.upper().isin(["CANCELLED", "BATAL"]))]
+            sudah_ada = {(r['Part Number'], clean_str(r['Target Penerima']).upper()) for _, r in aktif.iterrows()}
+
+        agg, err = {}, []
+        for _, r in df_ed.iterrows():
+            if not bool(r.get("Ikut")):
+                continue
+            pn = clean_str(r.get("Produk WMS")).split(" — ")[0].upper()
+            cust = clean_str(r.get("Customer"))
+            pcs = safe_int(r.get("Qty (pcs)"), 0)
+            if not pn or not cust or pcs <= 0:
+                err.append(f"Baris '{clean_str(r.get('Dari CSD'))}' belum lengkap (produk/customer/qty).")
+                continue
+            k = (pn, cust.upper())
+            if k not in agg:
+                agg[k] = {"pn": pn, "cust": cust, "pcs": 0, "cat": [], "kunci": []}
+            agg[k]["pcs"] += pcs
+            if clean_str(r.get("Catatan")):
+                agg[k]["cat"].append(clean_str(r.get("Catatan")))
+            agg[k]["kunci"].append((r.get("_kunci"), clean_str(r.get("Dari CSD"))))
+
+        rencana, tarik_per_pn = [], {}
+        for k, a in agg.items():
+            ip, ps = get_master_konversi(df_m, a["pn"])
+            sat = get_satuan_kemasan(a["pn"])
+            if ip <= 0:
+                err.append(f"`{a['pn']}`: Isi 1 Pallet (pcs) kosong di Master_Produk — jadwalkan lewat input manual di bawah.")
+                continue
+            hk = hitung_kebutuhan_palet_dus(a["pcs"], ip, ps)
+            a.update({"p": hk["palet_utuh"], "d": hk["dus_sak"], "sat": sat,
+                      "tgt_pcs": hk["palet_utuh"] * ip + hk["dus_sak"] * ps, "ada": k in sudah_ada})
+            tarik_per_pn[a["pn"]] = tarik_per_pn.get(a["pn"], 0) + hk["palet_utuh"] + (1 if hk["dus_sak"] else 0)
+            rencana.append(a)
+
+        if err:
+            st.error("\n".join(f"- {e}" for e in err))
+        if not rencana:
+            return
+
+        stok_pn = {}
+        for pn in tarik_per_pn:
+            ip, ps = get_master_konversi(df_m, pn)
+            stok_pn[pn] = hitung_ringkasan_stok_bebas_item(df_rak, pn, ip, ps)["bebas_p"]
+        tabel = []
+        for a in rencana:
+            kurang = tarik_per_pn[a["pn"]] - stok_pn[a["pn"]]
+            tabel.append({
+                "Customer": a["cust"],
+                "Produk": f"{a['pn']} — {nama_pn.get(a['pn'], '')}",
+                "Qty (pcs)": f"{a['pcs']:,}",
+                "Tarikan rak": f"{a['p']}P" + (f" + {a['d']} {a['sat']}" if a["d"] else ""),
+                "Stok rak (item ini)": f"{stok_pn[a['pn']]}P",
+                "Cek": ("⚠️ Sudah terjadwal di tanggal ini" if a["ada"] else
+                        (f"⚠️ Kurang ±{kurang}P (tunggu produksi)" if kurang > 0 else "✅")),
+            })
+        st.dataframe(pd.DataFrame(tabel), hide_index=True, use_container_width=True)
+
+        n_ada = sum(1 for a in rencana if a["ada"])
+        tambah_ada = False
+        if n_ada:
+            tambah_ada = st.checkbox(
+                f"Tambahkan juga {n_ada} baris yang SUDAH terjadwal (qty akan dijumlahkan). "
+                "Biarkan kosong bila hanya menempel ulang sheet yang sama.", key="csd_tambah_ada")
+        disimpan = [a for a in rencana if tambah_ada or not a["ada"]]
+
+        tanda = json.dumps([tgl_str] + [[a["pn"], a["cust"], a["pcs"]] for a in disimpan], sort_keys=True)
+        kunci_lama = st.session_state.get("_csd_kunci_simpan")
+        terkunci = bool(kunci_lama and kunci_lama[0] == tanda and (datetime.now().timestamp() - kunci_lama[1]) < 90)
+        if terkunci:
+            st.info("⏳ Jadwal yang sama baru saja disimpan. Tombol dikunci 90 detik untuk mencegah dobel input.")
+        if st.button(f"✅ Simpan {len(disimpan)} Jadwal ({tgl_str})", type="primary", use_container_width=True,
+                     disabled=(not disimpan) or terkunci, key="btn_simpan_csd"):
+            st.session_state["_csd_kunci_simpan"] = (tanda, datetime.now().timestamp())
+            undo_ops, alias_baru, contoh = [], {}, {}
+            try:
+                with st.spinner("Menyimpan jadwal..."):
+                    for a in disimpan:
+                        nm = nama_pn.get(a["pn"], "")
+                        cat = f"Order: {a['p']}P" + (f"+{a['d']}{a['sat']}" if a["d"] else "") + " | Sumber: Jadwal CSD"
+                        if a["cat"]:
+                            cat += " | CSD: " + "; ".join(a["cat"])
+                        j_op = upsert_jadwal_pengiriman_ppic(
+                            jadwal_kirim=tgl_str, target_penerima=a["cust"], part_number=a["pn"], nama_produk=nm,
+                            qty_pallet=a["p"], qty_pecahan=a["d"], qty_pcs=a["tgt_pcs"], catatan=cat,
+                            tanggal_kirim_iso=tgl_csd.isoformat(),
+                        )
+                        if j_op:
+                            undo_ops.append(j_op)
+                        det = (f"Jadwal: {tgl_str} | Penerima: {a['cust']} | Target Rak: {a['p']}P"
+                               + (f"+{a['d']}{a['sat']}" if a["d"] else "") + f" ({a['tgt_pcs']:,} pcs) | Sumber: Jadwal CSD")
+                        catat_log_mutasi("JADWAL OUTBOUND (PPIC)", "JADWAL", "0", nm, a["pn"], "-", a["p"], a["d"], 0,
+                                         keterangan=det, tujuan_kategori=f"JADWAL: {a['cust']} ({tgl_str})",
+                                         detail_sistem=det, total_pcs=a["tgt_pcs"])
+                        for kn, teks_c in a["kunci"]:
+                            if kn and kamus.get(kn) != a["pn"]:
+                                alias_baru[kn] = a["pn"]
+                                contoh[kn] = teks_c
+                simpan_alias_csd(alias_baru, contoh)
+                clear_all_rak_caches()
+                st.session_state.update({
+                    'undo_dict': {},
+                    'undo_jadwal_ops': undo_ops,
+                    'action_msg': f"{len(disimpan)} jadwal dari sheet CSD untuk {tgl_str} tersimpan!",
+                    'action_status': 'DONE',
+                })
+                st.rerun()
+            except Exception as e:
+                st.session_state.pop("_csd_kunci_simpan", None)
+                st.error(f"❌ Gagal menyimpan: {e}. Cek daftar jadwal di bawah sebelum mencoba lagi (sebagian mungkin sudah tersimpan).")
 
 def rapikan_label_qc_rak_pasca_batal_jadwal(pairs_unik: list, fresh_unlock_map: dict) -> dict:
     """
@@ -3023,6 +3347,9 @@ with tab_plot:
             "Setiap customer otomatis disimpan sebagai baris target terpisah di `jadwal_pengiriman` agar **RQC** dapat memetakan "
             "Diagram Venn Lot per customer dan **LTOut2** membatasi pengeluaran sesuai permintaan masing-masing."
         )
+
+        render_tempel_jadwal_csd(df)
+        st.markdown("##### ✍️ Atau input satu item (cara lama — untuk sisipan luar rak / input palet manual)")
 
         df_master_plot = load_master_produk()
         if df_master_plot.empty:
