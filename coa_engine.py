@@ -42,7 +42,33 @@ LABEL_KUNCI = {
     "product_code": ("product code",),
     "product_number": ("product number",),
     "product_description": ("product description", "product name"),
+    # Isian kepala tambahan (form COA menyesuaikan baris yang ADA di sheet master)
+    "part_no": ("part no", "part / no", "part/no"),
+    "composition": ("composition",),
+    "colour": ("colour", "color"),
+    "grade": ("grade",),
+    "vendor": ("vendor",),
+    "lot_bahan": ("lot",),
+    "pic": ("pic",),
 }
+
+# Label yang harus PERSIS (bukan awalan), agar "lot" tidak tertukar dengan "lot number"/"lot produksi"
+LABEL_PERSIS = {"lot_bahan": ("lot",), "pic": ("pic",)}
+
+# Isian yang bisa diedit QC di form COA: (kunci, label tampil, cakupan)
+#   cakupan "kirim" = 1 isian untuk semua COA dalam 1 pengiriman
+#   cakupan "coa"   = per COA (per tanggal produksi), mis. resin/bahan baku yang bisa berganti
+ISIAN_EDIT = [
+    ("product_code", "Product Code", "kirim"),
+    ("product_number", "Product Number", "kirim"),
+    ("part_no", "Part No", "kirim"),
+    ("colour", "Colour", "kirim"),
+    ("pic", "PIC", "kirim"),
+    ("composition", "Composition", "coa_preform"),
+    ("grade", "Grade (bahan baku)", "coa"),
+    ("vendor", "Vendor (bahan baku)", "coa"),
+    ("lot_bahan", "Lot bahan baku", "coa"),
+]
 
 # Format baku lot: [Mesin 1-6][Grup A-D][Shift 1-3][DDMMYY]
 POLA_LOT = re.compile(r"^[1-6][A-D]([1-3])(\d{2})(\d{2})(\d{2})$")
@@ -219,12 +245,17 @@ def deteksi_peta_sheet(ws) -> dict:
     peta = {"fields": {}, "tabel": None, "offset": None, "note": None, "didukung": False, "alasan": ""}
     for nama, kunci in LABEL_KUNCI.items():
         lbls = _cari_label(ws, kunci)
-        if not lbls:
-            continue
-        lbl = lbls[0]
-        tgt = _target_setelah_titik_dua(ws, lbl.row, lbl.column)
-        if tgt is not None:
-            peta["fields"][nama] = tgt.coordinate
+        if nama in LABEL_PERSIS:
+            lbls = [c for c in lbls if _norm(c.value).rstrip(" :") in LABEL_PERSIS[nama]]
+        if lbls:
+            # Hanya salinan COA KIRI (salinan kanan berjarak >= 8 kolom diisi lewat offset)
+            kol_min = min(c.column for c in lbls)
+            lbls = [c for c in lbls if c.column < kol_min + 8]
+        for lbl in lbls:
+            tgt = _target_setelah_titik_dua(ws, lbl.row, lbl.column)
+            if tgt is not None:
+                peta["fields"][nama] = tgt.coordinate
+                break
 
     notes = _cari_label(ws, ("note",))
     notes = [c for c in notes if _norm(c.value).rstrip(" :") == "note"]
@@ -636,6 +667,23 @@ def cek_risiko_sheet(xlsx_bytes: bytes, sheet_name: str) -> list:
     return peringatan
 
 
+def baca_isian_sheet(xlsx_bytes: bytes, sheet_name: str) -> dict:
+    """
+    Untuk form COA adaptif: isian mana yang ADA di sheet ini + nilai bawaan master.
+    Return {"tersedia": [kunci ISIAN_EDIT yang ada barisnya], "nilai": {kunci: teks ('' bila kosong)}}.
+    """
+    wb = _muat_wb(xlsx_bytes)
+    ws = wb[sheet_name]
+    peta = deteksi_peta_sheet(ws)
+    tersedia, nilai = [], {}
+    for k, _, _ in ISIAN_EDIT:
+        if k in peta["fields"]:
+            tersedia.append(k)
+            v = _buang_colon_depan(ws[peta["fields"][k]].value)
+            nilai[k] = "" if v is None or _is_formula(v) else re.sub(r"\s+", " ", str(v)).strip()
+    return {"tersedia": tersedia, "nilai": nilai}
+
+
 def baca_isian_master(xlsx_bytes: bytes, sheet_name: str) -> dict:
     """Nilai yang sudah tertulis di master (mis. nama customer resmi) untuk dijadikan default isian."""
     wb = _muat_wb(xlsx_bytes)
@@ -744,6 +792,10 @@ def buat_coa(xlsx_bytes: bytes, sheet_name: str, data: dict) -> tuple:
         "product_code": (data.get("product_code") or "", None),
         "product_number": (_angka_bila_digit(data.get("product_number")), None),
     }
+    # Isian adaptif lain: hanya ditulis bila QC memberi nilai (kosong = nilai master dipertahankan)
+    for k_ed, _, _ in ISIAN_EDIT:
+        if k_ed not in nilai_field:
+            nilai_field[k_ed] = (data.get(k_ed) or "", None)
     for nama, coord in peta["fields"].items():
         nilai, fmt = nilai_field.get(nama, (None, None))
         if nilai in (None, ""):
