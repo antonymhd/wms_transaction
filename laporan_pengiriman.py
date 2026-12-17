@@ -90,6 +90,12 @@ def isian_master_cached(nama: str, versi: str, sheet: str) -> dict:
 
 
 @st.cache_data(ttl=6 * 3600, show_spinner=False, max_entries=64)
+def isian_sheet_cached(nama: str, versi: str, sheet: str) -> dict:
+    """Isian COA yang ADA di sheet (form adaptif) + nilai bawaan master."""
+    return ce.baca_isian_sheet(download_master_coa(nama, versi), sheet)
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False, max_entries=64)
 def risiko_sheet_cached(nama: str, versi: str, sheet: str) -> list:
     return ce.cek_risiko_sheet(download_master_coa(nama, versi), sheet)
 
@@ -1011,6 +1017,16 @@ if rows_for_coa:
                         st.warning(f"⚠️ {w_r} Cek ulang hasilnya sebelum dikirim.")
                     with st.spinner("Membaca isian bawaan master (sekali saja per sheet)..."):
                         isian_master = isian_master_cached(sheet_pilih["file"], sheet_pilih["versi"], sheet_pilih["sheet"])
+                        isian_sheet = isian_sheet_cached(sheet_pilih["file"], sheet_pilih["versi"], sheet_pilih["sheet"])
+                    # Form adaptif: hanya isian yang barisnya ADA di sheet master yang ditampilkan.
+                    # Composition per COA untuk Preform (jenis resin bisa berganti antar tanggal produksi).
+                    is_preform_coa = "PREFORM" in str(sheet_pilih["file"]).upper() or "PREFORM" in clean_str(coa_header_info.get("Produk", "")).upper()
+                    isian_tersedia = [
+                        (k_i, lbl_i, ("coa" if (cak_i == "coa" or (cak_i == "coa_preform" and is_preform_coa)) else "kirim"))
+                        for k_i, lbl_i, cak_i in ce.ISIAN_EDIT if k_i in isian_sheet.get("tersedia", [])
+                    ]
+                    isian_kirim_def = [x for x in isian_tersedia if x[2] == "kirim"]
+                    isian_coa_def = [x for x in isian_tersedia if x[2] == "coa"]
 
                     # ---------- Data lot dari laporan: 1 COA per tanggal produksi ----------
                     lot_qty_coa = [
@@ -1038,21 +1054,27 @@ if rows_for_coa:
                         with c_i3:
                             note_coa = st.text_input("Note (opsional, untuk semua COA)", key=f"coa_note_{ks}")
 
-                        c_p1, c_p2 = st.columns(2)
-                        with c_p1:
-                            pcode_cetak = st.text_input(
-                                "Product Code", value=clean_str(isian_master.get("product_code")),
-                                key=f"coa_pcode_{ks}_{sheet_pilih['sheet']}",
-                            )
-                        with c_p2:
-                            pnum_master = clean_str(isian_master.get("product_number"))
-                            pnum_cetak = st.text_input(
-                                "Product Number", value=pnum_master,
-                                placeholder="Belum ada di master — ketik di sini",
-                                key=f"coa_pnum_{ks}_{sheet_pilih['sheet']}",
-                            )
-                        if not pnum_master:
-                            st.caption("⚠️ Product Number di sheet master ini masih kosong. Isi di atas; sebaiknya QC juga melengkapinya di file master.")
+                        # ---------- Isian kepala sesuai master (per pengiriman) ----------
+                        isian_kirim_nilai = {}
+                        if isian_kirim_def:
+                            st.markdown("**Isian COA dari master** (bisa diedit; hanya baris yang ada di format ini)")
+                            kol_isian = st.columns(min(3, len(isian_kirim_def)))
+                            for i_k, (k_i, lbl_i, _) in enumerate(isian_kirim_def):
+                                nilai_m = clean_str(isian_sheet.get("nilai", {}).get(k_i))
+                                with kol_isian[i_k % len(kol_isian)]:
+                                    isian_kirim_nilai[k_i] = st.text_input(
+                                        lbl_i + ("" if nilai_m else " ⚠️"), value=nilai_m,
+                                        placeholder="Kosong di master — ketik di sini",
+                                        key=f"coa_isi_{k_i}_{ks}_{sheet_pilih['sheet']}",
+                                    )
+                            kosong_m = [lbl for k_i, lbl, _ in isian_kirim_def if not clean_str(isian_sheet.get("nilai", {}).get(k_i))]
+                            if kosong_m:
+                                st.caption("⚠️ Kosong di master: " + ", ".join(kosong_m) + ". Isi di atas; sebaiknya QC juga melengkapinya di file master.")
+                        tidak_ada = [lbl for k_i, lbl, _ in ce.ISIAN_EDIT if k_i in ("product_code", "product_number") and k_i not in isian_sheet.get("tersedia", [])]
+                        if tidak_ada:
+                            st.caption("ℹ️ Format COA ini tidak memiliki baris " + " / ".join(tidak_ada) + ", jadi tidak ditampilkan.")
+                        pcode_cetak = isian_kirim_nilai.get("product_code", "")
+                        pnum_cetak = isian_kirim_nilai.get("product_number", "")
 
                         n_coa = len(grup_tanggal)
                         if n_coa > 1:
@@ -1081,6 +1103,15 @@ if rows_for_coa:
                                         "Certificate No. *", placeholder="Diketik QC",
                                         key=f"coa_cert_{ks}_{tgl_g.isoformat() if tgl_g else 'x'}",
                                     )
+                                    # Isian per COA (mis. Composition Preform / resin) — bisa beda tiap tanggal produksi
+                                    isian_coa_nilai = {}
+                                    for k_i, lbl_i, _ in isian_coa_def:
+                                        nilai_m = clean_str(isian_sheet.get("nilai", {}).get(k_i))
+                                        isian_coa_nilai[k_i] = st.text_input(
+                                            lbl_i + ("" if nilai_m else " ⚠️"), value=nilai_m,
+                                            placeholder="Kosong di master — ketik di sini",
+                                            key=f"coa_isi_{k_i}_{ks}_{i_g}_{sheet_pilih['sheet']}",
+                                        )
                                 with c_g2:
                                     # Tabel bisa diedit QC (mis. barang Bongkaran tanpa No. Lot: isi lot, shift & qty
                                     # dari catatan manual delivery). Beberapa lot dalam 1 shift dipisah koma.
@@ -1126,7 +1157,8 @@ if rows_for_coa:
                                         + ". Isi **Production Lot** & **Delivery Quantity** pada baris shift yang sesuai "
                                         "di tabel, berdasarkan catatan manual delivery."
                                     )
-                            rencana_coa.append({"tgl": tgl_prod_g, "cert": clean_str(cert_g), "tabel": tabel_g, "total": total_g})
+                            rencana_coa.append({"tgl": tgl_prod_g, "cert": clean_str(cert_g), "tabel": tabel_g, "total": total_g,
+                                                "isian_coa": {k: clean_str(v) for k, v in isian_coa_nilai.items()}})
 
                         total_semua = sum(x["total"] for x in rencana_coa)
                         if total_semua != total_kirim:
@@ -1173,6 +1205,8 @@ if rows_for_coa:
                                         "note": clean_str(note_coa),
                                         "product_code": clean_str(pcode_cetak),
                                         "product_number": clean_str(pnum_cetak),
+                                        **{k: clean_str(v) for k, v in isian_kirim_nilai.items() if k not in ("product_code", "product_number")},
+                                        **rc.get("isian_coa", {}),
                                         "tabel_shift": rc["tabel"],
                                     })
                                     # Render ke PDF (LibreOffice): ringan (~100 KB), tidak bisa diubah, rumus sudah terhitung
