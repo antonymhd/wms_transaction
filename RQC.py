@@ -152,7 +152,7 @@ RQC_ROLE_DEFINITIONS = {
         "badge": "🔵 All Preform",
     },
     "admin_qc": {
-        "label": "Supervisor / Admin QC",
+        "label": "Admin QC",
         "categories": ["Cup Natural", "Cup Color", "Cup Printing", "All Preform"],
         "badge": "🛡️ Semua Kategori",
     },
@@ -368,22 +368,11 @@ def klasifikasi_kategori_palet(part_num: str, nama_produk: str = "", baris: int 
 
     if "MOUNTEA" in combined and re.search(r'2[.,]9|3[.,]1', combined):
         return "Cup Color"
-
-    if "PREFORM" in combined or "PFM" in combined or (1 <= safe_int(baris, 0) <= 16 and "CUP" not in combined):
+    # Aturan lokasi khusus Approval QC: baris 1-16 tanpa kata CUP dianggap Preform
+    if 1 <= safe_int(baris, 0) <= 16 and "CUP" not in combined:
         return "All Preform"
-
-    if "PRINTING" in combined or "PRINT" in combined or "PRT" in combined:
-        return "Cup Printing"
-
-    warna_keywords = [
-        "COLOR", "COLOUR", "MERAH", "BIRU", "HIJAU", "KUNING",
-        "COKLAT", "COKELAT", "PUTIH", "HITAM", "ORANGE", "UNGU",
-        "PINK", "GOLD", "SILVER", "TOSCA", "MAROON", "RED", "BLUE", "GREEN", "YELLOW"
-    ]
-    if any(re.search(rf'\b{w}\b', combined) for w in warna_keywords):
-        return "Cup Color"
-
-    return "Cup Natural"
+    # Selebihnya satu sumber aturan (aturan_kemasan.kategori_qc), sama dengan Laporan & COA
+    return _ak.kategori_qc(pn, prod, meta)
 
 
 def get_satuan_kemasan(part_number: str) -> str:
