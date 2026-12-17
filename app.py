@@ -874,6 +874,190 @@ def build_picking_cards(baris_num, kolom_id, baris_records):
     return cards
 
 
+
+# ----------------------------------------------------------
+# KARTU RACKING FORMAT LAPANGAN (sesuai kartu Excel gudang)
+# Kolom: Kode Lokasi (palet ke, Baris, Kolom) | Nama Produk |
+#        Lot Produksi (No Mesin, Grup, Shift, Tanggal, Bulan, Tahun) | Jumlah (box/sak, Palet, box/sak)
+# box/sak KIRI = pecahan di awal lot (sisi depan), KANAN = pecahan di akhir lot (sisi belakang).
+# Palet campur 2 lot ditulis seperti kartu manual: isi lot lama di box/sak KANAN baris lot lama,
+# isi lot baru di box/sak KIRI baris lot baru (keduanya 1 palet fisik, ditandai warna ungu).
+# ----------------------------------------------------------
+def urai_lot_lapangan(lot_str: str) -> dict:
+    """'3C1161226' -> mesin 3, grup C, shift 1, tgl 16, bln 12, thn 26. Bongkaran -> label plant + tgl datang."""
+    s = clean_str(lot_str)
+    kosong = {"mesin": "", "grup": "", "shift": "", "tgl": "", "bln": "", "thn": "", "label": ""}
+    m = re.fullmatch(r'([1-9])([A-Za-z])([1-3])(\d{2})(\d{2})(\d{2})', s.replace(" ", ""))
+    if m:
+        return {**kosong, "mesin": m.group(1), "grup": m.group(2).upper(), "shift": m.group(3),
+                "tgl": m.group(4), "bln": m.group(5), "thn": m.group(6)}
+    m_b = re.search(r'(\d{2})(\d{2})(\d{2})\s*$', s)
+    if "BONGKARAN" in s.upper():
+        asal = clean_str(re.sub(r'(?i)bongkaran', '', s[:m_b.start()] if m_b else s))
+        return {**kosong, "label": f"Bongkaran {asal}".strip(),
+                "tgl": m_b.group(1) if m_b else "", "bln": m_b.group(2) if m_b else "", "thn": m_b.group(3) if m_b else ""}
+    return {**kosong, "label": s or "-"}
+
+
+def build_kartu_lapangan(baris_num, kolom_id, baris_records):
+    """Baris-baris kartu lapangan untuk 1 lorong (urut Palet Ke 1 = DEPAN)."""
+    valid_items = sorted([d for d in baris_records if is_valid_item(d)], key=lambda x: safe_float(x.get('Pallet Ke'), 0.0))
+    if not valid_items:
+        return []
+    seg = []  # tiap segmen = 1 baris kartu (1 lot berurutan)
+
+    def _seg_baru(pn, lot, nama, idx):
+        seg.append({"pn": pn, "lot": lot, "nama": nama, "p_awal": idx, "p_akhir": idx,
+                    "kiri": 0, "palet": 0, "kanan": 0, "pcs": 0, "kiri_campur": False, "kanan_campur": False})
+        return seg[-1]
+
+    for d in valid_items:
+        pn = clean_str(d.get('Part Number')).upper()
+        nama = clean_str(d.get('Nama Produk'))
+        lot = clean_str(d.get('Lot Number'))
+        idx = safe_int(d.get('Pallet Ke'), 0)
+        ket = clean_str(d.get('Keterangan'))
+        komposisi = parse_tag_campur_2_lot(d.get('Catatan'))
+        lots_di_palet = extract_individual_lots(lot)
+
+        if len(komposisi) >= 2 or len(lots_di_palet) > 1:
+            # Palet campur: bagian lot lama -> box/sak KANAN segmen lama; lot baru -> box/sak KIRI segmen baru
+            if len(komposisi) < 2:
+                komposisi = [(l, 0) for l in lots_di_palet[:2]]
+            (l_lama, q_lama), (l_baru, q_baru) = komposisi[0], komposisi[1]
+            cur = seg[-1] if seg and seg[-1]["pn"] == pn and seg[-1]["lot"] == l_lama else _seg_baru(pn, l_lama, nama, idx)
+            cur["kanan"] += q_lama
+            cur["kanan_campur"] = True
+            cur["p_akhir"] = idx
+            nxt = _seg_baru(pn, l_baru, nama, idx)
+            nxt["kiri"] += q_baru
+            nxt["kiri_campur"] = True
+            continue
+
+        cur = seg[-1] if seg and seg[-1]["pn"] == pn and seg[-1]["lot"] == lot else _seg_baru(pn, lot, nama, idx)
+        cur["p_akhir"] = idx
+        if 'pecahan' in ket.lower() or 'eceran' in ket.lower():
+            p_val, e_val = parse_keterangan(ket)
+            if cur["palet"] == 0 and not cur["kiri_campur"]:
+                cur["kiri"] += p_val
+            else:
+                cur["kanan"] += p_val
+            cur["pcs"] += e_val
+        else:
+            cur["palet"] += 1
+
+    hasil = []
+    for sg in seg:
+        sat_h = "S" if clean_str(get_satuan_kemasan(sg["pn"])).lower() == "sak" else "B"
+        u = urai_lot_lapangan(sg["lot"])
+        hasil.append({
+            "Baris": safe_int(baris_num), "Kolom": kolom_id,
+            "Palet Ke": f"{sg['p_awal']}" if sg["p_awal"] == sg["p_akhir"] else f"{sg['p_awal']}-{sg['p_akhir']}",
+            "Nama Produk": sg["nama"], "Part Number": sg["pn"], "Lot": sg["lot"],
+            "No Mesin": u["mesin"], "Grup": u["grup"], "Shift": u["shift"],
+            "Tanggal": u["tgl"], "Bulan": u["bln"], "Tahun": u["thn"], "Label Lot": u["label"],
+            "Box/Sak Depan": f"{sg['kiri']}{sat_h}" if sg["kiri"] else "",
+            "Palet": f"{sg['palet']}P" if sg["palet"] else "",
+            "Box/Sak Belakang": (f"{sg['kanan']}{sat_h}" if sg["kanan"] else "") + (f" +{sg['pcs']}pcs" if sg["pcs"] else ""),
+            "_kiri_campur": sg["kiri_campur"], "_kanan_campur": sg["kanan_campur"],
+        })
+    return hasil
+
+
+def render_kartu_lapangan_html(lorong_list, judul_cetak, waktu_cetak, satu_per_halaman=True):
+    """
+    lorong_list: [(baris, kolom, [baris_kartu...]), ...] -> HTML A4 landscape siap cetak.
+    satu_per_halaman=True: tiap lorong (mis. 24C, 24B, 24A) tercetak di kertas sendiri untuk ditempel di raknya.
+    """
+    e = lambda v: html.escape(str(v if v is not None else ""))
+    tbodies = []
+    for b_num, k_id, rows in lorong_list:
+        if not rows:
+            tbodies.append(
+                f"<tbody class='lorong'><tr><td class='c'>-</td><td class='c b'>{b_num}</td><td class='c b'>{e(k_id)}</td>"
+                f"<td colspan='10' class='kosong'>KOSONG</td></tr></tbody>"
+            )
+            continue
+        tr = []
+        n = len(rows)
+        i_nama = 0
+        while i_nama < n:
+            j = i_nama
+            while j + 1 < n and rows[j + 1]["Part Number"] == rows[i_nama]["Part Number"]:
+                j += 1
+            rows[i_nama]["_span_nama"] = j - i_nama + 1
+            for t in range(i_nama + 1, j + 1):
+                rows[t]["_span_nama"] = 0
+            i_nama = j + 1
+        for i, r in enumerate(rows):
+            sel = [f"<td class='c'>{e(r['Palet Ke'])}</td>"]
+            if i == 0:
+                sel.append(f"<td rowspan='{n}' class='c b big'>{r['Baris']}</td><td rowspan='{n}' class='c b big'>{e(r['Kolom'])}</td>")
+            if r["_span_nama"]:
+                sel.append(f"<td rowspan='{r['_span_nama']}' class='c'>{e(r['Nama Produk'])}<div class='pn'>{e(r['Part Number'])}</div></td>")
+            if r["Label Lot"] and not r["No Mesin"]:
+                sel.append(f"<td colspan='3' class='c'>{e(r['Label Lot'])}</td>")
+            else:
+                sel.append(f"<td class='c'>{e(r['No Mesin'])}</td><td class='c'>{e(r['Grup'])}</td><td class='c'>{e(r['Shift'])}</td>")
+            sel.append(f"<td class='c'>{e(r['Tanggal'])}</td><td class='c'>{e(r['Bulan'])}</td><td class='c'>{e(r['Tahun'])}</td>")
+            sel.append(f"<td class='c{' campur' if r['_kiri_campur'] else ''}'>{e(r['Box/Sak Depan'])}</td>")
+            sel.append(f"<td class='c b'>{e(r['Palet'])}</td>")
+            sel.append(f"<td class='c{' campur' if r['_kanan_campur'] else ''}'>{e(r['Box/Sak Belakang'])}</td>")
+            tr.append("<tr>" + "".join(sel) + "</tr>")
+        tbodies.append("<tbody class='lorong'>" + "".join(tr) + "</tbody>")
+
+    kepala_tabel = """
+      <thead>
+        <tr><th colspan="3">Kode Lokasi</th><th rowspan="2" style="width:22%;">Nama Produk</th><th colspan="6">Lot Produksi</th><th colspan="3">Jumlah</th></tr>
+        <tr><th>Palet ke</th><th>Baris</th><th>Kolom</th><th>No Mesin</th><th>Grup</th><th>Shift</th><th>Tanggal</th><th>Bulan</th><th>Tahun</th>
+            <th>box/sak</th><th>Palet</th><th>box/sak</th></tr>
+      </thead>"""
+    if satu_per_halaman:
+        isi_tabel = "".join(
+            f"<div class='halaman'><div class='judul-lorong'>RAK {b_l}{e(k_l)}"
+            f"<span class='waktu'>Dicetak {e(waktu_cetak)} • Palet ke-1 = DEPAN • ungu = 1 palet campur 2 lot</span></div>"
+            f"<table>{kepala_tabel}{tb}</table></div>"
+            for (b_l, k_l, _), tb in zip(lorong_list, tbodies)
+        )
+    else:
+        isi_tabel = f"<table>{kepala_tabel}{''.join(tbodies)}</table>"
+
+    return f"""
+    <!DOCTYPE html><html><head><meta charset="utf-8"><style>
+        body {{ font-family: Arial, Helvetica, sans-serif; margin: 12px; color: #000; background: #fff;
+                -webkit-print-color-adjust: exact; print-color-adjust: exact; }}
+        .toolbar {{ display:flex; justify-content:space-between; align-items:center; padding:10px 14px; margin-bottom:12px;
+                    background:#f1f5f9; border:1px solid #cbd5e1; border-radius:6px; }}
+        .btn-print {{ background:#0f172a; color:#fff; border:none; padding:8px 16px; font-size:13px; font-weight:bold; border-radius:4px; cursor:pointer; }}
+        .meta {{ font-size:12px; color:#334155; }}
+        table {{ width:100%; border-collapse:collapse; font-size:12px; }}
+        th, td {{ border:1px solid #000; padding:4px 6px; }}
+        thead th {{ background:#e2e8f0; font-weight:bold; text-align:center; }}
+        td.c {{ text-align:center; vertical-align:middle; }}
+        td.b {{ font-weight:bold; }}
+        td.big {{ font-size:15px; }}
+        td.kosong {{ color:#64748b; font-style:italic; text-align:center; }}
+        td.campur {{ background:#ede9fe; color:#5b21b6; font-weight:bold; }}
+        .pn {{ font-size:10px; color:#475569; margin-top:2px; }}
+        .legend {{ font-size:11px; color:#334155; margin:6px 0 10px 0; }}
+        tbody.lorong {{ break-inside: avoid; page-break-inside: avoid; }}
+        tbody.lorong tr:first-child td {{ border-top:2px solid #000; }}
+        .halaman {{ margin-bottom: 18px; }}
+        .judul-lorong {{ font-size: 20px; font-weight: bold; margin: 4px 0 6px 0; }}
+        .judul-lorong .waktu {{ font-size: 11px; font-weight: normal; color: #475569; margin-left: 12px; }}
+        @page {{ size: A4 landscape; margin: 10mm; }}
+        @media print {{ .halaman {{ page-break-after: always; break-after: page; margin-bottom: 0; }}
+                        .halaman:last-child {{ page-break-after: auto; break-after: auto; }} }}
+        @media print {{ .toolbar {{ display:none !important; }} body {{ margin:0; }} }}
+    </style></head><body>
+    <div class="toolbar"><div class="meta"><strong>{e(judul_cetak)}</strong> • Dicetak: {e(waktu_cetak)} • {len(lorong_list)} lorong</div>
+    <button class="btn-print" onclick="window.print()">🖨️ Cetak / Simpan PDF</button></div>
+    <div class="legend">Palet ke-1 = sisi DEPAN (pintu keluar). Box/sak kiri = pecahan di awal lot, kanan = di akhir lot.
+    <span style="background:#ede9fe;color:#5b21b6;font-weight:bold;padding:0 4px;">Ungu</span> = bagian dari 1 palet campur 2 lot. Dicetak {e(waktu_cetak)}.</div>
+    {isi_tabel}
+    </body></html>
+    """
+
 def render_print_html(cards_list, judul_cetak, waktu_cetak):
     """Merender HTML siap cetak A4 dengan tombol Print langsung di browser."""
     cards_html = []
@@ -3650,7 +3834,53 @@ with tab8:
             st.session_state['print_ready'] = False
             st.toast("Cache cetak dibersihkan. Klik 'Susun Kartu Racking Sekarang' untuk menarik data terbaru.", icon="🔄")
 
-    if st.session_state.get('print_ready') and target_lokasi_list:
+    format_kartu = st.radio(
+        "Format Kartu:",
+        ["📋 Format Lapangan (seperti kartu Excel gudang)", "📄 Format Sistem (per lot + Status QC)"],
+        horizontal=True,
+        key="print_format_kartu",
+    )
+
+    if st.session_state.get('print_ready') and target_lokasi_list and format_kartu.startswith("📋"):
+        kolom_dibutuhkan = {re.sub(r'\d+', '', loc) for loc in target_lokasi_list}
+        if not kolom_dibutuhkan.issubset(st.session_state['print_rak_cache'].keys()):
+            st.info("ℹ️ Anda menambahkan lokasi dari kolom baru. Klik **'Susun Kartu Racking Sekarang'** untuk memuat data kolom tersebut.")
+        else:
+            lorong_list, semua_baris_lap = [], []
+            for loc in target_lokasi_list:
+                m = re.fullmatch(r'(\d{1,2})([A-G])', loc)
+                b_num, k_id = int(m.group(1)), m.group(2)
+                raw_kol = st.session_state['print_rak_cache'].get(k_id, [])
+                rows_lap = build_kartu_lapangan(b_num, k_id, get_baris_records(raw_kol, b_num, only_valid=True))
+                lorong_list.append((b_num, k_id, rows_lap))
+                semua_baris_lap.extend(rows_lap)
+
+            st.divider()
+            info_l1, info_l2 = st.columns([2, 1])
+            with info_l1:
+                jml_isi_l = sum(1 for _, _, r in lorong_list if r)
+                st.success(f"✅ Siap Cetak: **{len(lorong_list)} lorong** ({jml_isi_l} terisi, {len(lorong_list) - jml_isi_l} kosong).")
+            with info_l2:
+                if semua_baris_lap:
+                    df_lap = pd.DataFrame(semua_baris_lap).drop(columns=["_kiri_campur", "_kanan_campur"], errors="ignore")
+                    buf_lap = io.StringIO()
+                    df_lap.to_csv(buf_lap, index=False, sep=";")
+                    st.download_button(
+                        label="⬇️ Unduh Kartu Lapangan (CSV)",
+                        data=buf_lap.getvalue(),
+                        file_name=f"Kartu_Racking_Lapangan_{get_waktu_jkt().strftime('%Y%m%d_%H%M')}.csv",
+                        mime="text/csv",
+                        use_container_width=True,
+                    )
+            ringkasan_judul_l = ", ".join(target_lokasi_list[:6]) + (f" (+{len(target_lokasi_list)-6} lainnya)" if len(target_lokasi_list) > 6 else "")
+            satu_hal = st.checkbox("1 lorong per halaman (untuk ditempel di tiap rak)", value=True, key="print_lap_per_hal")
+            html_lap = render_kartu_lapangan_html(
+                lorong_list, f"Kartu Racking: {ringkasan_judul_l}", get_waktu_jkt().strftime("%d-%m-%Y %H:%M WIB"),
+                satu_per_halaman=satu_hal,
+            )
+            components.html(html_lap, height=650, scrolling=True)
+
+    elif st.session_state.get('print_ready') and target_lokasi_list:
         kolom_dibutuhkan = {re.sub(r'\d+', '', loc) for loc in target_lokasi_list}
         if not kolom_dibutuhkan.issubset(st.session_state['print_rak_cache'].keys()):
             st.info("ℹ️ Anda menambahkan lokasi dari kolom baru. Klik **'Susun Kartu Racking Sekarang'** untuk memuat data kolom tersebut.")
