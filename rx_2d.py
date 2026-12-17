@@ -2286,15 +2286,46 @@ if tipe_cari in ["Berdasarkan Produk", "Berdasarkan Part Number"]:
                 fifo_summary.append({
                     'Lokasi Rak': f"{kolom}-{baris}", 'Part Number': part_num, 'Lot Number': lot_display,
                     'Jumlah Stok (Fisik & Pcs)': fisik_str, 'Range Pallet Ke': pallet_range,
-                    'Tanggal Produksi': tgl, 'Urutan_Sort': tgl
+                    'Tanggal Produksi': tgl, 'Urutan_Sort': tgl, '_pcs': total_pcs_group
                 })
 
             df_fifo = pd.DataFrame(fifo_summary).sort_values('Urutan_Sort').drop(columns=['Urutan_Sort'])
             df_fifo['Tanggal Produksi'] = df_fifo['Tanggal Produksi'].apply(lambda x: x.strftime('%d-%m-%Y') if x.year != 2099 else "Strip/Tidak Valid")
-            df_fifo = df_fifo[['Lokasi Rak', 'Part Number', 'Lot Number', 'Jumlah Stok (Fisik & Pcs)', 'Range Pallet Ke', 'Tanggal Produksi']]
+            df_fifo = df_fifo[['Lokasi Rak', 'Part Number', 'Lot Number', 'Jumlah Stok (Fisik & Pcs)', 'Range Pallet Ke', 'Tanggal Produksi', '_pcs']]
 
             st.info(f"💡 **Rekomendasi Ambil Pertama (Paling Lama):** Rak **{df_fifo.iloc[0]['Lokasi Rak']}** (Lot: {df_fifo.iloc[0]['Lot Number']}) dengan {df_fifo.iloc[0]['Jumlah Stok (Fisik & Pcs)']}")
-            st.dataframe(df_fifo, use_container_width=True, hide_index=True)
+            # Centang untuk pencocokan stok opname (hanya di layar ini; tidak mengubah data rak)
+            n_reset = st.session_state.get(f"fifo_cek_reset_{search_query}", 0)
+            df_fifo_cek = df_fifo.reset_index(drop=True)
+            df_fifo_cek.insert(0, '✔ Cocok', False)
+            df_cek = st.data_editor(
+                df_fifo_cek,
+                column_config={
+                    '✔ Cocok': st.column_config.CheckboxColumn('✔ Cocok', help="Centang bila fisik di rak sesuai saat stok opname", width="small"),
+                    '_pcs': None,
+                },
+                disabled=[c for c in df_fifo_cek.columns if c != '✔ Cocok'],
+                use_container_width=True, hide_index=True,
+                key=f"fifo_cek_{search_query}_{n_reset}",
+            )
+            n_cek = int(df_cek['✔ Cocok'].sum())
+            pcs_cek = float(df_cek.loc[df_cek['✔ Cocok'], '_pcs'].sum())
+            belum = df_cek.loc[~df_cek['✔ Cocok'], 'Lokasi Rak'].tolist()
+            c_op1, c_op2 = st.columns([4, 1])
+            with c_op1:
+                if n_cek == len(df_cek):
+                    st.success(f"✅ Semua {n_cek} baris sudah dicocokkan ({pcs_cek:,.0f} pcs).".replace(',', '.'))
+                elif n_cek > 0:
+                    st.caption(
+                        f"📋 Opname: **{n_cek} dari {len(df_cek)}** baris cocok ({pcs_cek:,.0f} pcs).".replace(',', '.')
+                        + f" Belum: {', '.join(dict.fromkeys(belum))}"
+                    )
+                else:
+                    st.caption("📋 Centang **✔ Cocok** pada baris yang fisiknya sesuai saat stok opname. Centang tidak mengubah data rak.")
+            with c_op2:
+                if n_cek and st.button("↺ Hapus centang", key=f"fifo_cek_btn_reset_{search_query}", use_container_width=True):
+                    st.session_state[f"fifo_cek_reset_{search_query}"] = n_reset + 1
+                    st.rerun()
 
             if grand_total_search_pcs > 0:
                 total_semua_format = f"{grand_total_search_pcs:,.0f}".replace(',', '.')
