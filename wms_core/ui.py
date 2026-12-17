@@ -1099,6 +1099,7 @@ def render_alur_inbound_terpadu(
                         st.session_state.in_tipe_c = entry_now["in_tipe_c"]
                         st.session_state.in_sisi_masuk = entry_now["in_sisi_masuk"]
                         st.session_state.in_rak_skip = []
+                        get_all_racking_data.clear()  # rekomendasi dari data rak TERBARU
                         st.session_state.slide = 6
                         st.rerun()
         else:
@@ -1121,6 +1122,7 @@ def render_alur_inbound_terpadu(
                     st.session_state.in_tipe_c = entry_now["in_tipe_c"]
                     st.session_state.in_sisi_masuk = entry_now["in_sisi_masuk"]
                     st.session_state.in_rak_skip = []
+                    get_all_racking_data.clear()  # rekomendasi dari data rak TERBARU
                     st.session_state.slide = 6
                     st.rerun()
 
@@ -1556,9 +1558,17 @@ def render_alur_inbound_terpadu(
 
                 st.info("💾 **Draft tersimpan otomatis.** Layar HP/tablet aman dimatikan selama proses muat ke rak.")
                 st.write("")
-                if st.button("✅ LANJUT KE KONFIRMASI AKTUAL", type="primary", use_container_width=True, key=f"btn_to_s7_{prefix_app}"):
+                st.caption("Tekan setelah palet BENAR-BENAR masuk ke rak persis sesuai daftar di atas.")
+                if st.button("💾 SIMPAN SESUAI REKOMENDASI", type="primary", use_container_width=True, key=f"btn_simpan_rek_{prefix_app}"):
                     for it_clean in in_cart:
                         it_clean.pop("_manual_override", None)
+                    st.session_state["_inb_auto_simpan"] = True  # layar 7 langsung menyimpan dengan angka rencana
+                    st.session_state.slide = 7
+                    st.rerun()
+                if st.button("✏️ ADA PERUBAHAN (Ubah Jumlah / Rak Aktual)", use_container_width=True, key=f"btn_to_s7_{prefix_app}"):
+                    for it_clean in in_cart:
+                        it_clean.pop("_manual_override", None)
+                    st.session_state.pop("_inb_auto_simpan", None)
                     st.session_state.slide = 7
                     st.rerun()
 
@@ -1566,6 +1576,8 @@ def render_alur_inbound_terpadu(
     # SLIDE 7: KONFIRMASI AKTUAL & SIMPAN KE SUPABASE (1..2 ITEM)
     # ==========================================================
     elif st.session_state.slide == 7:
+        # Dipicu tombol "SIMPAN SESUAI REKOMENDASI": dipakai sekali, lalu hilang
+        auto_simpan_rek = bool(st.session_state.pop("_inb_auto_simpan", False))
         if st.button("🔙 BATAL (UBAH ALOKASI)", key=f"btn_back_s7_{prefix_app}"):
             st.session_state.slide = 6
             st.rerun()
@@ -1806,6 +1818,8 @@ def render_alur_inbound_terpadu(
         st.write("")
 
         if not semua_item_valid:
+            if auto_simpan_rek:
+                st.warning("Simpan otomatis dibatalkan: periksa kuantitas di bawah, lalu simpan manual.")
             st.error("⚠️ Pastikan setiap item memiliki minimal 1 kuantitas aktual pada rak tujuan.")
         else:
             # PENGAMAN DOBEL SIMPAN: transaksi identik yang baru saja dikirim (< 90 detik) diblokir.
@@ -1824,8 +1838,11 @@ def render_alur_inbound_terpadu(
                              key=f"btn_buka_kunci_inb_{prefix_app}"):
                     st.session_state["_inb_kunci_simpan"] = None
                     st.rerun()
-            if st.button("📥 MASUKKAN KE DATABASE SEKARANG", type="primary", use_container_width=True,
-                         key=f"btn_exec_inb_{prefix_app}", disabled=baru_dikirim) and not baru_dikirim:
+            if baru_dikirim and auto_simpan_rek:
+                auto_simpan_rek = False  # transaksi identik baru saja dikirim -> jangan simpan otomatis lagi
+            tekan_simpan = st.button("📥 MASUKKAN KE DATABASE SEKARANG", type="primary", use_container_width=True,
+                                     key=f"btn_exec_inb_{prefix_app}", disabled=baru_dikirim)
+            if (tekan_simpan or auto_simpan_rek) and not baru_dikirim:
                 st.session_state["_inb_kunci_simpan"] = {"sig": draft_sig_s7, "waktu": time.time()}
                 with st.spinner("Memasukkan data aktual ke rak..."):
                     qc_map = get_qc_approval_map()
