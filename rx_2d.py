@@ -2752,7 +2752,15 @@ with tab_plot:
                 )
 
         if btn_login_plot:
-            if hmac.compare_digest(str(pwd_plot_input or "").strip(), "Admin123"):
+            # Password PPIC diambil dari Streamlit Secrets (repo public -> jangan tulis password di kode).
+            # Secrets TOML (paling atas): ppic_password = "...";  jika kosong, memakai wms_password.
+            try:
+                pwd_ppic = str(st.secrets.get("ppic_password", "") or st.secrets.get("wms_password", "")).strip()
+            except Exception:
+                pwd_ppic = ""
+            if not pwd_ppic:
+                st.error("❌ Password PPIC belum diatur di Secrets (ppic_password). Hubungi admin.")
+            elif hmac.compare_digest(str(pwd_plot_input or "").strip(), pwd_ppic):
                 st.session_state['plot_authenticated'] = True
                 st.rerun()
             else:
