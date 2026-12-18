@@ -5,6 +5,7 @@ import re
 from datetime import datetime, timedelta, timezone
 import pandas as pd
 import streamlit as st
+import aturan_kemasan as _ak
 
 from .config import (
     DB_DRAFT_INBOUND,
@@ -240,6 +241,8 @@ def load_master_data() -> pd.DataFrame:
 def get_df_master_terfilter(df_master: pd.DataFrame) -> pd.DataFrame:
     if df_master.empty:
         return df_master
+    # Botol (kemasan Ball) disimpan di area luar racking -> tidak boleh dipilih untuk transaksi rak
+    df_master = df_master[~df_master["Part Number"].apply(_ak.is_luar_rak)].copy()
     if st.session_state.get("mode_transaksi") == "WIP":
         part_clean = df_master["Part Number"].astype(str).str.strip().str.upper()
         return df_master[
