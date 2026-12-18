@@ -162,15 +162,49 @@ def hitung_kandidat_rak_inbound(
 
     kandidat_rak = []
 
+    # ------------------------------------------------------------------
+    # LORONG LANJUTAN SHIFT SEBELUMNYA (dicari SEBELUM rak lain / rak baru)
+    # = lorong yang ujung pintunya item sejenis dengan lot yang sama, atau lot TERBARU item ini
+    #   yang sudah ada di rak (produksi terakhir sebelum lot yang masuk). Lorong ini dipenuhi dulu.
+    # ------------------------------------------------------------------
+    lot_ujung_sejenis = {}
+    for loc_u, pallets_u in slot_map.items():
+        if not pallets_u:
+            continue
+        urut_u = sorted(pallets_u, key=lambda x: _safe_int_val(x.get("Pallet Ke"), 0))
+        ujung_u = urut_u[0] if sisi_clean == "DEPAN" else urut_u[-1]
+        kel_u = _ak.kode_keluarga(ujung_u.get("Part Number")) or clean_str(ujung_u.get("Nama Produk")).upper()
+        if kel_u == target_keluarga:
+            lot_ujung_sejenis[loc_u] = clean_str(ujung_u.get("Lot Number"))
+    krono_ujung_map = {loc_u: _ekstrak_kronologi_lot(l) for loc_u, l in lot_ujung_sejenis.items()}
+    # Batas 3 hari: lot sejenis yang jauh lebih lama bukan "shift sebelumnya" (diperlakukan sebagai lorong sejenis biasa)
+    krono_valid = [
+        kr for kr in krono_ujung_map.values()
+        if kr is not None and (krono_target is None or (kr <= krono_target and (krono_target[0] - kr[0]).days <= 3))
+    ]
+    krono_terbaru = max(krono_valid) if krono_valid else None
+    lorong_lanjutan = set()
+    if not mode_fifo_retur:
+        for loc_u, l in lot_ujung_sejenis.items():
+            if (target_lot_clean and _lot_punya_irisan(target_lot_clean, l)) or (
+                krono_terbaru is not None and krono_ujung_map.get(loc_u) == krono_terbaru
+            ):
+                lorong_lanjutan.add(loc_u)
+    lanjutan_dilewati = []  # (lokasi, alasan) -> ditampilkan ke operator agar tidak bingung
+
     for loc, pallets in slot_map.items():
         k, b_str = loc.split("-")
         b = int(b_str)
 
         if not is_rak_valid_untuk_produk(k, b, part_clean):
+            if loc in lorong_lanjutan:
+                lanjutan_dilewati.append((loc, "lorong ini tidak diizinkan untuk item ini"))
             continue
 
         zone_penalty = hitung_zone_penalty(k, b, target_item_clean, part_clean)
         if zone_penalty >= 99:
+            if loc in lorong_lanjutan:
+                lanjutan_dilewati.append((loc, "tingkat khusus JDO, tidak boleh untuk item ini"))
             continue
         pos_tk = kunci_posisi_tingkat(k, b, target_item_clean, part_clean)
         max_sac, max_dus = _kapasitas_baris(b)
@@ -207,9 +241,13 @@ def hitung_kandidat_rak_inbound(
         sisa_cap = max(0.0, 1.0001 - used_cap)
         sisa_slot_pallet = int(math.floor(sisa_cap * max_target))
 
-        if (in_is_sac or has_sac) and sisa_slot_pallet <= 1:
-            continue
         if sisa_slot_pallet <= 0:
+            if loc in lorong_lanjutan:
+                lanjutan_dilewati.append((loc, f"penuh di sistem ({len(pallets)} palet tercatat, kapasitas {max_target})"))
+            continue
+        if (in_is_sac or has_sac) and sisa_slot_pallet <= 1:
+            if loc in lorong_lanjutan:
+                lanjutan_dilewati.append((loc, "barang sak dengan sisa 1 slot (toleransi panjang fisik)"))
             continue
 
         # Lorong Kosong
@@ -331,12 +369,7 @@ def hitung_kandidat_rak_inbound(
                 krono_ujung_r = _ekstrak_kronologi_lot(lot_ujung) if lot_ujung else None
                 # SAMBUNG SHIFT SEBELUMNYA: ujung lorong = item sejenis dari lot yang sama / shift sebelumnya
                 # (maks 1 hari lebih tua). Lorong ini TIDAK boleh dilewati walau sisa slot sedikit.
-                sambung = 0
-                if sama_lot_ujung:
-                    sambung = 1
-                elif krono_target is not None and krono_ujung_r is not None and krono_ujung_r <= krono_target:
-                    if 0 <= (krono_target[0] - krono_ujung_r[0]).days <= 1:
-                        sambung = 1
+                sambung = 1 if (sama_lot_ujung or loc in lorong_lanjutan) else 0
                 terbalik = 0
                 if krono_target is not None and krono_ujung_r is not None and not sama_lot_ujung:
                     if sisi_clean == "BELAKANG" and krono_ujung_r > krono_target:
@@ -365,7 +398,7 @@ def hitung_kandidat_rak_inbound(
                     isi_eksisting = f"{len(distinct_items)} jenis item | {jml_sejenis}P sejenis di ujung {sisi_clean.lower()}"
                     sub_sort = (terbalik * 2 + 1, 0 if sama_lot_any else 1, min_jarak_hari, -newest_rank, tidak_muat * 10.0 - used_cap, pos_tk)
                 if sambung:
-                    status = "🔗 Sambung Shift Sebelumnya • " + status
+                    status = "🔗 Lanjutan Shift Sebelumnya (penuhi dulu) • " + status
                     zone_penalty = 0  # lorong sambung tetap diutamakan walau di luar zona utama
                 if terbalik:
                     status += " ⚠️ Lot lebih tua dari ujung"
@@ -394,7 +427,9 @@ def hitung_kandidat_rak_inbound(
         )
 
     if not kandidat_rak:
-        return pd.DataFrame()
+        df_kosong = pd.DataFrame()
+        df_kosong.attrs["lanjutan_dilewati"] = lanjutan_dilewati
+        return df_kosong
 
     df_kand = pd.DataFrame(kandidat_rak)
     # Lorong yang MUAT seluruh hasil produksi didahulukan dari lorong yang hanya sisa sedikit slot
@@ -410,14 +445,18 @@ def hitung_kandidat_rak_inbound(
     else:
         df_kand["TidakMuat"] = 0
     df_kand["UrutSambung"] = 1 - df_kand["Sambung"]
-    return (
+    # Lorong lanjutan shift sebelumnya SELALU paling atas (sebelum zona & aturan muat semua),
+    # lalu yang paling penuh dulu, supaya dipenuhi sampai habis sebelum pindah rak.
+    df_hasil = (
         df_kand
         .sort_values(
-            by=["ZonePenalty", "UrutSambung", "TidakMuat", "Priority", "SubSort", "UrutTingkat"],
+            by=["UrutSambung", "ZonePenalty", "TidakMuat", "Priority", "SubSort", "UrutTingkat"],
             ascending=[True, True, True, True, True, True],
         )
         .reset_index(drop=True)
     )
+    df_hasil.attrs["lanjutan_dilewati"] = lanjutan_dilewati
+    return df_hasil
 
 
 def cari_lokasi_stok_hibrida(
