@@ -1501,7 +1501,7 @@ def render_inbound_rekomendasi_admin(reset_key: int):
     if not df_master.empty:
         for _, r_m in df_master.dropna(subset=['Nama Barang']).iterrows():
             pn_m = _ak.bersihkan_part(r_m.get('Part Number'))
-            if pn_m:
+            if pn_m and not _ak.is_luar_rak(pn_m):
                 peta_label_produk[_ak.label_part(pn_m, clean_str(r_m.get('Nama Barang')))] = (
                     clean_str(r_m.get('Nama Barang')), pn_m
                 )
@@ -1989,7 +1989,7 @@ with tab1:
                 if not df_master.empty:
                     for _, r_m in df_master.dropna(subset=['Nama Barang']).iterrows():
                         pn_m = _ak.bersihkan_part(r_m.get('Part Number'))
-                        if pn_m:
+                        if pn_m and not _ak.is_luar_rak(pn_m):
                             peta_label_produk[_ak.label_part(pn_m, clean_str(r_m.get('Nama Barang')))] = (
                                 clean_str(r_m.get('Nama Barang')), pn_m
                             )
