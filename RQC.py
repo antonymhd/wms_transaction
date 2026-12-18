@@ -7,6 +7,7 @@ import pandas as pd
 from postgrest.exceptions import APIError
 import streamlit as st
 import aturan_kemasan as _ak
+import aturan_ambil as _ambil
 from supabase import Client, create_client
 
 # ==========================================================
@@ -1439,6 +1440,67 @@ def terapkan_aksi_venn_lot(
     return snap_rak, snap_jadwal_sebelum
 
 
+def rekomendasi_lot_urutan_ambil(df_rak: pd.DataFrame, pn: str, customer_rows: list, skip_lots: set) -> dict:
+    """
+    Lot yang AKAN diambil LTOut2 untuk menutup order semua customer item ini (aturan_ambil.py:
+    blok produksi bersambung per lorong, FIFO). Return {"lots": [...urut ambil], "baris": [teks], "kurang": unit, "satuan"}.
+    """
+    pn_c = clean_str(pn).upper()
+    isi_p, pcs_s = get_master_konversi(pn_c)
+    upp = int(round(isi_p / pcs_s)) if isi_p > 0 and pcs_s > 0 else 0
+    sat = get_satuan_kemasan(pn_c)
+    kosong = {"lots": [], "baris": [], "kurang": 0, "satuan": sat}
+    if upp <= 0 or df_rak.empty:
+        return kosong
+    target_u = 0
+    for cr in customer_rows:
+        t_u = safe_int(cr.get("Qty_Pallet"), 0) * upp + safe_int(cr.get("Qty_Pecahan"), 0)
+        r_u = safe_int(cr.get("Realisasi_Pallet"), 0) * upp + safe_int(cr.get("Realisasi_Pecahan"), 0)
+        target_u += max(0, t_u - r_u)
+    if target_u <= 0:
+        return kosong
+    sub = df_rak[(df_rak['Part Number'] == pn_c) & (df_rak['Jadwal Kirim'] == "") & (df_rak['Target Penerima'] == "")]
+    lorong_map = {
+        key: list(zip(g_l['Pallet Ke'].tolist(), g_l['Part Number'].tolist()))
+        for key, g_l in df_rak[df_rak['Part Number'] != ""].groupby(['Kolom', 'Baris'])
+    }
+    baris = []
+    for (kol, bar, lot), grp in sub.groupby(['Kolom', 'Baris', 'Lot Number']):
+        lot_c = clean_str(lot) or "-"
+        if lot_c in skip_lots:
+            continue
+        p_tot, d_tot = 0, 0
+        for _, r in grp.iterrows():
+            du, dp, _ = parse_keterangan_stok(r.get('Keterangan', ''))
+            p_tot += du
+            d_tot += dp
+        if p_tot <= 0 and d_tot <= 0:
+            continue
+        pallets = sorted(grp['Pallet Ke'].tolist())
+        sisi = tentukan_sisi_ambil(lorong_map.get((kol, bar), []), pallets)
+        baris.append({
+            "uid": f"{kol}-{int(bar)}|{lot_c}", "lokasi": f"{kol}-{int(bar)}",
+            "posisi": pallets[0] if sisi["sisi"] == "DEPAN" else -pallets[-1],
+            "terhalang": int(sisi["terhalang"]), "lot": lot_c, "tgl_sort": parse_lot_date(lot_c),
+            "palet": p_tot, "pecahan": d_tot,
+        })
+    hasil = _ambil.alokasi_blok_produksi(baris, target_u, upp)
+    diambil = sorted(
+        ((h["urutan_blok"], uid, h) for uid, h in hasil.items()),
+        key=lambda x: (x[0], x[1]),
+    )
+    lots, per_lorong = [], {}
+    for _, uid, h in diambil:
+        lok, lot_c = uid.split("|", 1)
+        if lot_c not in lots:
+            lots.append(lot_c)
+        q = f"{h['ambil_p']}P" + (f"+{h['ambil_d']} {sat}" if h["ambil_d"] else "")
+        per_lorong.setdefault((h["urutan_lorong"], lok), []).append(f"{lot_c} ({q})")
+    teks = [f"{no}. Rak {lok}: " + ", ".join(isi) for (no, lok), isi in sorted(per_lorong.items())]
+    total_ambil = sum(h["ambil_p"] * upp + h["ambil_d"] for h in hasil.values())
+    return {"lots": lots, "baris": teks, "kurang": max(0, target_u - total_ambil), "satuan": sat}
+
+
 def terapkan_approve_semua_lot(
     jk: str,
     pn: str,
@@ -1449,6 +1511,7 @@ def terapkan_approve_semua_lot(
     df_jadwal_semua: pd.DataFrame,
     all_lot_fifo: list,
     lot_pool_map: dict,
+    label_aksi: str = "Approve semua lot",
 ):
     """
     Approve SEKALIGUS semua lot bebas untuk semua customer item ini pada jadwal ini.
@@ -1502,7 +1565,7 @@ def terapkan_approve_semua_lot(
         catat_log_mutasi(
             "APPROVAL QC (SEMUA LOT)", "RQC", "0", nm_produk, pn, f"{len(lot_tersentuh)} lot",
             0, 0, 0,
-            keterangan=f"Approve semua lot ({', '.join(sorted(lot_tersentuh))}) untuk [{cust_joined}] ({jk})",
+            keterangan=f"{label_aksi} ({', '.join(sorted(lot_tersentuh))}) untuk [{cust_joined}] ({jk})",
             tujuan_kategori=f"APPROVE QC: {cust_joined}",
             detail_sistem="Approve Semua Lot (lot yang di-skip customer tidak disentuh)",
             total_pcs=0,
@@ -2037,6 +2100,62 @@ else:
         )
 
     # ----------------------------------------------------------
+    # 🎯 APPROVE SESUAI URUTAN AMBIL (aturan yang sama dengan LTOut2)
+    # ----------------------------------------------------------
+    skip_semua = set()
+    for tp_s in all_customer_names:
+        skip_semua |= set(cust_cov_map[tp_s]["skipped_lot_names"])
+    rek = rekomendasi_lot_urutan_ambil(df_rak_all, sel_pn, customer_rows, skip_semua)
+    if rek["lots"]:
+        rek_lot_obj = [lot_pool_map[ln] for ln in rek["lots"] if ln in lot_pool_map]
+        rek_belum = [
+            lo for lo in rek_lot_obj
+            if any(
+                lo["Lot Number"] not in cust_cov_map[tp]["approved_lot_names"]
+                and lo["Lot Number"] not in cust_cov_map[tp]["skipped_lot_names"]
+                for tp in all_customer_names
+            )
+        ]
+        with st.container(border=True):
+            st.markdown("**🎯 Approve Sesuai Urutan Ambil** — lot yang akan diambil operator LTOut2")
+            st.caption(
+                "Per lorong, dihabiskan satu periode produksi yang bersambung (shift 1-2-3, boleh lintas hari). "
+                "Bila lot di lorong melompat ke mass production berikutnya, pindah ke rak dengan lot tertua."
+            )
+            st.markdown("  \n".join(rek["baris"]))
+            if rek["kurang"] > 0:
+                st.warning(f"⚠️ Stok bebas belum cukup: kurang {rek['kurang']} {rek['satuan']} untuk semua customer item ini.")
+            if not rek_belum:
+                st.success("✅ Semua lot rekomendasi sudah di-approve.")
+            elif st.button(
+                f"✅ APPROVE SESUAI URUTAN AMBIL ({len(rek_belum)} LOT)",
+                type="primary", use_container_width=True, key=f"btn_app_rek_{sel_jk}_{sel_pn}",
+            ):
+                with st.spinner("Meng-approve lot rekomendasi..."):
+                    try:
+                        snap_r, snap_j, n_lot = terapkan_approve_semua_lot(
+                            jk=sel_jk, pn=sel_pn, nm_produk=nm_item, lots=rek_belum,
+                            customer_rows=customer_rows, pic_stamp=pic_audit_stamp,
+                            df_jadwal_semua=df_jadwal_all, all_lot_fifo=all_lot_fifo,
+                            lot_pool_map=lot_pool_map, label_aksi="Approve sesuai urutan ambil",
+                        )
+                        clear_cache_jadwal()
+                        st.session_state.update({
+                            'undo_rak_dict': snap_r,
+                            'undo_jadwal_rows': snap_j,
+                            'action_msg': (
+                                f"**APPROVE SESUAI URUTAN AMBIL** • {nm_item} (`{sel_pn}`)  \n"
+                                f"🏷️ {n_lot} lot: " + ", ".join(lo["Lot Number"] for lo in rek_belum[:6])
+                                + (" …" if len(rek_belum) > 6 else "")
+                                + f"  \n🏢 Untuk: **{', '.join(all_customer_names)}** • 📅 Jadwal {sel_jk}"
+                            ),
+                            'action_status': 'DONE',
+                        })
+                        st.rerun()
+                    except Exception as e_rek:
+                        st.error(f"❌ Gagal approve: {e_rek}")
+
+    # ----------------------------------------------------------
     # ✅ APPROVE SEMUA LOT (QC cukup SKIP pengecualian)
     # ----------------------------------------------------------
     lots_belum_semua = [
@@ -2049,7 +2168,7 @@ else:
     ]
     if lots_belum_semua:
         with st.container(border=True):
-            st.markdown(f"**✅ Approve Semua Lot** — {len(lots_belum_semua)} lot belum di-approve")
+            st.markdown(f"**✅ Approve Semua Lot** — {len(lots_belum_semua)} lot belum di-approve (termasuk lot di luar urutan ambil)")
             st.caption(
                 "Semua lot bebas item ini di-approve untuk semua customer jadwal ini sekaligus. "
                 "Lot yang sudah di-SKIP tidak berubah. Setelah itu cukup SKIP lot yang bermasalah di daftar bawah."
