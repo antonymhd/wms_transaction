@@ -1217,7 +1217,8 @@ TBL_ALIAS_CSD = 'alias_produk_csd'
 _POLA_GR = re.compile(r'^\d+(?:[.,]\d+)?\s*gr?$', re.IGNORECASE)
 _POLA_ML = re.compile(r'^\d+(?:[.,]\d+)?\s*ml$', re.IGNORECASE)
 _KATA_ABAI_CSD = {"new", "dia", "mm", "sisa", "space", "the", "dan", "and", "amdk", "sak", "box", "dus"}
-_JENIS_CSD = ("cup", "preform", "cap", "botol", "galon", "tutup")
+_JENIS_CSD = ("cup", "preform", "cap", "botol", "bottle", "galon", "tutup")
+_SINONIM_JENIS_CSD = {"botol": "bottle"}
 
 
 def _angka_satuan(teks: str, satuan: str):
@@ -1275,6 +1276,9 @@ def kandidat_pn_csd(produk: str, ml: str, gr: str, master_list: list) -> list:
     low = clean_str(produk).lower()
     jenis = next((j for j in _JENIS_CSD if j in low), "")
     kata = [w for w in re.findall(r'[a-z]+', low) if len(w) >= 3 and w not in _KATA_ABAI_CSD and w != jenis]
+    jenis = _SINONIM_JENIS_CSD.get(jenis, jenis)
+    # Kode varian seperti T140 / T120 / T95 (tinggi/tipe) membedakan PN dengan ml & gram yang sama
+    kode_t = set(re.findall(r'\bt\s?(\d{2,3})\b', low))
     pakai_sak = bool(re.search(r'\bsak\b', low))
     pakai_box = bool(re.search(r'\b(box|dus)\b', low))
     out = []
@@ -1294,10 +1298,18 @@ def kandidat_pn_csd(produk: str, ml: str, gr: str, master_list: list) -> list:
                 skor += 1.0
             elif len(w) >= 5:
                 # Ejaan CSD sering beda (okkyjellimax vs OKKY JELLY MAXX, blackcurant vs BLACKCURRANT)
-                m_lcs = difflib.SequenceMatcher(None, w, rapat).find_longest_match(0, len(w), 0, len(rapat))
-                if m_lcs.size / len(w) >= 0.6:
-                    skor += m_lcs.size / len(w)
+                mirip = max((difflib.SequenceMatcher(None, w, rapat[i:i + len(w)]).ratio()
+                             for i in range(0, max(1, len(rapat) - len(w) + 1))), default=0)
+                if mirip >= 0.8:
+                    skor += mirip
         skor -= 0.01 * len(nm)  # seri -> pilih nama paling ringkas (tanpa varian tambahan)
+        kode_nm = set(re.findall(r'\bt\s?(\d{2,3})\b', nm))
+        if kode_t and (kode_t & kode_nm):
+            skor += 2
+        elif kode_t and kode_nm:
+            continue  # kode berbeda (mis. T140 vs T120) -> pasti bukan
+        elif kode_nm and not kode_t:
+            skor -= 1  # CSD tanpa kode -> utamakan varian standar
         if " 1p=" in f" {nm}":
             skor -= 0.5
         if pakai_sak and pn.endswith("C"):
@@ -1337,7 +1349,8 @@ def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
     with st.expander("📋 Tempel dari Jadwal CSD — banyak item & customer sekaligus", expanded=True):
         st.caption(
             "Di sheet harian CSD, blok baris jadwal (minimal kolom **Pelanggan** s/d **Quantity**; lebih lebar juga boleh), "
-            "Ctrl+C, lalu tempel di bawah. Botol & barang yang tidak ada di Master_Produk otomatis dilewati."
+            "Ctrl+C, lalu tempel di bawah. Botol (🍶) dijadwalkan dari Area Botol luar rak; "
+            "barang yang tidak ada di Master_Produk tidak dicentang."
         )
         c_t1, c_t2 = st.columns([1, 3])
         with c_t1:
@@ -1378,14 +1391,16 @@ def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
                 pn, status = kamus[kunci], "✅ Sudah dikenal"
             else:
                 kand = kandidat_pn_csd(b["produk"], b["ml"], b["gr"], master_list)
-                if "botol" in b["produk"].lower() or "galon" in b["produk"].lower():
-                    status = "⏭️ Bukan barang rak"
+                if "galon" in b["produk"].lower():
+                    status = "⏭️ Bukan barang WMS"
                 elif not kand:
                     status = "❌ Tidak ada di master — pilih manual / lewati"
                 elif len(kand) == 1 or kand[0][0] - kand[1][0] >= 0.5:
                     pn, status = kand[0][1], "🟡 Tebakan — cek"
                 else:
                     pn, status = kand[0][1], f"🟡 {sum(1 for k in kand if kand[0][0] - k[0] < 0.5)} kandidat mirip — pilih yang benar"
+            if pn and _ak.is_luar_rak(pn):
+                status = status.replace("✅", "✅ 🍶").replace("🟡", "🟡 🍶") + " · Area Botol"
             rows.append({
                 "Ikut": bool(pn),
                 "Customer": b["customer"],
@@ -1451,8 +1466,13 @@ def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
                 continue
             hk = hitung_kebutuhan_palet_dus(a["pcs"], ip, ps)
             a.update({"p": hk["palet_utuh"], "d": hk["dus_sak"], "sat": sat,
-                      "tgt_pcs": hk["palet_utuh"] * ip + hk["dus_sak"] * ps, "ada": k in sudah_ada})
-            tarik_per_pn[a["pn"]] = tarik_per_pn.get(a["pn"], 0) + hk["palet_utuh"] + (1 if hk["dus_sak"] else 0)
+                      "tgt_pcs": hk["palet_utuh"] * ip + hk["dus_sak"] * ps, "ada": k in sudah_ada,
+                      "luar": _ak.is_luar_rak(a["pn"])})
+            if a["luar"]:
+                # Area luar rak: target rak 0, muatan dicatat sebagai jumlah ball (dibaca LTOut2 & laporan)
+                a["ball"] = int(math.ceil(a["pcs"] / ps)) if ps > 0 else 0
+            else:
+                tarik_per_pn[a["pn"]] = tarik_per_pn.get(a["pn"], 0) + hk["palet_utuh"] + (1 if hk["dus_sak"] else 0)
             rencana.append(a)
 
         if err:
@@ -1466,6 +1486,16 @@ def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
             stok_pn[pn] = hitung_ringkasan_stok_bebas_item(df_rak, pn, ip, ps)["bebas_p"]
         tabel = []
         for a in rencana:
+            if a["luar"]:
+                tabel.append({
+                    "Customer": a["cust"],
+                    "Produk": f"{a['pn']} — {nama_pn.get(a['pn'], '')}",
+                    "Qty (pcs)": f"{a['pcs']:,}",
+                    "Tarikan rak": f"🍶 Area Botol: {a['ball']} ball (≈{a['p']}P" + (f" + {a['d']} ball)" if a["d"] else ")"),
+                    "Stok rak (item ini)": "luar rak",
+                    "Cek": "⚠️ Sudah terjadwal di tanggal ini" if a["ada"] else "🍶 Stok area botol belum didata",
+                })
+                continue
             kurang = tarik_per_pn[a["pn"]] - stok_pn[a["pn"]]
             tabel.append({
                 "Customer": a["cust"],
@@ -1502,18 +1532,25 @@ def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
                         cat = f"Order: {a['p']}P" + (f"+{a['d']}{a['sat']}" if a["d"] else "") + " | Sumber: Jadwal CSD"
                         if a["cat"]:
                             cat += " | CSD: " + "; ".join(a["cat"])
+                        if a["luar"]:
+                            # Botol: 100% dari area luar rak -> target rak 0 + tag luar rak (status langsung Siap Muat)
+                            cat += " | Area Botol | " + buat_tag_luar_rak(a["ball"], "ball", "-")
                         j_op = upsert_jadwal_pengiriman_ppic(
                             jadwal_kirim=tgl_str, target_penerima=a["cust"], part_number=a["pn"], nama_produk=nm,
-                            qty_pallet=a["p"], qty_pecahan=a["d"], qty_pcs=a["tgt_pcs"], catatan=cat,
+                            qty_pallet=0 if a["luar"] else a["p"], qty_pecahan=0 if a["luar"] else a["d"],
+                            qty_pcs=0 if a["luar"] else a["tgt_pcs"], catatan=cat,
                             tanggal_kirim_iso=tgl_csd.isoformat(),
                         )
                         if j_op:
                             undo_ops.append(j_op)
-                        det = (f"Jadwal: {tgl_str} | Penerima: {a['cust']} | Target Rak: {a['p']}P"
-                               + (f"+{a['d']}{a['sat']}" if a["d"] else "") + f" ({a['tgt_pcs']:,} pcs) | Sumber: Jadwal CSD")
-                        catat_log_mutasi("JADWAL OUTBOUND (PPIC)", "JADWAL", "0", nm, a["pn"], "-", a["p"], a["d"], 0,
+                        det = (f"Jadwal: {tgl_str} | Penerima: {a['cust']} | "
+                               + (f"Area Botol (luar rak): {a['ball']} ball ({a['pcs']:,} pcs)" if a["luar"] else
+                                  f"Target Rak: {a['p']}P" + (f"+{a['d']}{a['sat']}" if a["d"] else "") + f" ({a['tgt_pcs']:,} pcs)")
+                               + " | Sumber: Jadwal CSD")
+                        catat_log_mutasi("JADWAL OUTBOUND (PPIC)", "JADWAL", "0", nm, a["pn"], "-",
+                                         0 if a["luar"] else a["p"], a["ball"] if a["luar"] else a["d"], 0,
                                          keterangan=det, tujuan_kategori=f"JADWAL: {a['cust']} ({tgl_str})",
-                                         detail_sistem=det, total_pcs=a["tgt_pcs"])
+                                         detail_sistem=det, total_pcs=a["pcs"] if a["luar"] else a["tgt_pcs"])
                         for kn, teks_c in a["kunci"]:
                             if kn and kamus.get(kn) != a["pn"]:
                                 alias_baru[kn] = a["pn"]
@@ -3388,6 +3425,8 @@ with tab_plot:
         else:
             df_master_plot = df_master_plot.dropna(subset=['Nama Barang', 'Part Number']).copy()
             df_master_plot['Part_Clean'] = df_master_plot['Part Number'].apply(clean_str).str.upper()
+            # Botol (area luar rak) dijadwalkan lewat "Tempel dari Jadwal CSD"
+            df_master_plot = df_master_plot[~df_master_plot['Part_Clean'].apply(_ak.is_luar_rak)].copy()
             df_master_plot['Nama_Clean'] = df_master_plot['Nama Barang'].apply(clean_str)
             df_master_plot['Display_Option'] = df_master_plot['Part_Clean'] + " — " + df_master_plot['Nama_Clean']
             df_master_plot = df_master_plot.drop_duplicates(subset=['Part_Clean']).sort_values('Part_Clean').reset_index(drop=True)
