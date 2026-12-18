@@ -10,7 +10,7 @@
 #   MJSCJ0203504K           -> plant MJS, kemasan K (Impraboard)
 #
 # Kemasan (huruf terakhir KODE INTI, bukan huruf terakhir teks lengkap):
-#   D, G = Dus | C = Sak | A = Nictainer | K = Impraboard
+#   D, G = Dus | C = Sak | A = Nictainer | K = Impraboard | E, L = Ball (botol, disimpan di AREA LUAR RAK)
 # Varian "1P=xxB" (B = Box) hanya mengubah isi per palet (sudah tercatat di Master_Produk.csv),
 # satuan pecahannya tetap mengikuti kode inti (umumnya Dus).
 # ==========================================================
@@ -23,7 +23,12 @@ KEMASAN = {
     "K": ("Impraboard", "Box / Pallet", True),
     "C": ("Sak", "Sac / Pallet", False),
     "A": ("Nictainer", "Box / Pallet", False),
+    # Botol: isi pcs per ball disimpan di kolom "Box / Pallet" Master_Produk.csv
+    "E": ("Ball", "Box / Pallet", False),
+    "L": ("Ball", "Box / Pallet", False),
 }
+# Kemasan yang barangnya TIDAK disimpan di racking A-G (tidak boleh muncul di pilihan inbound/outbound rak)
+KEMASAN_LUAR_RAK = {"E", "L"}
 KEMASAN_DEFAULT = ("Dus", "Box / Pallet", True)
 
 POLA_VARIAN_PALET = re.compile(r"\s+(\d+\s*P\s*=\s*\d+\s*[A-Z]+)\s*$", re.IGNORECASE)
@@ -55,6 +60,11 @@ def huruf_kemasan(part_number) -> str:
 
 def info_kemasan(part_number) -> tuple:
     return KEMASAN.get(huruf_kemasan(part_number), KEMASAN_DEFAULT)
+
+
+def is_luar_rak(part_number) -> bool:
+    """True untuk barang yang disimpan di area luar racking (saat ini: botol, kemasan Ball)."""
+    return huruf_kemasan(part_number) in KEMASAN_LUAR_RAK
 
 
 def get_satuan_kemasan(part_number) -> str:
@@ -105,7 +115,7 @@ def label_part(part_number, nama_barang: str = "") -> str:
 
 def badge_kemasan(part_number) -> str:
     sat = get_satuan_kemasan(part_number)
-    ikon = {"Dus": "📦", "Sak": "👝", "Nictainer": "🗃️", "Impraboard": "🟦"}.get(sat, "📦")
+    ikon = {"Dus": "📦", "Sak": "👝", "Nictainer": "🗃️", "Impraboard": "🟦", "Ball": "🍶"}.get(sat, "📦")
     var = varian_palet(part_number)
     return f"[{ikon} {sat.upper()}{' ' + var if var else ''}]"
 
@@ -156,6 +166,9 @@ def kategori_qc(part_number, nama_produk="", meta="") -> str:
     gab = f"{str(part_number or '').upper()} {str(nama_produk or '').upper()} {str(meta or '').upper()}"
     if "MOUNTEA" in gab and _re.search(r"2[.,]9|3[.,]1", gab):
         return "Cup Color"
+    # Botol ditangani PIC Preform
+    if is_luar_rak(part_number) or "BOTTLE" in gab or "BOTOL" in gab:
+        return "All Preform"
     if "PREFORM" in gab or "PFM" in gab:
         return "All Preform"
     if "PRINTING" in gab or "PRINT" in gab or "PRT" in gab:
