@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 import pandas as pd
 import streamlit as st
 import aturan_kemasan as _ak
+import aturan_ambil as _ambil
 from supabase import Client, create_client
 import wms_core as core
 from wms_core.db_store import hapus_draft_inbound, muat_draft_inbound
@@ -1228,6 +1229,8 @@ def scan_stok_approved_untuk_outbound(
             "Catatan": ", ".join(sorted(cat_set)),
             "Tgl_Sort": tgl_sort,
             "Source_Mode": source_mode,
+            # Posisi di lorong dari sisi ambil (kecil = lebih dekat) -> dasar blok produksi bersambung
+            "Posisi_Ambil": (pallets[0] if info_sisi["sisi"] == "DEPAN" else -pallets[-1]),
         })
 
     if not rows_out:
@@ -1281,87 +1284,30 @@ def alokasi_prioritas_pecahan_item(
 
     if unit_per_palet > 0:
         # ==========================================================
-        # HABISKAN PER LORONG (FIFO tingkat lorong)
-        # 1. Lorong siap ambil (terhalang paling sedikit) dulu.
-        # 2. Lorong yang memuat LOT TERTUA dulu (tanggal lot tertua di lorong tsb).
-        # 3. Di antara lorong yg sama-sama memuat lot tertua: yang PALING BANYAK memuat lot tertua tsb
-        #    (operator berpindah lorong sesedikit mungkin); bila sama, lorong yg bisa dikosongkan penuh.
-        # 4. Di dalam lorong: ambil semua item sejenis (lot tua -> muda) sebelum pindah lorong.
-        #    Hanya lorong terakhir yang diambil sebagian (pecahan dulu, lalu palet utuh, lalu bongkar 1 palet).
+        # HABISKAN PER BLOK PRODUKSI BERSAMBUNG (aturan_ambil.py, sama dengan rekomendasi RQC)
+        # Blok = lot berurutan shift 1-2-3 (boleh lintas hari) dalam 1 lorong. Bila urutan lot melompat,
+        # itu mass production berikutnya: jangan digali dulu, pindah ke lorong yang lot-nya tertua.
         # ==========================================================
         rem_units = max(0, (sisa_target_p * unit_per_palet) + sisa_target_d)
-
-        def _tgl(e):
-            return e["row"].get("Tgl_Sort")
-
-        lorong_map = {}
+        baris_ambil = [{
+            "uid": f'{e["row_uid"]}#{e["idx"]}',
+            "lokasi": core.clean_str(e["row"].get("Lokasi")),
+            "posisi": safe_int(e["row"].get("Posisi_Ambil"), 0),
+            "terhalang": safe_int(e["row"].get("Terhalang"), 0),
+            "lot": core.clean_str(e["row"].get("Lot Number")),
+            "tgl_sort": e["row"].get("Tgl_Sort"),
+            "palet": e["eff_p"],
+            "pecahan": e["eff_d"],
+        } for e in entries]
+        hasil_ambil = _ambil.alokasi_blok_produksi(baris_ambil, rem_units, unit_per_palet)
+        posisi_uid = {b_a["uid"]: b_a["posisi"] for b_a in baris_ambil}
         for ent in entries:
-            lorong_map.setdefault(core.clean_str(ent["row"].get("Lokasi")), []).append(ent)
-
-        info_lorong = []
-        for lok, ents in lorong_map.items():
-            ents.sort(key=lambda e: (_tgl(e), e["idx"]))
-            tgl_tertua = _tgl(ents[0])
-            units_lot_tertua = sum(
-                (e["eff_p"] * unit_per_palet) + e["eff_d"] for e in ents if _tgl(e) == tgl_tertua
-            )
-            units_total = sum((e["eff_p"] * unit_per_palet) + e["eff_d"] for e in ents)
-            info_lorong.append({
-                "lok": lok,
-                "ents": ents,
-                "terhalang": min(safe_int(e["row"].get("Terhalang"), 0) for e in ents),
-                "tgl_tertua": tgl_tertua,
-                "units_lot_tertua": units_lot_tertua,
-                "units_total": units_total,
-                "idx_min": min(e["idx"] for e in ents),
-            })
-
-        while rem_units > 0:
-            sisa_lorong = [x for x in info_lorong if x["units_total"] > 0 and not x.get("dipakai")]
-            if not sisa_lorong:
-                break
-            sisa_lorong.sort(key=lambda x: (
-                x["terhalang"],
-                x["tgl_tertua"],
-                -x["units_lot_tertua"],
-                0 if x["units_total"] <= rem_units else 1,
-                x["idx_min"],
-            ))
-            lor = sisa_lorong[0]
-            lor["dipakai"] = True
-            urutan_lorong = sum(1 for x in info_lorong if x.get("dipakai"))
-            for ent in lor["ents"]:
-                ent["urutan"] = (urutan_lorong, _tgl(ent), ent["idx"])
-
-            if rem_units >= lor["units_total"]:
-                # Ambil HABIS seluruh item sejenis di lorong ini
-                for ent in lor["ents"]:
-                    ent["auto_p"] = ent["eff_p"]
-                    ent["auto_d"] = ent["eff_d"]
-                rem_units -= lor["units_total"]
-                continue
-
-            # Lorong terakhir: ambil sebagian (pecahan dulu agar tidak membongkar palet utuh)
-            for ent in lor["ents"]:
-                if rem_units <= 0:
-                    break
-                if ent["eff_d"] > 0:
-                    take_d = min(ent["eff_d"], rem_units)
-                    ent["auto_d"] = take_d
-                    rem_units -= take_d
-            for ent in lor["ents"]:
-                if rem_units < unit_per_palet:
-                    break
-                if ent["eff_p"] > 0:
-                    take_p = min(ent["eff_p"], rem_units // unit_per_palet)
-                    ent["auto_p"] = take_p
-                    rem_units -= take_p * unit_per_palet
-            if rem_units > 0:
-                for ent in lor["ents"]:
-                    if ent["eff_p"] - ent["auto_p"] > 0:
-                        ent["auto_d"] += rem_units
-                        rem_units = 0
-                        break
+            uid_a = f'{ent["row_uid"]}#{ent["idx"]}'
+            h_a = hasil_ambil.get(uid_a)
+            if h_a:
+                ent["auto_p"] = h_a["ambil_p"]
+                ent["auto_d"] = h_a["ambil_d"]
+                ent["urutan"] = (h_a["urutan_blok"], posisi_uid.get(uid_a, 0), ent["idx"])
     else:
         rem_p = max(0, sisa_target_p)
         rem_d = max(0, sisa_target_d)
