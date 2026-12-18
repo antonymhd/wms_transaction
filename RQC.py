@@ -1183,6 +1183,151 @@ def clear_cache_jadwal():
         pass
 
 
+# ==========================================================
+# SAMPLING QC (TERMASUK QTY ORDER CUSTOMER)
+# ==========================================================
+# QC mengambil 1-3 dus/sak dari palet lot yang di-approve, sebelum muat. Sampel itu tetap bagian
+# dari order customer, jadi:
+#   1) stok slot rak berkurang N dus/sak,
+#   2) target tarikan RAK di jadwal customer berkurang N, dan sampel ditempel sebagai barang
+#      LUAR RAK `[OKE SORTIR: N sak | Lot: X]` -> LTOut2 mewajibkannya ikut dimuat & mencatatnya
+#      KELUAR saat truk berangkat (laporan & COA terhitung di hari muat, bukan hari sampling),
+#   3) log KOREKSI "RELOKASI SAMPLING QC" (bukan pengiriman) untuk jejak audit.
+def kirim_telegram_rqc(pesan_html: str):
+    """Notifikasi ke grup gudang bila Secrets [telegram] tersedia di aplikasi ini (diam bila tidak)."""
+    try:
+        import urllib.parse
+        import urllib.request
+        cfg = st.secrets.get("telegram")
+        if not cfg:
+            return
+        token = str(cfg.get("bot_token", "")).strip()
+        ids = cfg.get("chat_id", "")
+        ids = [str(x).strip() for x in ids] if isinstance(ids, (list, tuple)) else [x.strip() for x in str(ids).split(",")]
+        thread_id = str(cfg.get("message_thread_id", "")).strip()
+        for cid in [x for x in ids if x]:
+            data = {"chat_id": cid, "text": pesan_html, "parse_mode": "HTML"}
+            if thread_id.isdigit():
+                data["message_thread_id"] = thread_id
+            urllib.request.urlopen(
+                f"https://api.telegram.org/bot{token}/sendMessage",
+                data=urllib.parse.urlencode(data).encode(), timeout=8,
+            )
+    except Exception:
+        pass
+
+
+def slot_sampling_tersedia(df_rak: pd.DataFrame, pn: str, lot: str) -> list:
+    """Palet bebas (bukan campur) milik lot ini yang masih bisa diambil sampel, palet paling mudah dijangkau dulu."""
+    pn_c, lot_c = clean_str(pn).upper(), clean_str(lot)
+    if df_rak.empty:
+        return []
+    sub = df_rak[
+        (df_rak['Part Number'] == pn_c) & (df_rak['Lot Number'].apply(clean_str) == lot_c) &
+        (df_rak['Jadwal Kirim'] == "") & (df_rak['Target Penerima'] == "")
+    ]
+    isi_p, pcs_s = get_master_konversi(pn_c)
+    u_per_p = int(round(isi_p / pcs_s)) if isi_p > 0 and pcs_s > 0 else 0
+    if u_per_p <= 0:
+        return []
+    hasil = []
+    for _, r in sub.iterrows():
+        if parse_tag_campur_2_lot(r.get('Catatan', '')) or "+" in lot_c:
+            continue
+        du, dp, _ = parse_keterangan_stok(r.get('Keterangan', ''))
+        unit = du * u_per_p + dp
+        if unit < 2:
+            continue
+        kol, bar, plt = clean_str(r['Kolom']).upper(), safe_int(r['Baris']), safe_int(r['Pallet Ke'])
+        lorong = df_rak[(df_rak['Kolom'] == kol) & (df_rak['Baris'] == bar) & (df_rak['Part Number'] != "")]
+        akses = tentukan_sisi_ambil(list(zip(lorong['Pallet Ke'], lorong['Part Number'])), [plt])
+        hasil.append({"kol": kol, "bar": bar, "plt": plt, "unit": unit, "akses": akses["label"],
+                      "terhalang": int(akses["terhalang"])})
+    hasil.sort(key=lambda x: (x["terhalang"], x["kol"], x["bar"], x["plt"]))
+    return hasil
+
+
+def terapkan_sampling_qc(jk: str, pn: str, nm_produk: str, crow: dict, lot: str, slot: dict,
+                         n_unit: int, pic_stamp: str, no_bppb: str = ""):
+    """Return (snapshot_rak, snapshot_jadwal) untuk tombol UNDO RQC."""
+    pn_c = clean_str(pn).upper()
+    lot_c = clean_str(lot)
+    sat = get_satuan_kemasan(pn_c)
+    isi_p, pcs_s = get_master_konversi(pn_c)
+    u_per_p = int(round(isi_p / pcs_s)) if isi_p > 0 and pcs_s > 0 else 0
+    n_unit = safe_int(n_unit, 0)
+    if u_per_p <= 0 or n_unit <= 0:
+        raise ValueError("Konversi kemasan item ini belum lengkap di Master_Produk.")
+
+    # --- 1) Jadwal customer: cek dulu target rak masih cukup (dibaca langsung dari DB) ---
+    j_id = crow.get("id")
+    res_j = supabase.table(TBL_JADWAL_PENGIRIMAN).select("*").eq("id", j_id).limit(1).execute()
+    if not res_j.data:
+        raise ValueError("Jadwal customer tidak ditemukan.")
+    rj = res_j.data[0]
+    tgt_u = safe_int(rj.get("qty_pallet"), 0) * u_per_p + safe_int(rj.get("qty_pecahan"), 0)
+    real_u = safe_int(rj.get("realisasi_pallet"), 0) * u_per_p + safe_int(rj.get("realisasi_pecahan"), 0)
+    if tgt_u - real_u < n_unit:
+        raise ValueError(f"Sisa target rak customer ini tinggal {max(0, tgt_u - real_u)} {sat}, lebih kecil dari sampel.")
+
+    # --- 2) Rak: kurangi N dus/sak pada palet terpilih ---
+    kol, bar, plt = slot["kol"], safe_int(slot["bar"]), safe_int(slot["plt"])
+    recs = load_kolom_from_supabase(kol)
+    ver = st.session_state['kolom_versions'].get(kol)
+    backup = copy.deepcopy(recs)
+    target = None
+    for d in recs:
+        if (safe_int(d.get('Baris')) == bar and safe_int(d.get('Pallet Ke')) == plt
+                and clean_str(d.get('Part Number')).upper() == pn_c and clean_str(d.get('Lot Number')) == lot_c
+                and not clean_str(d.get('Jadwal Kirim')) and not clean_str(d.get('Target Penerima'))):
+            target = d
+            break
+    if target is None:
+        raise ValueError(f"Palet {kol}-{bar} ke-{plt} lot {lot_c} sudah berubah. Refresh lalu ulangi.")
+    du, dp, de = parse_keterangan_stok(target.get('Keterangan', ''))
+    sisa_u = du * u_per_p + dp - n_unit
+    if sisa_u < 1:
+        raise ValueError("Palet ini terlalu sedikit isinya. Pilih palet lain.")
+    bagian = [f"Pecahan: {sisa_u} {sat}"]
+    if de > 0:
+        bagian.append(f"Eceran: {de} pcs")
+    target['Keterangan'] = " | ".join(bagian)
+    save_kolom_to_supabase(kol, recs, expected_version=ver)
+
+    # --- 3) Jadwal: target rak -N, sampel jadi barang luar rak wajib muat ---
+    sisa_tgt = tgt_u - n_unit
+    new_p, new_d = divmod(sisa_tgt, u_per_p)
+    waktu = get_waktu_jkt().strftime("%d-%m %H:%M")
+    ket_sampel = f"Sampel QC {n_unit} {sat.lower()} lot {lot_c} rak {kol}-{bar} ({pic_stamp}, {waktu})"
+    if clean_str(no_bppb):
+        ket_sampel += f" BPPB {clean_str(no_bppb)}"
+    tag = f"[OKE SORTIR: {n_unit} {sat.lower()} | Lot: {lot_c}]"
+    cat_baru = f"{clean_str(rj.get('catatan'))} | {ket_sampel} | {tag}".strip(" |")
+    update_jadwal_pengiriman_fields(j_id, {
+        "qty_pallet": new_p,
+        "qty_pecahan": new_d,
+        "qty_pcs": new_p * isi_p + new_d * pcs_s,
+        "catatan": cat_baru,
+    })
+
+    # --- 4) Log audit (KOREKSI, tidak terbaca sebagai pengiriman) + notifikasi gudang ---
+    cust = clean_str(crow.get("Target Penerima"))
+    catat_log_mutasi(
+        "RELOKASI SAMPLING QC (RAK -> LUAR RAK)", kol, bar, nm_produk, pn_c, lot_c, 0, n_unit, 0,
+        keterangan=f"Sampling QC {n_unit} {sat} untuk {cust} ({jk}) | Palet ke-{plt}",
+        tujuan_kategori=f"OKE SORTIR: SAMPEL QC {cust} ({jk})",
+        detail_sistem=ket_sampel, total_pcs=n_unit * pcs_s, operator_name=pic_stamp,
+    )
+    kirim_telegram_rqc(
+        f"🧪 <b>SAMPLING QC</b>\n"
+        f"{nm_produk} (<code>{pn_c}</code>)\n"
+        f"Lot <code>{lot_c}</code> • Rak <b>{kol}-{bar}</b> palet ke-{plt}: <b>{n_unit} {sat}</b>\n"
+        f"Untuk: <b>{cust}</b> ({jk}) — ikut dimuat, termasuk qty order\n"
+        f"PIC: {pic_stamp}" + (f"\nBPPB: {clean_str(no_bppb)}" if clean_str(no_bppb) else "")
+    )
+    return {kol: backup}, [copy.deepcopy(crow)]
+
+
 def terapkan_aksi_venn_lot(
     jk: str,
     pn: str,
@@ -1794,7 +1939,7 @@ if st.session_state['rqc_slide'] == 1:
                 sortir_tags = extract_oke_sortir_tags(r['Catatan'])
                 sortir_html = ""
                 if sortir_tags:
-                    sortir_html = f"<br><span class='rqc-sortir-tag'>📦 Luar Rak (PPIC): {' • '.join(sortir_tags)}</span>"
+                    sortir_html = f"<br><span class='rqc-sortir-tag'>📦 Luar Rak / Sampel QC (wajib muat): {' • '.join(sortir_tags)}</span>"
                 lot_info = f" • Lot: <code>{r['Approved_Lots']}</code>" if r['Approved_Lots'] != "-" else ""
                 cust_lines_html.append(
                     f"<div class='rqc-cust-row {row_cls}'>"
@@ -1865,7 +2010,7 @@ else:
             skip_lots_txt = ", ".join(sorted(cov_c["skipped_lot_names"])) if cov_c["skipped_lot_names"] else ""
 
             sortir_tags = extract_oke_sortir_tags(crow.get("Catatan"))
-            sortir_badge = f"<br><span class='rqc-sortir-tag'>📦 Luar Rak (PPIC): {' • '.join(sortir_tags)}</span>" if sortir_tags else ""
+            sortir_badge = f"<br><span class='rqc-sortir-tag'>📦 Luar Rak / Sampel QC (wajib muat): {' • '.join(sortir_tags)}</span>" if sortir_tags else ""
             skip_line = f"<br>Skip Lot: <code>{skip_lots_txt}</code>" if skip_lots_txt else ""
 
             cust_cards_html.append(
@@ -1989,6 +2134,77 @@ else:
                         st.rerun()
                     except Exception as e_rs:
                         st.error(f"❌ Gagal mereset: {e_rs}")
+
+    # ----------------------------------------------------------
+    # 🧪 SAMPLING QC (TERMASUK QTY ORDER CUSTOMER)
+    # ----------------------------------------------------------
+    cust_ada_approve = [tp for tp in all_customer_names if cust_cov_map[tp]["approved_lot_names"]]
+    if cust_ada_approve:
+        with st.expander(f"🧪 Ambil Sampel QC ({sat_item.lower()} utuh, termasuk qty order customer)", expanded=False):
+            st.caption(
+                f"Sampel dari lot yang sudah di-approve. Stok palet berkurang, target muat rak customer berkurang, "
+                f"dan sampel menjadi barang **wajib muat** di LTOut2 sehingga tetap terhitung di laporan & COA."
+            )
+            ks = f"{sel_jk}_{sel_pn}"
+            c_s1, c_s2 = st.columns(2)
+            with c_s1:
+                cust_s = st.selectbox("Customer:", cust_ada_approve, key=f"smp_cust_{ks}")
+            lot_opsi = [
+                lt for lt in cust_cov_map[cust_s]["approved_lot_names"]
+                if lt in lot_pool_map and not lot_pool_map[lt]["Is Campur"]
+            ]
+            with c_s2:
+                lot_s = st.selectbox("Lot (sudah di-approve):", lot_opsi or ["-"], key=f"smp_lot_{ks}_{cust_s}")
+            slot_opsi = slot_sampling_tersedia(df_rak_all, sel_pn, lot_s) if lot_opsi else []
+            if not slot_opsi:
+                st.info("Tidak ada palet lot ini yang bisa diambil sampel (palet campur / isi terlalu sedikit).")
+            else:
+                lbl_slot = {
+                    f"{s['kol']}-{s['bar']} palet ke-{s['plt']}: {s['unit']} {sat_item} • {s['akses']}": s
+                    for s in slot_opsi
+                }
+                c_s3, c_s4 = st.columns([3, 1])
+                with c_s3:
+                    pilih_slot = st.selectbox("Palet yang diambil sampelnya:", list(lbl_slot), key=f"smp_slot_{ks}_{lot_s}")
+                slot_s = lbl_slot[pilih_slot]
+                with c_s4:
+                    n_s = st.number_input(f"Jumlah ({sat_item})", min_value=1, max_value=max(1, slot_s["unit"] - 1),
+                                          value=1, step=1, key=f"smp_n_{ks}_{pilih_slot}")
+                bppb_s = st.text_input("No. BPPB (opsional):", key=f"smp_bppb_{ks}")
+                tanda_s = f"{ks}|{cust_s}|{lot_s}|{pilih_slot}|{n_s}"
+                kunci_s = st.session_state.get("_smp_kunci")
+                terkunci_s = bool(kunci_s and kunci_s[0] == tanda_s and (datetime.now().timestamp() - kunci_s[1]) < 90)
+                if terkunci_s:
+                    st.info("⏳ Sampel yang sama baru saja dicatat. Tombol dikunci 90 detik untuk mencegah dobel input.")
+                yakin_s = st.checkbox(
+                    f"Sampel {n_s} {sat_item.lower()} lot {lot_s} sudah saya ambil dari rak {slot_s['kol']}-{slot_s['bar']}",
+                    key=f"smp_yakin_{ks}",
+                )
+                if st.button("🧪 CATAT SAMPEL", type="primary", use_container_width=True,
+                             disabled=not yakin_s or terkunci_s, key=f"btn_smp_{ks}"):
+                    st.session_state["_smp_kunci"] = (tanda_s, datetime.now().timestamp())
+                    with st.spinner("Mencatat sampel..."):
+                        try:
+                            snap_r, snap_j = terapkan_sampling_qc(
+                                jk=sel_jk, pn=sel_pn, nm_produk=nm_item, crow=cust_row_by_name[cust_s],
+                                lot=lot_s, slot=slot_s, n_unit=n_s, pic_stamp=pic_audit_stamp, no_bppb=bppb_s,
+                            )
+                            clear_rqc_caches()
+                            st.session_state.update({
+                                'undo_rak_dict': snap_r,
+                                'undo_jadwal_rows': snap_j,
+                                'action_msg': (
+                                    f"**SAMPEL QC** • {nm_item} (`{sel_pn}`)  \n"
+                                    f"🧪 {n_s} {sat_item.lower()} lot {lot_s} dari rak {slot_s['kol']}-{slot_s['bar']} "
+                                    f"(palet ke-{slot_s['plt']})  \n"
+                                    f"🏢 Untuk: **{cust_s}** • 📅 Jadwal {sel_jk} • wajib ikut dimuat di LTOut2"
+                                ),
+                                'action_status': 'DONE',
+                            })
+                            st.rerun()
+                        except Exception as e_s:
+                            st.session_state.pop("_smp_kunci", None)
+                            st.error(f"❌ Gagal mencatat sampel: {e_s}")
 
     # ----------------------------------------------------------
     # 🛟 LOT CADANGAN (1 LOT PER ITEM PER JADWAL)
