@@ -795,14 +795,15 @@ def catat_log_outbound_supabase(
 
 def muat_df_jadwal_pengiriman() -> pd.DataFrame:
     try:
+        # 1000 baris TERBARU (bukan tertua), lalu diurutkan kembali naik per id
         res = (
             supabase.table(TBL_JADWAL_PENGIRIMAN)
             .select("*")
-            .order("id", desc=False)
+            .order("id", desc=True)
             .limit(1000)
             .execute()
         )
-        rows = res.data or []
+        rows = list(reversed(res.data or []))
         if not rows:
             return pd.DataFrame()
         df_j = pd.DataFrame(rows)
