@@ -40,6 +40,38 @@ for k_st, v_st in DEFAULT_SESSION_STATE.items():
     if k_st not in st.session_state:
         st.session_state[k_st] = copy.deepcopy(v_st)
 
+# ----------------------------------------------------------
+# PENGUKUR LATENSI: jumlah & lama panggilan database per proses (ditampilkan untuk Admin QC)
+# ----------------------------------------------------------
+import time as _time
+try:
+    import httpx as _httpx
+    if not getattr(_httpx.Client.send, "_rqc_ukur", False):
+        _send_asli = _httpx.Client.send
+
+        def _send_terukur(self, *a, **k):
+            t_a = _time.perf_counter()
+            try:
+                return _send_asli(self, *a, **k)
+            finally:
+                try:
+                    lat = st.session_state.get("_lat_now")
+                    if lat is not None:
+                        lat["n"] += 1
+                        lat["db"] += _time.perf_counter() - t_a
+                        lat["akhir"] = _time.perf_counter()
+                except Exception:
+                    pass
+
+        _send_terukur._rqc_ukur = True
+        _httpx.Client.send = _send_terukur
+except Exception:
+    pass
+if st.session_state.get("_lat_now"):
+    st.session_state["_lat_prev"] = st.session_state["_lat_now"]
+_t_proses = _time.perf_counter()
+st.session_state["_lat_now"] = {"mulai": _t_proses, "akhir": _t_proses, "n": 0, "db": 0.0}
+
 
 def inject_mobile_css():
     """Menyesuaikan tata letak agar ringkas, terbaca jelas, dan nyaman untuk satu jempol di layar Android."""
@@ -674,14 +706,15 @@ def load_all_rak_ag() -> pd.DataFrame:
 @st.cache_data(ttl=60)
 def load_jadwal_aktif() -> pd.DataFrame:
     try:
+        # 1000 baris TERBARU (jadwal lama yang sudah selesai tidak perlu); diurutkan kembali naik per id
         res = (
             supabase.table(TBL_JADWAL_PENGIRIMAN)
             .select("*")
-            .order("id", desc=False)
+            .order("id", desc=True)
             .limit(1000)
             .execute()
         )
-        rows = res.data or []
+        rows = list(reversed(res.data or []))
         if not rows:
             return pd.DataFrame()
         df_j = pd.DataFrame(rows)
@@ -1098,6 +1131,101 @@ def hitung_kekurangan_total_item(target_pcs_list: list, approved_lots_list: list
     return max(0, tot_target - tot_approved)
 
 
+def sinkronkan_approval_rak_banyak_lot(
+    jk: str,
+    pn: str,
+    lot_list: list,
+    all_jadwal_df: pd.DataFrame,
+    snapshot_kolom_acc: dict = None
+) -> dict:
+    """
+    Versi borongan sinkronkan_approval_rak_untuk_lot: label 'Approval QC' banyak lot diperbarui dengan
+    1 kali baca stok rak item ini + 1 kali tulis per kelompok label (bukan 2 panggilan per lot).
+    """
+    if snapshot_kolom_acc is None:
+        snapshot_kolom_acc = {}
+    pn_clean = clean_str(pn).upper()
+    lot_set = {clean_str(x) for x in lot_list if clean_str(x)}
+    if not lot_set:
+        return snapshot_kolom_acc
+
+    label_lot = {}
+    for lot_clean in lot_set:
+        tags = []
+        if not all_jadwal_df.empty:
+            sub_j = all_jadwal_df[all_jadwal_df['Part Number'] == pn_clean]
+            for _, jr in sub_j.iterrows():
+                for ent in parse_json_list(jr.get('approved_lots')):
+                    if clean_str(ent.get('lot_number')) == lot_clean:
+                        tags.append(
+                            f"{clean_str(jr.get('Jadwal Kirim'))}:{clean_str(jr.get('Target Penerima'))} "
+                            f"[{clean_str(ent.get('pic')) or 'PIC QC'}]"
+                        )
+                        break
+        label_lot[lot_clean] = ("RELEASED QC | " + ", ".join(dict.fromkeys(tags))) if tags else ""
+
+    res = (
+        supabase.table(TBL_STOK_RAK)
+        .select("id,kolom,lot_number,approval_qc,jadwal_kirim,target_penerima")
+        .eq("part_number", pn_clean)
+        .in_("kolom", KOLOM_RACKING_AG)
+        .limit(5000)
+        .execute()
+    )
+    per_label = {}
+    snap_list = snapshot_kolom_acc.setdefault("__label__", [])
+    sudah_snap = {x["id"] for x in snap_list}
+    for r in (res.data or []):
+        lot_r = clean_str(r.get("lot_number")) or "-"
+        if lot_r not in lot_set:
+            continue
+        if clean_str(r.get("jadwal_kirim")) or clean_str(r.get("target_penerima")):
+            continue
+        lbl_baru = label_lot[lot_r]
+        if clean_str(r.get("approval_qc")) == lbl_baru:
+            continue
+        per_label.setdefault(lbl_baru, []).append(r["id"])
+        if r["id"] not in sudah_snap:
+            snap_list.append({"id": r["id"], "approval_qc": clean_str(r.get("approval_qc"))})
+            sudah_snap.add(r["id"])
+
+    for lbl_baru, ids in per_label.items():
+        for i in range(0, len(ids), 200):
+            supabase.table(TBL_STOK_RAK).update({"approval_qc": lbl_baru}).in_("id", ids[i:i + 200]).execute()
+    return snapshot_kolom_acc
+
+
+def segarkan_baris_jadwal(customer_rows: list) -> list:
+    """
+    Membaca ulang approved_lots / skipped_lots / status langsung dari database sebelum diubah,
+    agar approval dua orang dalam selang cache (60 dtk) tidak saling menimpa.
+    """
+    ids = [r.get("id") for r in customer_rows if r.get("id") is not None]
+    if not ids:
+        return customer_rows
+    try:
+        res = (
+            supabase.table(TBL_JADWAL_PENGIRIMAN)
+            .select("id,approved_lots,skipped_lots,status")
+            .in_("id", ids)
+            .execute()
+        )
+        segar = {r["id"]: r for r in (res.data or [])}
+    except Exception:
+        return customer_rows
+    hasil = []
+    for r in customer_rows:
+        r2 = copy.deepcopy(r)
+        f = segar.get(r.get("id"))
+        if f:
+            r2["approved_lots"] = parse_json_list(f.get("approved_lots"))
+            r2["skipped_lots"] = parse_json_list(f.get("skipped_lots"))
+            if clean_str(f.get("status")):
+                r2["Status"] = clean_str(f.get("status"))
+        hasil.append(r2)
+    return hasil
+
+
 def sinkronkan_approval_rak_untuk_lot(
     jk: str,
     pn: str,
@@ -1348,6 +1476,7 @@ def terapkan_aksi_venn_lot(
     target_set = set(target_customers)
     now_str = get_waktu_jkt().strftime("%Y-%m-%d %H:%M:%S")
 
+    customer_rows = segarkan_baris_jadwal(customer_rows)
     snap_jadwal_sebelum = [copy.deepcopy(r) for r in customer_rows]
     df_jadwal_sim = df_jadwal_semua.copy()
 
@@ -1519,6 +1648,7 @@ def terapkan_approve_semua_lot(
     Return (snap_rak, snap_jadwal, jumlah_lot_baru).
     """
     now_str = get_waktu_jkt().strftime("%Y-%m-%d %H:%M:%S")
+    customer_rows = segarkan_baris_jadwal(customer_rows)
     snap_jadwal_sebelum = [copy.deepcopy(r) for r in customer_rows]
     df_jadwal_sim = df_jadwal_semua.copy()
     lot_tersentuh = set()
@@ -1557,8 +1687,7 @@ def terapkan_approve_semua_lot(
             df_jadwal_sim.at[idx_s, 'Status'] = cov["status_live"]
 
     snap_rak = {}
-    for ln in sorted(lot_tersentuh):
-        snap_rak = sinkronkan_approval_rak_untuk_lot(jk, pn, ln, df_jadwal_sim, snap_rak)
+    snap_rak = sinkronkan_approval_rak_banyak_lot(jk, pn, sorted(lot_tersentuh), df_jadwal_sim, snap_rak)
 
     if lot_tersentuh:
         cust_joined = ", ".join(clean_str(r.get("Target Penerima")) for r in customer_rows)
@@ -1585,6 +1714,7 @@ def terapkan_reset_semua_lot(
     lot_pool_map: dict,
 ):
     """Mengembalikan SEMUA lot item ini (approve & skip) ke status netral untuk semua customer jadwal ini."""
+    customer_rows = segarkan_baris_jadwal(customer_rows)
     snap_jadwal_sebelum = [copy.deepcopy(r) for r in customer_rows]
     df_jadwal_sim = df_jadwal_semua.copy()
     lot_tersentuh = set()
@@ -1607,8 +1737,7 @@ def terapkan_reset_semua_lot(
             df_jadwal_sim.at[idx_s, 'Status'] = cov["status_live"]
 
     snap_rak = {}
-    for ln in sorted(x for x in lot_tersentuh if x):
-        snap_rak = sinkronkan_approval_rak_untuk_lot(jk, pn, ln, df_jadwal_sim, snap_rak)
+    snap_rak = sinkronkan_approval_rak_banyak_lot(jk, pn, sorted(x for x in lot_tersentuh if x), df_jadwal_sim, snap_rak)
 
     if lot_tersentuh:
         cust_joined = ", ".join(clean_str(r.get("Target Penerima")) for r in customer_rows)
@@ -1685,6 +1814,14 @@ st.markdown(
     unsafe_allow_html=True,
 )
 st.caption(f"Operator aktif: **{active_role_info['label']}**")
+if active_role_key == "admin_qc" and st.session_state.get("_lat_prev"):
+    _lp = st.session_state["_lat_prev"]
+    _tot = max(_lp["akhir"] - _lp["mulai"], _lp["db"])
+    st.caption(
+        f"⏱️ Proses sebelumnya: **{_tot:.1f} dtk** · {_lp['n']} panggilan database "
+        f"({_lp['db']:.1f} dtk, rata-rata {(_lp['db'] / _lp['n'] if _lp['n'] else 0) * 1000:.0f} ms) · "
+        f"hitungan di aplikasi ±{max(0.0, _tot - _lp['db']):.1f} dtk"
+    )
 
 top_b1, top_b2 = st.columns(2)
 with top_b1:
