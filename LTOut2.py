@@ -2438,7 +2438,7 @@ elif st.session_state.slide == 2:
         with st.container(border=True):
             st.markdown(
                 "<div style='font-size:16px;font-weight:bold;color:#0284C7;margin-bottom:4px;'>"
-                "📦 WAJIB MUAT BARANG LUAR RAK (AREA BOTOL / TREATMENT / SORTIR)"
+                "📦 WAJIB MUAT BARANG LUAR RAK (SAMPEL QC / AREA BOTOL / TREATMENT / SORTIR)"
                 "</div>",
                 unsafe_allow_html=True,
             )
