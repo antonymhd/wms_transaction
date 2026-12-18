@@ -5,12 +5,16 @@ Membandingkan hasil produksi yang diserahkan ke gudang dengan delivery pada hari
 Logika ada di produksi_delivery.py; kamus pencocokan memakai tabel Supabase `alias_produk_csd`
 (sama dengan fitur Tempel Jadwal CSD di rx_2d).
 
-Secrets (Streamlit Cloud > App settings > Secrets), sama seperti rx_2d:
-    ppic_password = "..."          # atau wms_password
-    [supabase]
+Cukup Master_Produk.csv: TANPA Secrets/TOML pun app ini jalan (data produksi & delivery ditempel dari luar).
+Kamus pencocokan disimpan di file repo `kamus_produksi_delivery.csv` (unduh dari app, lalu push ke repo).
+
+Opsional (bila nanti diisi di Secrets, fitur ini aktif otomatis):
+    ppic_password = "..."          # layar login
+    [supabase]                     # kamus bersama rx_2d (tabel alias_produk_csd) + delivery dari log WMS
     url = "..."
     key = "..."
 """
+import os
 import hmac
 import re
 from datetime import datetime, timedelta, timezone
@@ -28,13 +32,29 @@ TBL_LOG_MUTASI = "log_mutasi_rak"
 TBL_ALIAS_CSD = "alias_produk_csd"
 
 
+FILE_KAMUS = "kamus_produksi_delivery.csv"
+
+
+def _secret(*kunci):
+    """Baca Secrets tanpa error bila TOML tidak ada."""
+    try:
+        v = st.secrets
+        for k in kunci:
+            v = v[k]
+        return v
+    except Exception:
+        return None
+
+
 @st.cache_resource
 def init_supabase():
-    if "supabase" in st.secrets:
-        url, key = st.secrets["supabase"]["url"], st.secrets["supabase"]["key"]
-    else:
-        url, key = st.secrets["SUPABASE_URL"], st.secrets["SUPABASE_KEY"]
-    return create_client(str(url).strip().rstrip("/"), str(key).strip())
+    url, key = _secret("supabase", "url"), _secret("supabase", "key")
+    if not url or not key:
+        return None
+    try:
+        return create_client(str(url).strip().rstrip("/"), str(key).strip())
+    except Exception:
+        return None
 
 
 supabase = init_supabase()
@@ -90,8 +110,7 @@ def get_satuan_kemasan(pn):
 
 
 @st.cache_data(ttl=300)
-def load_alias_csd():
-    """{kunci: part_number}; None bila tabel belum dibuat."""
+def _kamus_db():
     try:
         res = supabase.table(TBL_ALIAS_CSD).select("kunci,part_number").limit(5000).execute()
         return {clean_str(r.get("kunci")): clean_str(r.get("part_number")).upper() for r in (res.data or [])}
@@ -99,8 +118,33 @@ def load_alias_csd():
         return None
 
 
+def _kamus_file():
+    if not os.path.exists(FILE_KAMUS):
+        return {}
+    try:
+        df_k = pd.read_csv(FILE_KAMUS, sep=";", dtype=str).fillna("")
+        return {clean_str(r["kunci"]): clean_str(r["part_number"]).upper() for _, r in df_k.iterrows() if clean_str(r["kunci"])}
+    except Exception:
+        return {}
+
+
+def load_alias_csd():
+    """{kunci: part_number}. Sumber: Supabase (bila Secrets ada) atau file repo, ditambah pilihan sesi ini."""
+    dasar = (_kamus_db() if supabase is not None else None)
+    if dasar is None:
+        dasar = _kamus_file()
+    return {**dasar, **st.session_state.setdefault("pvd_kamus_sesi", {})}
+
+
+load_alias_csd.clear = lambda: _kamus_db.clear()
+
+
 def simpan_alias_csd(pasangan: dict, contoh: dict):
     if not pasangan:
+        return
+    st.session_state.setdefault("pvd_kamus_sesi", {}).update(pasangan)
+    st.session_state.setdefault("pvd_kamus_contoh", {}).update(contoh)
+    if supabase is None:
         return
     try:
         supabase.table(TBL_ALIAS_CSD).upsert(
@@ -140,7 +184,11 @@ def render_produksi_vs_delivery():
     c1, c2 = st.columns([1, 2])
     with c1:
         tgl = st.date_input("Hari produksi:", value=get_waktu_jkt().date() - timedelta(days=1), format="DD/MM/YYYY", key="pvd_tgl")
-        sumber = st.radio("Sumber delivery:", ["Tempel jadwal CSD", "Log WMS (otomatis)"], key="pvd_sumber")
+        sumber = st.radio(
+            "Sumber delivery:",
+            ["Tempel jadwal CSD", "Log WMS (otomatis)"] if supabase is not None else ["Tempel jadwal CSD"],
+            key="pvd_sumber",
+        )
         kolom_qty = 1
         if sumber == "Tempel jadwal CSD":
             kolom_qty = 1 if st.radio("Kolom Quantity CSD:", ["Quantity 1", "Quantity 2"], horizontal=True, key="pvd_qty") == "Quantity 1" else 2
@@ -187,9 +235,6 @@ def render_produksi_vs_delivery():
         return
 
     kamus = load_alias_csd()
-    if kamus is None:
-        st.caption("ℹ️ Tabel kamus `alias_produk_csd` belum dibuat (setup_kamus_csd.sql), pilihan belum diingat.")
-        kamus = {}
     for b in baris:
         if b["_pn_pasti"]:
             b["Produk WMS"], b["Status"] = tampil(b["_pn_pasti"]) or b["_pn_pasti"], "✅ Dari WMS"
@@ -229,7 +274,20 @@ def render_produksi_vs_delivery():
             if k and kamus.get(k) != pn_dari(r.get("Produk WMS")):
                 baru[k], contoh[k] = pn_dari(r.get("Produk WMS")), clean_str(r.get("Teks"))
         simpan_alias_csd(baru, contoh)
-        st.success(f"✅ {len(baru)} pilihan disimpan ke kamus.")
+        if supabase is not None:
+            st.success(f"✅ {len(baru)} pilihan disimpan ke kamus bersama (Supabase).")
+        else:
+            st.success(f"✅ {len(baru)} pilihan diingat selama app terbuka. Unduh kamus di bawah lalu push ke repo agar permanen.")
+    if supabase is None:
+        semua_kamus = load_alias_csd()
+        df_kms = pd.DataFrame(
+            [{"kunci": k, "part_number": v, "teks_contoh": st.session_state.get("pvd_kamus_contoh", {}).get(k, "")}
+             for k, v in sorted(semua_kamus.items())]
+        )
+        st.download_button(
+            f"⬇️ Unduh {FILE_KAMUS} ({len(df_kms)} pasangan) untuk di-push ke repo",
+            df_kms.to_csv(index=False, sep=";").encode("utf-8"), file_name=FILE_KAMUS, mime="text/csv", key="pvd_unduh_kamus",
+        )
 
     hasil = pvd.rekap(
         [{"sumber": r["Sumber"], "pn": pn_dari(r.get("Produk WMS")), "pcs": safe_int(r.get("Pcs"), 0)} for _, r in df_ed.iterrows()],
@@ -276,17 +334,12 @@ def render_produksi_vs_delivery():
 # HALAMAN
 # ==========================================================
 st.title("⚖️ Produksi vs Delivery")
-if not st.session_state.get("pvd_login"):
+_pwd_set = str(_secret("ppic_password") or _secret("wms_password") or "").strip()
+if _pwd_set and not st.session_state.get("pvd_login"):
     with st.form("pvd_form_login"):
         pwd = st.text_input("Password PPIC", type="password")
         if st.form_submit_button("Masuk", type="primary"):
-            try:
-                benar = str(st.secrets.get("ppic_password", "") or st.secrets.get("wms_password", "")).strip()
-            except Exception:
-                benar = ""
-            if not benar:
-                st.error("❌ Password belum diatur di Secrets (ppic_password).")
-            elif hmac.compare_digest(str(pwd or "").strip(), benar):
+            if hmac.compare_digest(str(pwd or "").strip(), _pwd_set):
                 st.session_state["pvd_login"] = True
                 st.rerun()
             else:
