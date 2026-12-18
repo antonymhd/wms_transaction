@@ -1579,7 +1579,7 @@ def rapikan_label_qc_rak_pasca_batal_jadwal(pairs_unik: list, fresh_unlock_map: 
     res_j_now = (
         supabase.table(TBL_JADWAL_PENGIRIMAN)
         .select("*")
-        .order("id", desc=False)
+        .order("id", desc=True)
         .limit(1000)
         .execute()
     )
