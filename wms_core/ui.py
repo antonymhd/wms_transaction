@@ -1257,6 +1257,11 @@ def render_alur_inbound_terpadu(
                             qty_butuh=total_slot_butuh,
                         )
                         in_is_sac = _ak.is_satuan_sak(part_aktif)
+                        for loc_lw, alasan_lw in (df_kandidat.attrs.get("lanjutan_dilewati") or []):
+                            st.info(
+                                f"ℹ️ Rak **{loc_lw}** berisi shift sebelumnya item ini, tetapi tidak direkomendasikan: {alasan_lw}. "
+                                f"Bila fisik masih muat, pakai *Rak Aktual Lain / Input Susulan*."
+                            )
 
                         if df_kandidat.empty:
                             semua_item_siap = False
