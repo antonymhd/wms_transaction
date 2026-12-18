@@ -469,6 +469,7 @@ def render_pemilihan_produk(df_master: pd.DataFrame, allow_back_to_slide1: bool 
         if not df_aktif.empty and "Part Number" in df_aktif.columns:
             df_aktif = df_aktif[
                 ~df_aktif["Part Number"].astype(str).str.strip().str.upper().str.startswith("MJS")
+                & ~df_aktif["Part Number"].apply(_ak.is_luar_rak)
             ].copy()
     else:
         df_aktif = get_df_master_terfilter(df_master)
