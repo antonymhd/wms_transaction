@@ -1312,6 +1312,8 @@ def kandidat_pn_csd(produk: str, ml: str, gr: str, master_list: list) -> list:
             skor -= 1  # CSD tanpa kode -> utamakan varian standar
         if " 1p=" in f" {nm}":
             skor -= 0.5
+        if _ak.huruf_kemasan(pn) == "L":
+            skor += 0.6  # botol pengemasan otomatis (dipakai); akhiran E = manual, tidak dipakai lagi
         if pakai_sak and pn.endswith("C"):
             skor += 1
         if pakai_box and pn.endswith("D"):
