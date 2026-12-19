@@ -189,6 +189,20 @@ RQC_ROLE_DEFINITIONS = {
         "categories": ["Cup Natural", "Cup Color", "Cup Printing", "All Preform"],
         "badge": "🛡️ Semua Kategori",
     },
+    # QC lapangan: melihat semua kategori (Approval, Laporan & COA). Opsional: hanya muncul di login
+    # bila PIN-nya sudah ditambahkan di [rqc_pins] (qc_delivery / qc_outgoing).
+    "qc_delivery": {
+        "label": "QC Delivery",
+        "categories": ["Cup Natural", "Cup Color", "Cup Printing", "All Preform"],
+        "badge": "🚚 Semua Kategori",
+        "opsional": True,
+    },
+    "qc_outgoing": {
+        "label": "QC Outgoing Production",
+        "categories": ["Cup Natural", "Cup Color", "Cup Printing", "All Preform"],
+        "badge": "🏭 Semua Kategori",
+        "opsional": True,
+    },
 }
 
 
@@ -228,6 +242,8 @@ def get_rqc_roles_config() -> dict:
     for role_key, meta in RQC_ROLE_DEFINITIONS.items():
         raw_pin = sec_pins.get(role_key, None)
         pin_str = "" if raw_pin is None else str(raw_pin).strip()
+        if meta.get("opsional") and not pin_str:
+            continue  # peran opsional belum diberi PIN -> tidak ditampilkan di login
         if len(pin_str) != 4 or not pin_str.isdigit():
             invalid_keys.append(role_key)
         else:
