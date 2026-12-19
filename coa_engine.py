@@ -12,6 +12,10 @@ Prinsip kerja:
   3. Sel yang berisi RUMUS tidak pernah ditimpa (mis. sisi kanan `=+F9`, Expired `=+M11+8*30`,
      TOTAL `=SUM(...)`), sehingga logika master QC tetap berjalan.
   4. Sheet lain dihapus; hasilnya 1 sheet identik dengan master + isian.
+  5. 1 COA = 1 halaman. 1 tanggal produksi -> hanya salinan kiri yang dicetak (A4 tegak);
+     2 tanggal produksi -> kiri & kanan berdampingan (A4 mendatar), 1 Certificate No.
+  6. Master dibuka hanya sheet yang dipakai (master_satu_sheet), jauh lebih cepat daripada
+     membuka seluruh file (puluhan sheet).
 """
 
 from __future__ import annotations
@@ -355,6 +359,67 @@ def _muat_wb(xlsx_bytes: bytes):
         return openpyxl.load_workbook(io.BytesIO(xlsx_bytes))
 
 
+def master_satu_sheet(xlsx_bytes: bytes, sheet_name: str) -> bytes:
+    """
+    Salinan file master yang hanya "mendaftarkan" 1 sheet di workbook.xml. Isi sheet, gambar, stempel,
+    dan gaya tidak diubah sama sekali; sheet lain hanya tidak dibuka. Membuka 1 sheet ±0,1 dtk,
+    dibanding membuka master utuh (puluhan sheet) ±5-9 dtk.
+    """
+    from xml.sax.saxutils import unescape
+    zin = zipfile.ZipFile(io.BytesIO(xlsx_bytes))
+    wb_xml = zin.read("xl/workbook.xml").decode("utf8")
+    m = re.search(r"<sheets>(.*?)</sheets>", wb_xml, re.S)
+    if not m:
+        raise ValueError("Struktur workbook tidak dikenali.")
+    sheets = re.findall(r"<sheet\b[^>]*/>", m.group(1))
+    idx = None
+    for i, el in enumerate(sheets):
+        nm = re.search(r'\bname="([^"]*)"', el)
+        if nm and unescape(nm.group(1), {"&quot;": '"', "&apos;": "'"}) == sheet_name:
+            idx = i
+            break
+    if idx is None:
+        raise ValueError(f"Sheet '{sheet_name}' tidak ada di file master.")
+    target = re.sub(r'\sstate="[^"]*"', "", sheets[idx])
+    wb_xml = wb_xml[:m.start(1)] + target + wb_xml[m.end(1):]
+
+    def _nama(mm):
+        el = mm.group(0)
+        loc = re.search(r'localSheetId="(\d+)"', el)
+        if loc and int(loc.group(1)) == idx:
+            return el.replace(loc.group(0), 'localSheetId="0"')  # print area / judul cetak sheet ini
+        return ""  # nama milik sheet lain atau nama global tidak dipakai COA
+    wb_xml = re.sub(r"<definedName\b[^>]*>.*?</definedName>", _nama, wb_xml, flags=re.S)
+    wb_xml = re.sub(r"<definedName\b[^>]*/>", "", wb_xml)
+    wb_xml = re.sub(r"<definedNames>\s*</definedNames>", "", wb_xml)
+    wb_xml = re.sub(r'\b(firstSheet|activeTab)="\d+"', r'\1="0"', wb_xml)
+
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zout:
+        for it in zin.infolist():
+            if it.filename == "xl/calcChain.xml":
+                continue
+            data = zin.read(it.filename)
+            if it.filename == "xl/workbook.xml":
+                data = wb_xml.encode("utf8")
+            elif it.filename == "xl/_rels/workbook.xml.rels":
+                data = re.sub(rb"<Relationship\b[^>]*calcChain[^>]*/>", b"", data)
+            elif it.filename == "[Content_Types].xml":
+                data = re.sub(rb"<Override\b[^>]*calcChain[^>]*/>", b"", data)
+            zout.writestr(it, data)
+    return out.getvalue()
+
+
+def _bytes_satu_sheet(xlsx_bytes: bytes, sheet_name: str) -> bytes:
+    """master_satu_sheet dengan cadangan: bila gagal, pakai file utuh (lebih lambat tetapi tetap jalan)."""
+    try:
+        return master_satu_sheet(xlsx_bytes, sheet_name)
+    except ValueError:
+        raise
+    except Exception:
+        return xlsx_bytes
+
+
 def daftar_sheet_coa(xlsx_bytes: bytes) -> list:
     """[{'sheet', 'didukung', 'alasan', 'customer_master'}] untuk semua sheet COA di file master."""
     wb = _muat_wb(xlsx_bytes)
@@ -671,9 +736,10 @@ def baca_isian_sheet(xlsx_bytes: bytes, sheet_name: str) -> dict:
     """
     Untuk form COA adaptif: isian mana yang ADA di sheet ini + nilai bawaan master.
     Return {"tersedia": [kunci ISIAN_EDIT yang ada barisnya], "nilai": {kunci: teks ('' bila kosong)},
-            "rumus": [kunci yang selnya berisi rumus Excel (terisi otomatis, tidak ditimpa)]}.
+            "rumus": [kunci yang selnya berisi rumus Excel (terisi otomatis, tidak ditimpa)],
+            "salinan": 2 bila formulir punya salinan kiri & kanan (2 tanggal produksi per halaman), selain itu 1}.
     """
-    wb = _muat_wb(xlsx_bytes)
+    wb = _muat_wb(_bytes_satu_sheet(xlsx_bytes, sheet_name))
     ws = wb[sheet_name]
     peta = deteksi_peta_sheet(ws)
     tersedia, nilai, rumus = [], {}, []
@@ -684,12 +750,12 @@ def baca_isian_sheet(xlsx_bytes: bytes, sheet_name: str) -> dict:
             if _is_formula(v):
                 rumus.append(k)
             nilai[k] = "" if v is None or _is_formula(v) else re.sub(r"\s+", " ", str(v)).strip()
-    return {"tersedia": tersedia, "nilai": nilai, "rumus": rumus}
+    return {"tersedia": tersedia, "nilai": nilai, "rumus": rumus, "salinan": 2 if peta["offset"] else 1}
 
 
 def baca_isian_master(xlsx_bytes: bytes, sheet_name: str) -> dict:
     """Nilai yang sudah tertulis di master (mis. nama customer resmi) untuk dijadikan default isian."""
-    wb = _muat_wb(xlsx_bytes)
+    wb = _muat_wb(_bytes_satu_sheet(xlsx_bytes, sheet_name))
     ws = wb[sheet_name]
     peta = deteksi_peta_sheet(ws)
     out = {}
@@ -760,14 +826,60 @@ def _atur_lot_banyak_baris(ws, row: int, col: int, teks: str) -> bool:
     return False
 
 
+def _atur_cetak_1_halaman(ws, offset_kanan, dua_sisi: bool) -> None:
+    """
+    1 COA = 1 halaman. Skala cetak tetap di master (73-85%) membuat baris footer meluber ke halaman 2
+    yang kosong; diganti "muat 1 halaman". Bila hanya 1 tanggal produksi, area cetak = salinan kiri saja
+    dan kertas dibuat tegak (portrait) agar COA tampil penuh 1 halaman.
+    """
+    from openpyxl.worksheet.properties import PageSetupProperties
+    from openpyxl.utils import get_column_letter
+    from openpyxl.utils.cell import range_boundaries
+    try:
+        if ws.sheet_properties.pageSetUpPr is None:
+            ws.sheet_properties.pageSetUpPr = PageSetupProperties(fitToPage=True)
+        else:
+            ws.sheet_properties.pageSetUpPr.fitToPage = True
+        ws.page_setup.fitToWidth = 1
+        ws.page_setup.fitToHeight = 1
+        ws.page_setup.scale = None
+    except Exception:
+        pass
+    try:
+        ws.print_options.horizontalCentered = True
+    except Exception:
+        pass
+    if dua_sisi or not offset_kanan:
+        return
+    try:
+        pa = ws.print_area
+        if isinstance(pa, (list, tuple)):
+            pa = pa[0] if pa else None
+        if pa:
+            rng = str(pa).split("!")[-1].replace("$", "")
+            c1, r1, c2, r2 = range_boundaries(rng)
+        else:
+            c1, r1, c2, r2 = ws.min_column, ws.min_row, ws.max_column, ws.max_row
+        c2_kiri = min(c2, c1 + int(offset_kanan) - 1)
+        ws.print_area = f"{get_column_letter(c1)}{r1}:{get_column_letter(c2_kiri)}{r2}"
+        ws.page_setup.orientation = "portrait"
+    except Exception:
+        pass
+
+
 def buat_coa(xlsx_bytes: bytes, sheet_name: str, data: dict) -> tuple:
     """
     data = {
       'certificate_no': str, 'customer': str, 'delivery_date': date, 'production_date': date|None,
-      'note': str, 'tabel_shift': output susun_tabel_shift()[0]
+      'note': str, 'tabel_shift': output susun_tabel_shift()[0],
+      (opsional) isian ISIAN_EDIT lain, mis. 'composition',
+      (opsional) 'kanan': {'production_date', 'tabel_shift', isian per-COA...}  -> tanggal produksi ke-2
+                 dicetak di salinan kanan halaman yang sama (Certificate No. sama).
     }
+    Tanpa 'kanan': hanya salinan kiri yang dicetak (1 halaman tegak).
     Return (bytes_xlsx_hasil, laporan_list).
     """
+    xlsx_bytes = _bytes_satu_sheet(xlsx_bytes, sheet_name)
     wb = _muat_wb(xlsx_bytes)
     if sheet_name not in wb.sheetnames:
         raise ValueError(f"Sheet '{sheet_name}' tidak ada di file master.")
@@ -778,77 +890,90 @@ def buat_coa(xlsx_bytes: bytes, sheet_name: str, data: dict) -> tuple:
 
     laporan = []
     _pulihkan_transparansi_gambar(ws, _media_warna_transparan(xlsx_bytes, sheet_name))
-    offsets = [0] + ([peta["offset"]] if peta["offset"] else [])
+    kanan = data.get("kanan") or None
+    if kanan and not peta["offset"]:
+        raise ValueError(f"Sheet '{sheet_name}' hanya punya 1 salinan COA; 2 tanggal produksi harus dibuat terpisah.")
+    off_kanan = peta["offset"] or 0
+    dua_sisi = bool(kanan)
+    # Isian bersama (customer, tanggal kirim, nomor, note, dll.) ditulis ke salinan yang dicetak
+    offsets_bersama = [0, off_kanan] if dua_sisi else [0]
+    # Isian per sisi (tanggal produksi, tabel lot, isian per-COA): kiri = data, kanan = data['kanan']
+    sisi = [(0, data)] + ([(off_kanan, kanan)] if dua_sisi else [])
 
     # Format tanggal mengikuti master bila ada; delivery memakai format production bila master kosong
     fmt_prod = None
     if "production_date" in peta["fields"]:
         f0 = ws[peta["fields"]["production_date"]].number_format
         fmt_prod = f0 if f0 and f0 != "General" else None
+    fmt_tgl = fmt_prod or FORMAT_TANGGAL_DEFAULT
 
-    nilai_field = {
-        "certificate_no": (data.get("certificate_no") or "", None),
-        "customer": (data.get("customer") or "", None),
-        "delivery_date": (data.get("delivery_date"), fmt_prod or FORMAT_TANGGAL_DEFAULT),
-        "production_date": (data.get("production_date"), fmt_prod or FORMAT_TANGGAL_DEFAULT),
-        # Diisi hanya bila QC memberi nilai; kosong = nilai master dipertahankan
-        "product_code": (data.get("product_code") or "", None),
-        "product_number": (_angka_bila_digit(data.get("product_number")), None),
-    }
-    # Isian adaptif lain: hanya ditulis bila QC memberi nilai (kosong = nilai master dipertahankan)
-    for k_ed, _, _ in ISIAN_EDIT:
-        if k_ed not in nilai_field:
-            nilai_field[k_ed] = (data.get(k_ed) or "", None)
+    def _nilai_isian(src, nama):
+        if nama in ("delivery_date", "production_date"):
+            v = src.get(nama)
+            return v.date() if isinstance(v, datetime) else v
+        if nama == "product_number":
+            return _angka_bila_digit(src.get(nama))
+        return src.get(nama) or ""
+
+    kunci_per_sisi = {"production_date"} | {k for k, _, cak in ISIAN_EDIT if cak == "coa"}
+    kunci_bersama = ["certificate_no", "customer", "delivery_date", "product_code", "product_number"] + [
+        k for k, _, cak in ISIAN_EDIT if cak != "coa" and k not in ("product_code", "product_number")
+    ]
     for nama, coord in peta["fields"].items():
-        nilai, fmt = nilai_field.get(nama, (None, None))
-        if nilai in (None, ""):
-            continue
-        if isinstance(nilai, datetime):
-            nilai = nilai.date()
         base = ws[coord]
-        for off in offsets:
-            _isi(ws, base.row, base.column + off, nilai, laporan, nama, fmt,
-                 shrink=nama in ("delivery_date", "production_date"))
+        fmt = fmt_tgl if nama in ("delivery_date", "production_date") else None
+        shrink = nama in ("delivery_date", "production_date")
+        if nama in kunci_per_sisi or (nama == "composition" and kanan and "composition" in kanan):
+            for off, src in sisi:
+                nilai = _nilai_isian(src, nama)
+                if nilai in (None, "") and off and nama not in ("production_date", "composition"):
+                    nilai = _nilai_isian(data, nama)  # isian per-COA kanan kosong = sama dengan kiri
+                if nilai in (None, ""):
+                    continue
+                cell = _top_left(ws, base.row, base.column + off)
+                if off and _is_formula(cell.value):
+                    # Salinan kanan sering berupa rumus "=+F12" (menyalin kiri); untuk isian per tanggal
+                    # produksi nilainya bisa berbeda, jadi ditulis langsung.
+                    cell.value = None
+                _isi(ws, base.row, base.column + off, nilai, laporan, nama, fmt, shrink=shrink)
+        elif nama in kunci_bersama:
+            nilai = _nilai_isian(data, nama)
+            if nilai in (None, ""):
+                continue
+            for off in offsets_bersama:
+                _isi(ws, base.row, base.column + off, nilai, laporan, nama, fmt, shrink=shrink)
 
     if data.get("note") and peta["note"]:
         nb = ws[peta["note"]]
-        for off in offsets:
+        for off in offsets_bersama:
             _isi(ws, nb.row, nb.column + off, data["note"], laporan, "note")
 
     tab = peta["tabel"]
-    tabel_shift = data.get("tabel_shift") or {}
-    total = 0
-    baris_dipertinggi = False
-    for sh in SHIFT_ROMAWI:
-        isi_sh = tabel_shift.get(sh) or {"lots": [], "qty": 0}
-        r = tab["rows"][sh]
-        lot_txt = ", ".join(isi_sh["lots"]) if isi_sh["lots"] else ""
-        qty = int(isi_sh["qty"] or 0)
-        total += qty
-        for off in offsets:
-            _isi(ws, r, tab["lot_col"] + off, lot_txt if lot_txt else None, laporan, f"lot {sh}", shrink=True)
-            _isi(ws, r, tab["qty_col"] + off, qty if qty > 0 else None, laporan, f"qty {sh}", fmt="#,##0")
-            if lot_txt and _atur_lot_banyak_baris(ws, r, tab["lot_col"] + off, lot_txt):
-                baris_dipertinggi = True
-    if baris_dipertinggi:
-        # Baris lot dipertinggi -> kunci cetak tetap 1 lembar (diskalakan sedikit bila perlu)
-        try:
-            from openpyxl.worksheet.properties import PageSetupProperties
-            if ws.sheet_properties.pageSetUpPr is None:
-                ws.sheet_properties.pageSetUpPr = PageSetupProperties(fitToPage=True)
-            else:
-                ws.sheet_properties.pageSetUpPr.fitToPage = True
-            ws.page_setup.fitToWidth = 1
-            ws.page_setup.fitToHeight = 1
-        except Exception:
-            pass
-    if tab["total_row"]:
-        for off in offsets:
+    for off, src in sisi:
+        tabel_shift = src.get("tabel_shift") or {}
+        total = 0
+        for sh in SHIFT_ROMAWI:
+            isi_sh = tabel_shift.get(sh) or {"lots": [], "qty": 0}
+            r = tab["rows"][sh]
+            lot_txt = ", ".join(isi_sh["lots"]) if isi_sh["lots"] else ""
+            qty = int(isi_sh["qty"] or 0)
+            total += qty
+            for kol, nilai, nm, fmt in ((tab["lot_col"], lot_txt or None, f"lot {sh}", None),
+                                        (tab["qty_col"], qty if qty > 0 else None, f"qty {sh}", "#,##0")):
+                cell = _top_left(ws, r, kol + off)
+                if off and _is_formula(cell.value):
+                    cell.value = None  # rumus salinan kanan (menyalin kiri) diganti data tanggal produksi ke-2
+                _isi(ws, r, kol + off, nilai, laporan, nm, fmt=fmt, shrink=(fmt is None))
+            if lot_txt:
+                _atur_lot_banyak_baris(ws, r, tab["lot_col"] + off, lot_txt)
+        if tab["total_row"]:
             c = _top_left(ws, tab["total_row"], tab["total_col"] + off)
-            if not _is_formula(c.value):
+            if not _is_formula(c.value) or (off and "SUM" not in str(c.value).upper()):
                 c.value = total
                 if c.number_format in (None, "General"):
                     c.number_format = "#,##0"
+
+    _atur_cetak_1_halaman(ws, off_kanan, dua_sisi)
 
     # Hanya sisakan sheet terpilih
     for nm in list(wb.sheetnames):
