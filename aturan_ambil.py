@@ -46,7 +46,9 @@ def bersambung(lot_depan, lot_belakang) -> bool:
     if str(lot_depan or "").strip() == str(lot_belakang or "").strip():
         return True
     a, b = urutan_produksi(lot_depan), urutan_produksi(lot_belakang)
-    return a is not None and b is not None and 0 <= b - a <= 1
+    # Dua arah: diambil dari depan urutannya maju (FIFO), dari belakang urutannya mundur (LIFO);
+    # keduanya tetap satu periode produksi selama selisihnya maksimal 1 shift.
+    return a is not None and b is not None and abs(b - a) <= 1
 
 
 def alokasi_blok_produksi(baris: list, target_unit: int, unit_per_palet: int) -> dict:
@@ -79,6 +81,8 @@ def alokasi_blok_produksi(baris: list, target_unit: int, unit_per_palet: int) ->
             if daftar and bersambung(daftar[-1]["rows"][-1]["lot"], r.get("lot")):
                 daftar[-1]["rows"].append(r)
                 daftar[-1]["unit"] += unit
+                # Umur blok = lot tertua di dalamnya (blok yang diambil dari belakang urutannya mundur).
+                daftar[-1]["awal"] = min(daftar[-1]["awal"], _kunci_urut(r.get("lot"), r.get("tgl_sort")))
             else:
                 daftar.append({
                     "lokasi": lok, "rows": [r], "unit": unit,
