@@ -66,7 +66,8 @@ st.caption("Semua COA yang dibuat di menu **📄 Laporan & COA** tercatat di sin
 with st.expander("ℹ️ Cara membaca status & nomor COA", expanded=False):
     st.markdown(
         "- **Nomor certificate** otomatis: `MJS/QC/YY/MM/urut` — urut kembali ke **001** setiap ganti bulan.\n"
-        "- **1 lembar COA = 1 nomor.** Bila 1 lembar memuat 2 tanggal produksi (kiri & kanan), nomornya tetap 1.\n"
+        "- **1 tanggal produksi = 1 COA = 1 nomor.** Bila 2 COA dicetak berdampingan dalam 1 lembar (kiri & kanan), "
+        "masing-masing tetap punya nomor sendiri.\n"
         "- **AKTIF** = COA yang berlaku.\n"
         "- **Cetak ulang** dengan isian yang sama memakai **nomor yang sama** (kolom *Jumlah Cetak* bertambah).\n"
         "- **BATAL** = COA lama yang isiannya direvisi; kolom *Diganti Oleh* menunjukkan nomor penggantinya. "
