@@ -159,7 +159,8 @@ def simpan_peta_sheet(part_number: str, customer: str, file_master: str, sheet_n
 # 1c. DATABASE COA & NOMOR CERTIFICATE OTOMATIS (MJS/QC/YY/MM/NNN)
 # ==========================================================
 # Aturan nomor:
-#   - 1 lembar COA = 1 nomor. Urut per bulan pembuatan, kembali ke 001 setiap ganti bulan.
+#   - 1 tanggal produksi = 1 COA = 1 nomor (2 COA bisa dicetak kiri-kanan dalam 1 lembar, nomor masing-masing).
+#     Urut per bulan pembuatan, kembali ke 001 setiap ganti bulan.
 #   - Cetak ulang dengan isian yang SAMA -> nomor yang sama (tidak menghabiskan nomor).
 #   - Isian DIUBAH untuk pengiriman yang sama -> nomor baru; nomor lama berstatus BATAL (tidak dipakai lagi).
 @st.cache_data(ttl=300, show_spinner=False)
@@ -1224,8 +1225,9 @@ if rows_for_coa:
                         if n_coa > 1:
                             if salinan == 2:
                                 st.info(
-                                    f"📑 Pengiriman ini berisi lot dari **{n_coa} tanggal produksi** → **{n_lembar} lembar COA**. "
-                                    "Tiap lembar memuat 2 tanggal produksi berdampingan (kiri & kanan) dengan 1 Certificate No."
+                                    f"📑 Pengiriman ini berisi lot dari **{n_coa} tanggal produksi** → **{n_coa} COA** "
+                                    f"(masing-masing punya Certificate No.), dicetak dalam **{n_lembar} lembar**: "
+                                    "2 COA berdampingan kiri & kanan per lembar."
                                 )
                             else:
                                 st.info(f"📑 Pengiriman ini berisi lot dari **{n_coa} tanggal produksi** → **{n_lembar} lembar COA** terpisah.")
@@ -1253,9 +1255,7 @@ if rows_for_coa:
                                     tgl_prod_g = st.date_input("Tentukan Production Date untuk lot ini:", value=tgl_kirim_val, key=f"coa_prod_manual_{ks}_{i_g}")
                                 c_g1, c_g2 = st.columns([1, 2])
                                 with c_g1:
-                                    if sisi_g == "kanan":
-                                        st.caption("Certificate No. sama dengan tanggal di sebelah kiri (1 lembar).")
-                                    elif riwayat_ok:
+                                    if riwayat_ok:
                                         st.caption("🔢 Certificate No. **otomatis** (MJS/QC/YY/MM/urut), diberikan saat tombol ditekan.")
                                     else:
                                         cert_g = st.text_input(
@@ -1326,7 +1326,7 @@ if rows_for_coa:
                                         "di tabel, berdasarkan catatan manual delivery."
                                     )
                             rencana_coa.append({"tgl": tgl_prod_g, "cert": clean_str(cert_g), "tabel": tabel_g, "total": total_g,
-                                                "hal": hal_g, "sisi": sisi_g,
+                                                "hal": hal_g, "sisi": sisi_g, "idx": i_g,
                                                 "isian_coa": {k: clean_str(v) for k, v in isian_coa_nilai.items() if clean_str(v)}})
 
                         total_semua = sum(x["total"] for x in rencana_coa)
@@ -1343,12 +1343,12 @@ if rows_for_coa:
                                 )
                                 if coa_sudah_ada:
                                     st.caption("📌 Pengiriman ini sudah punya COA: " + " · ".join(
-                                        f"**{r['certificate_no']}** (lembar {r.get('halaman_ke') or 1}, oleh {r.get('dibuat_oleh') or '-'})"
+                                        f"**{r['certificate_no']}** (COA ke-{r.get('halaman_ke') or 1}, oleh {r.get('dibuat_oleh') or '-'})"
                                         for r in coa_sudah_ada))
 
                         st.caption("Isian di atas baru diproses saat tombol ditekan, jadi mengetik tidak membuat halaman memuat ulang.")
                         btn_kirim = st.form_submit_button(
-                            f"🧾 Buat {n_lembar} Lembar COA Resmi (PDF)" if n_lembar > 1 else "🧾 Buat COA Resmi (PDF)",
+                            f"🧾 Buat {n_coa} COA Resmi (PDF, {n_lembar} lembar)" if n_coa > 1 else "🧾 Buat COA Resmi (PDF)",
                             type="primary", use_container_width=True,
                         )
 
@@ -1356,10 +1356,10 @@ if rows_for_coa:
                     lembar_coa = []
                     for rc in rencana_coa:
                         if rc["sisi"] == "kiri":
-                            lembar_coa.append({"hal": rc["hal"], "cert": rc["cert"], "isi": [rc]})
+                            lembar_coa.append({"hal": rc["hal"], "isi": [rc]})
                         else:
                             lembar_coa[-1]["isi"].append(rc)
-                    certs = [x["cert"] for x in lembar_coa]
+                    certs = [x["cert"] for x in rencana_coa]
                     cert_kosong = (not riwayat_ok) and any(not c for c in certs)
                     cert_dobel = (not riwayat_ok) and len(set(c for c in certs if c)) < len([c for c in certs if c])
                     btn_buat = False
@@ -1367,7 +1367,7 @@ if rows_for_coa:
                         if riwayat_ok and not clean_str(nama_pembuat):
                             st.error("❌ Isi **Nama pembuat COA** terlebih dahulu (untuk pendataan, tidak tercetak di COA).")
                         elif cert_kosong:
-                            st.error("❌ Isi **Certificate No.** di setiap lembar COA terlebih dahulu.")
+                            st.error("❌ Isi **Certificate No.** di setiap COA terlebih dahulu.")
                         elif total_semua != total_kirim:
                             st.error(
                                 f"❌ Total di tabel COA {total_semua:,} pcs belum sama dengan total terkirim {total_kirim:,} pcs. "
@@ -1376,7 +1376,7 @@ if rows_for_coa:
                         elif any(v["qty"] > 0 and not v["lots"] for rc in rencana_coa for v in rc["tabel"].values()):
                             st.error("❌ Ada baris shift berisi qty tetapi Production Lot kosong.")
                         elif cert_dobel:
-                            st.error("❌ Certificate No. tidak boleh sama antar lembar COA.")
+                            st.error("❌ Certificate No. tidak boleh sama antar COA.")
                         else:
                             btn_buat = True
 
@@ -1400,81 +1400,96 @@ if rows_for_coa:
                         except Exception:
                             aktif_lama = []
                         cert_terpakai = set()
-                        with st.spinner(f"Membuat {n_lembar} lembar COA..."):
+                        komp_bersama = clean_str(isian_kirim_nilai.get("composition")) or clean_str(nilai_master.get("composition"))
+
+                        def _data_sisi(rc_s, lb_s):
+                            """Isian 1 COA (1 tanggal produksi)."""
+                            d = {"production_date": rc_s["tgl"], "tabel_shift": rc_s["tabel"], **rc_s.get("isian_coa", {})}
+                            if any(x.get("isian_coa", {}).get("composition") for x in lb_s["isi"]):
+                                # Resin beda per tanggal produksi: kiri & kanan ditulis masing-masing
+                                d["composition"] = rc_s.get("isian_coa", {}).get("composition") or komp_bersama
+                            return d
+
+                        def _nomor_coa(rc_s, d_sisi):
+                            """Return (nomor, jenis, rekaman_lama_cetak_ulang, nomor_baru?) untuk 1 COA."""
+                            if not riwayat_ok:
+                                return rc_s["cert"], "manual", None, False
+                            sidik = sidik_coa({"kirim": ks, "file": sheet_pilih["file"], "sheet": sheet_pilih["sheet"],
+                                               "bersama": data_bersama, "coa": d_sisi})
+                            ada = cari_coa_sidik(sidik)
+                            if ada:
+                                return ada["certificate_no"], "cetak_ulang", ada, False
+                            lama = [r for r in aktif_lama if int(r.get("halaman_ke") or 1) == rc_s["idx"]]
+                            lots_s = [l for sh in ce.SHIFT_ROMAWI for l in rc_s["tabel"].get(sh, {}).get("lots", [])]
+                            nomor = daftarkan_coa_baru({
+                                "dibuat_oleh": clean_str(nama_pembuat),
+                                "login_role": clean_str(st.session_state.get("rqc_role_label")),
+                                "customer": cust_coa, "customer_cetak": clean_str(cust_cetak),
+                                "part_number": pn_coa, "nama_produk": clean_str(coa_header_info.get("Produk")),
+                                "delivery_date": tgl_kirim_val.isoformat(),
+                                "production_dates": rc_s["tgl"].strftime("%d-%m-%Y") if rc_s["tgl"] else "",
+                                "lot": ", ".join(lots_s), "qty_pcs": int(rc_s["total"]),
+                                "file_master": sheet_pilih["file"], "sheet_name": sheet_pilih["sheet"],
+                                "kunci_kirim": ks, "halaman_ke": rc_s["idx"], "sidik": sidik,
+                                "data_json": {
+                                    **{k: (v.isoformat() if isinstance(v, (date, datetime)) else v) for k, v in data_bersama.items()},
+                                    **{k: (v.isoformat() if isinstance(v, (date, datetime)) else v)
+                                       for k, v in d_sisi.items() if k != "tabel_shift"},
+                                    "tabel": rc_s["tabel"],
+                                },
+                            })
+                            for r in lama:
+                                batalkan_coa(r["certificate_no"], "Revisi: isian COA diubah", nomor)
+                            return nomor, ("revisi" if lama else "baru"), None, True
+
+                        with st.spinner(f"Membuat {n_coa} COA ({n_lembar} lembar)..."):
                             for lb in lembar_coa:
-                                kiri = lb["isi"][0]
-                                data_coa = {**data_bersama, "production_date": kiri["tgl"], "tabel_shift": kiri["tabel"], **kiri.get("isian_coa", {})}
-                                if len(lb["isi"]) > 1:
-                                    kn = lb["isi"][1]
-                                    data_coa["kanan"] = {"production_date": kn["tgl"], "tabel_shift": kn["tabel"], **kn.get("isian_coa", {})}
-                                    komp_kiri = kiri.get("isian_coa", {}).get("composition")
-                                    komp_kanan = kn.get("isian_coa", {}).get("composition")
-                                    if komp_kiri or komp_kanan:
-                                        # Resin beda per tanggal produksi: kiri & kanan ditulis masing-masing
-                                        komp_bersama = clean_str(isian_kirim_nilai.get("composition")) or clean_str(nilai_master.get("composition"))
-                                        data_coa["composition"] = komp_kiri or komp_bersama
-                                        data_coa["kanan"]["composition"] = komp_kanan or komp_bersama
-                                tgl_lembar = [x["tgl"] for x in lb["isi"]]
-                                lots_lembar = [l for x in lb["isi"] for sh in ce.SHIFT_ROMAWI for l in x["tabel"].get(sh, {}).get("lots", [])]
-                                qty_lembar = sum(x["total"] for x in lb["isi"])
-                                jenis, cert, id_baru = "manual", lb["cert"], False
+                                nomor_baru = []
                                 try:
-                                    if riwayat_ok:
-                                        sidik = sidik_coa({"kirim": ks, "file": sheet_pilih["file"], "sheet": sheet_pilih["sheet"], "data": data_coa})
-                                        ada = cari_coa_sidik(sidik)
-                                        if ada:
-                                            cert, jenis = ada["certificate_no"], "cetak_ulang"
-                                        else:
-                                            lama = [r for r in aktif_lama if int(r.get("halaman_ke") or 1) == lb["hal"]]
-                                            cert = daftarkan_coa_baru({
-                                                "dibuat_oleh": clean_str(nama_pembuat),
-                                                "login_role": clean_str(st.session_state.get("rqc_role_label")),
-                                                "customer": cust_coa, "customer_cetak": clean_str(cust_cetak),
-                                                "part_number": pn_coa, "nama_produk": clean_str(coa_header_info.get("Produk")),
-                                                "delivery_date": tgl_kirim_val.isoformat(),
-                                                "production_dates": ", ".join(t.strftime("%d-%m-%Y") for t in tgl_lembar if t),
-                                                "lot": ", ".join(lots_lembar), "qty_pcs": int(qty_lembar),
-                                                "file_master": sheet_pilih["file"], "sheet_name": sheet_pilih["sheet"],
-                                                "kunci_kirim": ks, "halaman_ke": lb["hal"], "sidik": sidik,
-                                                "data_json": {k: (v.isoformat() if isinstance(v, (date, datetime)) else v)
-                                                              for k, v in data_coa.items() if k not in ("kanan", "tabel_shift")}
-                                                             | {"tabel": [x["tabel"] for x in lb["isi"]]},
-                                            })
-                                            id_baru = True
-                                            jenis = "revisi" if lama else "baru"
-                                            for r in lama:
-                                                batalkan_coa(r["certificate_no"], "Revisi: isian COA diubah", cert)
-                                    data_coa["certificate_no"] = cert
+                                    sisi_data, info_nomor = [], []
+                                    for rc_s in lb["isi"]:
+                                        d_sisi = _data_sisi(rc_s, lb)
+                                        nomor, jenis, ada, baru = _nomor_coa(rc_s, d_sisi)
+                                        if baru:
+                                            nomor_baru.append(nomor)
+                                        d_sisi["certificate_no"] = nomor
+                                        sisi_data.append(d_sisi)
+                                        info_nomor.append((nomor, jenis, ada, rc_s["tgl"]))
+                                    data_coa = {**data_bersama, **sisi_data[0]}
+                                    if len(sisi_data) > 1:
+                                        data_coa["kanan"] = sisi_data[1]
                                     xlsx_bytes, lap_coa = ce.buat_coa(master_bytes_gen, sheet_pilih["sheet"], data_coa)
                                     # Render ke PDF (LibreOffice): ringan (~100 KB), tidak bisa diubah, rumus sudah terhitung
                                     hasil_bytes = ce.ke_pdf(xlsx_bytes)
-                                    if jenis == "cetak_ulang":
-                                        try:
-                                            tandai_cetak_ulang(ada["id"], ada.get("jumlah_cetak"))
-                                        except Exception:
-                                            pass
-                                    cert_terpakai.add(cert)
-                                    fn_cert = re.sub(r'[^A-Za-z0-9_-]+', '_', cert).strip('_')
+                                    for nomor, jenis, ada, _t in info_nomor:
+                                        cert_terpakai.add(nomor)
+                                        if jenis == "cetak_ulang":
+                                            try:
+                                                tandai_cetak_ulang(ada["id"], ada.get("jumlah_cetak"))
+                                            except Exception:
+                                                pass
+                                    fn_cert = "_".join(re.sub(r'[^A-Za-z0-9_-]+', '_', n).strip('_') for n, *_ in info_nomor)
+                                    jenis_lembar = [j for _n, j, *_ in info_nomor]
                                     hasil_list.append({
                                         "bytes": hasil_bytes,
-                                        "nama": f"COA_{fn_cert}_{fn_cust}_prod" + "_".join(t.strftime('%Y%m%d') for t in tgl_lembar if t) + ".pdf",
-                                        "label": f"{cert} — produksi " + " & ".join(t.strftime('%d-%m-%Y') for t in tgl_lembar if t),
-                                        "jenis": jenis,
+                                        "nama": f"COA_{fn_cert}_{fn_cust}.pdf",
+                                        "label": " & ".join(f"{n} (prod {t.strftime('%d-%m-%Y') if t else '-'})" for n, _j, _a, t in info_nomor),
+                                        "jenis": jenis_lembar[0] if len(set(jenis_lembar)) == 1 else "campur",
                                         "catatan": [x for x in lap_coa if "berisi rumus" not in x and "disalin utuh" not in x],
                                     })
                                 except Exception as e_coa:
                                     st.error(f"❌ Gagal membuat COA lembar {lb['hal']}: {e_coa}")
-                                    if id_baru:
+                                    for nomor in nomor_baru:
                                         try:
-                                            batalkan_coa(cert, "Gagal dibuat (PDF tidak jadi)")
+                                            batalkan_coa(nomor, "Gagal dibuat (PDF tidak jadi)")
                                         except Exception:
                                             pass
                         if riwayat_ok and hasil_list and len(hasil_list) == len(lembar_coa):
-                            # Lembar lama yang tidak ada lagi (mis. jumlah tanggal produksi berubah) ikut dibatalkan
+                            # COA lama yang tidak ada lagi (mis. jumlah tanggal produksi berkurang) ikut dibatalkan
                             for r in aktif_lama:
-                                if r["certificate_no"] not in cert_terpakai and int(r.get("halaman_ke") or 1) > len(lembar_coa):
+                                if r["certificate_no"] not in cert_terpakai and int(r.get("halaman_ke") or 1) > n_coa:
                                     try:
-                                        batalkan_coa(r["certificate_no"], "Revisi: jumlah lembar COA berubah")
+                                        batalkan_coa(r["certificate_no"], "Revisi: jumlah COA berubah")
                                     except Exception:
                                         pass
                         if hasil_list:
@@ -1487,11 +1502,12 @@ if rows_for_coa:
 
                     hasil_list = st.session_state.get(key_hasil)
                     if hasil_list:
-                        st.success(f"✅ {len(hasil_list)} lembar COA resmi (PDF) siap cetak & arsip. Format, hasil uji, tanda tangan & stempel mengikuti master QC.")
+                        st.success(f"✅ {len(hasil_list)} lembar COA resmi (PDF) siap cetak & arsip — tiap COA punya Certificate No. sendiri. Format, hasil uji, tanda tangan & stempel mengikuti master QC.")
                         ket_jenis = {
                             "baru": "🆕 nomor baru",
                             "cetak_ulang": "🔁 cetak ulang, nomor sama",
                             "revisi": "✏️ revisi, nomor lama dibatalkan",
+                            "campur": "sebagian nomor baru / revisi",
                         }
                         for i_h, h in enumerate(hasil_list):
                             for cat in h["catatan"]:
