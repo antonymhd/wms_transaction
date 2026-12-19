@@ -12,8 +12,8 @@ Prinsip kerja:
   3. Sel yang berisi RUMUS tidak pernah ditimpa (mis. sisi kanan `=+F9`, Expired `=+M11+8*30`,
      TOTAL `=SUM(...)`), sehingga logika master QC tetap berjalan.
   4. Sheet lain dihapus; hasilnya 1 sheet identik dengan master + isian.
-  5. 1 COA = 1 halaman. 1 tanggal produksi -> hanya salinan kiri yang dicetak (A4 tegak);
-     2 tanggal produksi -> kiri & kanan berdampingan (A4 mendatar), 1 Certificate No.
+  5. 1 tanggal produksi = 1 COA = 1 Certificate No. 1 COA -> hanya salinan kiri yang dicetak (A4 tegak);
+     2 COA (2 tanggal produksi) -> kiri & kanan berdampingan dalam 1 lembar (A4 mendatar), nomor masing-masing.
   6. Master dibuka hanya sheet yang dipakai (master_satu_sheet), jauh lebih cepat daripada
      membuka seluruh file (puluhan sheet).
 """
@@ -873,8 +873,8 @@ def buat_coa(xlsx_bytes: bytes, sheet_name: str, data: dict) -> tuple:
       'certificate_no': str, 'customer': str, 'delivery_date': date, 'production_date': date|None,
       'note': str, 'tabel_shift': output susun_tabel_shift()[0],
       (opsional) isian ISIAN_EDIT lain, mis. 'composition',
-      (opsional) 'kanan': {'production_date', 'tabel_shift', isian per-COA...}  -> tanggal produksi ke-2
-                 dicetak di salinan kanan halaman yang sama (Certificate No. sama).
+      (opsional) 'kanan': {'certificate_no', 'production_date', 'tabel_shift', isian per-COA...}
+                 -> COA tanggal produksi ke-2 dicetak di salinan kanan lembar yang sama, dengan nomornya sendiri.
     }
     Tanpa 'kanan': hanya salinan kiri yang dicetak (1 halaman tegak).
     Return (bytes_xlsx_hasil, laporan_list).
@@ -923,7 +923,7 @@ def buat_coa(xlsx_bytes: bytes, sheet_name: str, data: dict) -> tuple:
         base = ws[coord]
         fmt = fmt_tgl if nama in ("delivery_date", "production_date") else None
         shrink = nama in ("delivery_date", "production_date")
-        if nama in kunci_per_sisi or (nama == "composition" and kanan and "composition" in kanan):
+        if nama in kunci_per_sisi or (nama in ("composition", "certificate_no") and kanan and nama in kanan):
             for off, src in sisi:
                 nilai = _nilai_isian(src, nama)
                 if nilai in (None, "") and off and nama not in ("production_date", "composition"):
