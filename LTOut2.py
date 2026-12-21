@@ -682,6 +682,24 @@ def parse_approval_qc_meta(app_qc_str: str) -> tuple:
     return False, "", ""
 
 
+ALASAN_HOLD_QC = ["Jatuh / peyok", "Kotor", "Kemasan / label rusak", "Lainnya"]
+
+
+def kunci_hold(jk: str, cust: str, row_uid: str, idx_row) -> dict:
+    """Nama isian Hold QC per kartu lot (dibaca juga sebelum alokasi agar pengambilan otomatis menyesuaikan)."""
+    dasar = f"{jk}_{cust}_{row_uid}_{idx_row}"
+    return {"on": f"hold_on_{dasar}", "p": f"hold_p_{dasar}", "d": f"hold_d_{dasar}",
+            "alasan": f"hold_alasan_{dasar}", "ket": f"hold_ket_{dasar}", "qc": f"hold_qc_{dasar}"}
+
+
+def unit_hold_dari_state(keys: dict, unit_per_palet: int) -> int:
+    if not st.session_state.get(keys["on"], False):
+        return 0
+    p_h = safe_int(st.session_state.get(keys["p"], 0), 0)
+    d_h = safe_int(st.session_state.get(keys["d"], 0), 0)
+    return (p_h * unit_per_palet) + d_h if unit_per_palet > 0 else p_h
+
+
 def lokasi_lapangan(lokasi) -> str:
     """'D-18' (format database: Kolom-Baris) -> '18D' (cara tulis di lapangan: baris lalu kolom)."""
     s_lok = core.clean_str(lokasi).upper()
@@ -737,6 +755,7 @@ def susun_laporan_wa(ringkasan: dict) -> str:
     ec_w = ringkasan.get("ec_items") or []
     baris = [f"LAPORAN MUAT · {core.clean_str(ringkasan.get('waktu')) or jk_w}", f"Jadwal {jk_w} · {cust_w}"]
 
+    hold_lines = []
     per_item = {}
     for lr in lorong_w:
         per_item.setdefault((lr.get("pn"), lr.get("nama"), lr.get("satuan")), []).append(lr)
@@ -763,13 +782,22 @@ def susun_laporan_wa(ringkasan: dict) -> str:
                 if safe_int(lr.get("lot_lain_p"), 0) > 0 and not (safe_int(lr.get("sisa_p"), 0) or safe_int(lr.get("sisa_d"), 0)):
                     sisa_w = f"sisa {safe_int(lr.get('lot_lain_p'), 0)} Palet lot lain"
             bongkar_w = f", bongkar {lr['bongkar']}P dikembalikan" if safe_int(lr.get("bongkar"), 0) > 0 else ""
-            baris.append(f"{lr.get('lokasi_lapangan') or lokasi_lapangan(lr.get('lokasi'))} : {ambil_w} ({sisa_w}{bongkar_w})")
+            lok_lw = lr.get('lokasi_lapangan') or lokasi_lapangan(lr.get('lokasi'))
+            if safe_int(lr.get("ambil_p"), 0) or safe_int(lr.get("ambil_d"), 0):
+                baris.append(f"{lok_lw} : {ambil_w} ({sisa_w}{bongkar_w})")
+            for h in lr.get("hold") or []:
+                hold_lines.append(
+                    f"Hold : {lok_lw} lot {core.clean_str(h.get('lot'))} {format_qty_label(h.get('p', 0), h.get('d', 0), sat_w)}"
+                    f" ({core.clean_str(h.get('alasan')).lower()})"
+                )
             tot_p += safe_int(lr.get("ambil_p"), 0)
             tot_d += safe_int(lr.get("ambil_d"), 0)
         baris.append(f"Total : {format_qty_label(tot_p, tot_d, sat_w) or '0'}")
 
-    if ec_w:
+    if hold_lines or ec_w:
         baris.append("")
+    baris.extend(hold_lines)
+    if ec_w:
         for x in ec_w:
             jenis_w = "kurang" if core.clean_str(x.get("EC_Jenis")).upper() == "KEKURANGAN" else "lebih"
             lok_w = lokasi_lapangan(f"{core.clean_str(x.get('Kolom'))}-{safe_int(x.get('Baris'), 0)}")
@@ -2869,9 +2897,14 @@ elif st.session_state.slide == 2:
             else:
                 eff_total_u = sys_total_u
                 eff_max_p, eff_max_d = max_p, max_d
+            # Hold QC dari lot ini mengurangi jumlah yang bisa dimuat ke customer
+            keys_hold = kunci_hold(jk_aktif, cust_aktif, row_uid, idx_row)
+            hold_u_pre = unit_hold_dari_state(keys_hold, unit_per_palet)
+            if hold_u_pre > 0:
+                eff_max_p, eff_max_d = units_to_pd(max(0, eff_total_u - hold_u_pre), unit_per_palet)
 
             max_td_allowed = (
-                min(eff_total_u, eff_max_d + unit_per_palet)
+                min(max(0, eff_total_u - hold_u_pre), eff_max_d + unit_per_palet)
                 if (unit_per_palet > 1 and eff_max_p > 0)
                 else eff_max_d
             )
@@ -3006,7 +3039,44 @@ elif st.session_state.slide == 2:
                     )
 
                 ambil_u_now = _ke_unit(val_tp, val_td, unit_per_palet) if ikut_turun else 0
-                harus_p, harus_d = units_to_pd(max(0, eff_total_u - ambil_u_now), unit_per_palet)
+
+                # ---- HOLD QC (barang ditahan QC saat muat: keluar dari rak, tidak ikut terkirim) ----
+                ada_hold = st.checkbox("🛑 Hold QC dari lot ini", key=keys_hold["on"],
+                                       help="Barang diserahkan ke QC (jatuh, peyok, kotor...). Tercatat keluar dengan tujuan HOLD QC.")
+                hold_p = hold_d = 0
+                hold_alasan = hold_ket = hold_qc = ""
+                if ada_hold:
+                    c_h1, c_h2 = st.columns(2)
+                    with c_h1:
+                        hold_p = st.number_input("Hold: palet utuh", min_value=0, max_value=max(int(eff_total_u // unit_per_palet) if unit_per_palet > 0 else eff_max_p, 0),
+                                                 step=1, key=keys_hold["p"])
+                    with c_h2:
+                        hold_d = st.number_input(f"Hold: pecahan ({sat_title})", min_value=0,
+                                                 max_value=max(unit_per_palet - 1, 0) if unit_per_palet > 1 else 999,
+                                                 step=1, key=keys_hold["d"])
+                    c_h3, c_h4 = st.columns(2)
+                    with c_h3:
+                        hold_alasan = st.selectbox("Alasan hold", ALASAN_HOLD_QC, key=keys_hold["alasan"])
+                    with c_h4:
+                        hold_qc = st.text_input("Diserahkan ke QC (nama)", key=keys_hold["qc"]).strip()
+                    hold_ket = st.text_input("Keterangan hold (opsional)", key=keys_hold["ket"],
+                                             placeholder="mis. 1 palet jatuh dari forklift").strip()
+                    st.caption("Formulir kertas **Bukti Penyerahan Barang** tetap diisi. Kekurangan untuk customer dialihkan ke lot/lorong berikutnya.")
+                    hold_u_now = _ke_unit(int(hold_p), int(hold_d), unit_per_palet)
+                    if hold_u_now <= 0:
+                        over_cap_errors.append(f"Rak **{lokasi_lapangan(loc_str)}** (Lot `{lot_now}`): isi jumlah yang di-hold, atau lepas centang Hold QC.")
+                    if not hold_qc:
+                        over_cap_errors.append(f"Rak **{lokasi_lapangan(loc_str)}** (Lot `{lot_now}`): isi nama QC penerima barang hold.")
+                    if hold_alasan == "Lainnya" and not hold_ket:
+                        over_cap_errors.append(f"Rak **{lokasi_lapangan(loc_str)}** (Lot `{lot_now}`): alasan hold \"Lainnya\" — isi keterangannya.")
+                    if ambil_u_now + hold_u_now > eff_total_u:
+                        over_cap_errors.append(
+                            f"Rak **{lokasi_lapangan(loc_str)}** (Lot `{lot_now}`): ambil + hold melebihi stok lot "
+                            f"({format_qty_label(*units_to_pd(eff_total_u, unit_per_palet), satuan)})."
+                        )
+                hold_u_now = _ke_unit(int(hold_p), int(hold_d), unit_per_palet) if ada_hold else 0
+
+                harus_p, harus_d = units_to_pd(max(0, eff_total_u - ambil_u_now - hold_u_now), unit_per_palet)
                 harus_txt = format_qty_label(harus_p, harus_d, satuan) or "0 (habis)"
                 if ringkas:
                     st.caption(f"Sisa lot ini seharusnya: **{harus_txt}**")
@@ -3133,9 +3203,42 @@ elif st.session_state.slide == 2:
                     "catatan": cat_selisih.strip()
                 }
 
+                if ada_hold and hold_u_now > 0:
+                    daftar_eksekusi.append({
+                        'Kolom': r['Kolom'],
+                        'Baris': int(r['Baris']),
+                        'Lokasi': loc_str,
+                        'Part Number': pn_now,
+                        'Nama Produk': nama_now,
+                        'Lot Number': lot_now,
+                        'Campur_Detail': campur_detail_now,
+                        'Satuan': satuan,
+                        'AksesPintu': akses_str,
+                        'Approval_QC_Raw': app_raw,
+                        'QC_PIC': qc_pic,
+                        'QC_Syarat': qc_syarat,
+                        'Source_Mode': src_mode,
+                        'Plot_P': 0,
+                        'Plot_D': 0,
+                        'Turun_P': int(hold_p),
+                        'Turun_D': int(hold_d),
+                        'Stok_Aktual': bool(is_fisik_sesuai),
+                        'Catatan_Aktual': "",
+                        'Lot_Cadangan': bool(is_backup_lot),
+                        'Hold': True,
+                        'Hold_Alasan': hold_alasan,
+                        'Hold_Ket': hold_ket,
+                        'Hold_QC': hold_qc,
+                    })
+
                 info_kartu[f"{row_uid}#{idx_row}"] = {
+                    "hold_u": int(hold_u_now),
+                    "hold_p": int(hold_p) if ada_hold else 0,
+                    "hold_d": int(hold_d) if ada_hold else 0,
+                    "hold_alasan": hold_alasan,
+                    "lot": lot_now,
                     "ambil_u": int(ambil_u_now),
-                    "sisa_u": int(max(0, eff_total_u - ambil_u_now)),
+                    "sisa_u": int(max(0, eff_total_u - ambil_u_now - hold_u_now)),
                     "fisik_ok": bool(is_fisik_sesuai),
                     "sys_u": int(sys_total_u),
                     "fisik_u": int(eff_total_u),
@@ -3203,12 +3306,17 @@ elif st.session_state.slide == 2:
                 k_f_fu = f"fisik_u_{jk_aktif}_{cust_aktif}_{uid_scan}_{idx_scan}"
 
                 is_ok_sc = st.session_state.get(k_f_ok, bool(prev_f_scan.get("is_aktual", True)))
+                delta_sc = 0
                 if not is_ok_sc:
                     sys_u_sc = _ke_unit(safe_int(r_scan["Pallet"], 0), safe_int(r_scan["Dus"], 0), unit_per_palet)
                     fu_sc = st.session_state.get(k_f_fu)
                     if fu_sc is None:
                         fu_sc = _fisik_awal_dari_draft(prev_f_scan, sys_u_sc, unit_per_palet)
-                    delta_units_map[uid_scan] = int(fu_sc) - sys_u_sc
+                    delta_sc += int(fu_sc) - sys_u_sc
+                # Barang yang di-hold QC dari lot ini tidak ikut terkirim -> kekurangannya dialihkan ke lot/lorong berikutnya
+                delta_sc -= unit_hold_dari_state(kunci_hold(jk_aktif, cust_aktif, uid_scan, idx_scan), unit_per_palet)
+                if delta_sc:
+                    delta_units_map[uid_scan] = delta_sc
 
             baseline_entries = alokasi_prioritas_pecahan_item(
                 df_pn_rows=df_pn_rows,
@@ -3319,6 +3427,11 @@ elif st.session_state.slide == 2:
                         ambil_u_lr = sum(safe_int(x.get("ambil_u"), 0) for x in info_lr)
                         sisa_u_lr = sum(safe_int(x.get("sisa_u"), 0) for x in info_lr)
                         tidak_aktual_lr = any(not x.get("fisik_ok", True) for x in info_lr)
+                        hold_lr = [
+                            {"lot": x.get("lot"), "p": safe_int(x.get("hold_p"), 0), "d": safe_int(x.get("hold_d"), 0),
+                             "alasan": x.get("hold_alasan", "")}
+                            for x in info_lr if safe_int(x.get("hold_u"), 0) > 0
+                        ]
                         sisa_p_lr, sisa_d_lr = units_to_pd(sisa_u_lr, unit_per_palet) if unit_per_palet > 0 else (sisa_u_lr, 0)
                         sisa_txt_lr = format_qty_label(sisa_p_lr, sisa_d_lr, satuan_item) or "0"
                         ambil_txt_lr = format_qty_label(ambil_p_lr, ambil_d_lr, satuan_item) or "0"
@@ -3382,7 +3495,7 @@ elif st.session_state.slide == 2:
                             f"{'⚠️ ' if ins_b['n'] > 0 else ''}{core.escape_html(ins_b['teks'])}</div>",
                             unsafe_allow_html=True,
                         )
-                        if ambil_u_lr > 0:
+                        if ambil_u_lr > 0 or hold_lr:
                             ringkasan_lorong.append({
                                 "lokasi": loc_lr,
                                 "lokasi_lapangan": lok_lap,
@@ -3395,6 +3508,7 @@ elif st.session_state.slide == 2:
                                 "sisa_d": int(sisa_d_lr),
                                 "habis": sisa_u_lr <= 0 and lain_lr <= 0,
                                 "lot_lain_p": int(lain_lr),
+                                "hold": hold_lr,
                                 "bongkar": int(ins_b["n"]),
                                 "tidak_aktual": bool(tidak_aktual_lr),
                             })
@@ -3503,8 +3617,9 @@ elif st.session_state.slide == 2:
             })
             st.session_state["_last_out_draft_sig"] = draft_sig
 
-        tot_turun_p = sum(x['Turun_P'] for x in daftar_eksekusi)
-        tot_turun_d = sum(x['Turun_D'] for x in daftar_eksekusi)
+        tot_turun_p = sum(x['Turun_P'] for x in daftar_eksekusi if not x.get('Hold'))
+        tot_turun_d = sum(x['Turun_D'] for x in daftar_eksekusi if not x.get('Hold'))
+        hold_preview = [x for x in daftar_eksekusi if x.get('Hold')]
 
         # Simpan reservasi pilihan picking saat ini (hanya bila berubah / perlu diperpanjang)
         sig_resv = tuple(sorted(
@@ -3554,10 +3669,19 @@ elif st.session_state.slide == 2:
                     + ", ".join(f"{x['Nama Produk']} ({x['Label']})" for x in oke_sortir_customer)
                 )
 
+            if hold_preview:
+                st.warning(
+                    "🛑 **Hold QC (keluar dari rak, tidak ikut terkirim):** "
+                    + "; ".join(
+                        f"{lokasi_lapangan(x['Lokasi'])} lot `{x['Lot Number']}` "
+                        f"{format_qty_label(x['Turun_P'], x['Turun_D'], x['Satuan'])} ({x['Hold_Alasan']})"
+                        for x in hold_preview
+                    )
+                )
             st.success(
                 f"📋 **Ringkasan Siap Keluar (Outbound Rak):** **{tot_turun_p} Palet Utuh**"
                 + (f" + **{tot_turun_d} Pecahan**" if tot_turun_d > 0 else "")
-                + f" dari **{len(daftar_eksekusi)} lokasi rak**.  \n{status_akt_ringkas}{sortir_preview_line}"
+                + f" dari **{len([x for x in daftar_eksekusi if not x.get('Hold')])} lokasi rak**.  \n{status_akt_ringkas}{sortir_preview_line}"
             )
 
             # PENGAMAN DOBEL KONFIRMASI: muatan identik yang baru saja dikirim (< 90 detik) diblokir.
@@ -3595,10 +3719,11 @@ elif st.session_state.slide == 2:
                             cust_aktif=cust_aktif
                         )
 
+                        # Barang HOLD QC tidak ikut terkirim -> tidak dihitung sebagai realisasi jadwal customer
                         backup_jadwal_rows = sinkronkan_realisasi_ke_jadwal_db(
                             jk_aktif=jk_aktif,
                             cust_aktif=cust_aktif,
-                            ringkasan_eks=ringkasan_eks,
+                            ringkasan_eks=[x for x in ringkasan_eks if not x.get('Hold')],
                             backup_kolom_acc=backup_kolom
                         )
 
@@ -3656,9 +3781,19 @@ elif st.session_state.slide == 2:
                             if tag_porsi_it:
                                 detail_sys += f" | {tag_porsi_it}"
 
+                            if re_it.get('Hold'):
+                                ket_lg = (
+                                    f"HOLD QC: {re_it.get('Hold_Alasan', '')}"
+                                    + (f" ({re_it.get('Hold_Ket')})" if re_it.get('Hold_Ket') else "")
+                                    + f" | Diserahkan ke QC: {re_it.get('Hold_QC', '')} | Temuan saat muat {cust_aktif} ({jk_aktif})"
+                                    + f" | Op: {st.session_state.operator} | Keluar: {re_it['Turun_P']}P{pec_s}"
+                                )
+                                if tag_porsi_it:
+                                    ket_lg += f" | Per Lot: {tag_porsi_it}"
+                                detail_sys = f"HOLD QC | Jadwal {jk_aktif} ({cust_aktif}) | Sisi Ambil: {sisi_it}"
                             log_ids_trx.append(catat_log_outbound_supabase(
                                 arus="KELUAR",
-                                jenis="OUTBOUND PENGIRIMAN",
+                                jenis=("HOLD QC (TEMUAN MUAT)" if re_it.get('Hold') else "OUTBOUND PENGIRIMAN"),
                                 kolom=re_it['Kolom'],
                                 baris=re_it['Baris'],
                                 produk=re_it['Nama Produk'],
@@ -3667,12 +3802,21 @@ elif st.session_state.slide == 2:
                                 pallet_utuh=re_it['Turun_P'],
                                 pecahan=re_it['Turun_D'],
                                 total_pcs=tot_pcs_it,
-                                tujuan_kategori=f"OUTBOUND: {cust_aktif}",
+                                tujuan_kategori=(f"HOLD QC: {cust_aktif}" if re_it.get('Hold') else f"OUTBOUND: {cust_aktif}"),
                                 detail_sistem=detail_sys,
                                 operator_name=st.session_state.operator,
                                 keterangan=ket_lg
                             ))
 
+                            if re_it.get('Hold'):
+                                tele_lines.append(
+                                    f"• 🛑 <b>HOLD QC</b> Rak <b>{lokasi_lapangan(str(re_it['Kolom']) + '-' + str(re_it['Baris']))}</b> | "
+                                    f"Lot <code>{core.escape_html(re_it['Lot Number'])}</code>: <b>{re_it['Turun_P']}P{pec_s}</b> "
+                                    f"— {core.escape_html(re_it.get('Hold_Alasan', ''))}"
+                                    + (f" ({core.escape_html(re_it.get('Hold_Ket', ''))})" if re_it.get('Hold_Ket') else "")
+                                    + f" → QC {core.escape_html(re_it.get('Hold_QC', ''))}"
+                                )
+                                continue
                             tele_lines.append(
                                 f"• Rak <b>{re_it['Kolom']}-{re_it['Baris']}</b> | "
                                 f"{core.escape_html(re_it['Nama Produk'])} (Lot <code>{core.escape_html(re_it['Lot Number'])}</code>): "
@@ -3765,6 +3909,8 @@ elif st.session_state.slide == 2:
                             isi_m, pcs_m = get_konversi_pcs_item(it_m['Part Number'], it_m.get('Nama Produk', ''))
                             pcs_tot_m = (safe_int(it_m.get('Turun_P')) * isi_m) + (safe_int(it_m.get('Turun_D')) * pcs_m)
                             cad_m = " • 🛟 cadangan" if it_m.get('Lot_Cadangan') else ""
+                            if it_m.get('Hold'):
+                                cad_m += f" • 🛑 HOLD QC ({it_m.get('Hold_Alasan', '')})"
                             baris_msg.append(
                                 f"{it_m['Nama Produk']} ({it_m['Part Number']}) • Lot {it_m['Lot Number']} • "
                                 f"{format_qty_label(safe_int(it_m.get('Turun_P')), safe_int(it_m.get('Turun_D')), it_m['Satuan'])}"
@@ -3841,7 +3987,8 @@ elif st.session_state.slide == 3:
                 "Rak": lokasi_lapangan(f"{x.get('Kolom', '')}-{x.get('Baris', '')}"),
                 "Sisi": x.get("Sisi_Ambil", "DEPAN"),
                 "Qty": format_qty_label(safe_int(x.get("Turun_P")), safe_int(x.get("Turun_D")), x.get("Satuan", "")),
-                "Catatan": "🛟 Lot cadangan" if x.get("Lot_Cadangan") else "",
+                "Catatan": (f"🛑 Hold QC: {x.get('Hold_Alasan', '')} → {x.get('Hold_QC', '')}" if x.get("Hold")
+                            else ("🛟 Lot cadangan" if x.get("Lot_Cadangan") else "")),
             } for x in items_done])
             st.dataframe(df_done, hide_index=True, use_container_width=True)
 
@@ -3871,7 +4018,7 @@ elif st.session_state.slide == 3:
             "Barang dicatat MASUK kembali ke rak asalnya (sisi tempat diambil), realisasi jadwal dikurangi, "
             "dan qty di Laporan & COA ikut terkoreksi."
         )
-        items_batal = [x for x in items_done if not x.get("Porsi_Lot")]
+        items_batal = [x for x in items_done if not x.get("Porsi_Lot") and not x.get("Hold")]
         if not items_batal:
             st.info("Tidak ada item tarikan rak yang bisa dikembalikan dari transaksi terakhir.")
         else:
