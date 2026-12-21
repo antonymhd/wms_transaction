@@ -445,6 +445,38 @@ def extract_tag_luar_rak(catatan_str: str) -> list:
         })
     return hasil
 
+@st.cache_data(ttl=120, show_spinner=False)
+def riwayat_hold_qc_item(part_number: str) -> pd.DataFrame:
+    """Barang item ini yang keluar ke HOLD QC (temuan muat di LTOut2 / hold di LTOut) dalam 60 hari terakhir."""
+    pn = clean_str(part_number).upper()
+    if not pn:
+        return pd.DataFrame()
+    try:
+        batas = (datetime.now(timezone.utc) - timedelta(days=60)).isoformat()
+        res = (
+            supabase.table(TBL_LOG_MUTASI)
+            .select("waktu_transaksi,lokasi_rak,lot_number,mutasi_pallet,mutasi_pecahan,keterangan,jenis_transaksi")
+            .eq("part_number", pn).ilike("jenis_transaksi", "%HOLD QC%").eq("arus", "KELUAR")
+            .gte("waktu_transaksi", batas).order("waktu_transaksi", desc=True).limit(50).execute()
+        )
+        rows = res.data or []
+    except Exception:
+        return pd.DataFrame()
+    hasil = []
+    for r in rows:
+        ket = clean_str(r.get("keterangan"))
+        m_al = re.search(r"HOLD QC:\s*([^|]+)", ket)
+        hasil.append({
+            "Tanggal": (pd.to_datetime(r.get("waktu_transaksi"), utc=True) + pd.Timedelta(hours=7)).strftime("%d-%m %H:%M"),
+            "Rak": clean_str(r.get("lokasi_rak")),
+            "Lot": clean_str(r.get("lot_number")),
+            "Palet": safe_int(r.get("mutasi_pallet"), 0),
+            "Pecahan": safe_int(r.get("mutasi_pecahan"), 0),
+            "Alasan": clean_str(m_al.group(1)) if m_al else "",
+        })
+    return pd.DataFrame(hasil)
+
+
 def status_awal_jadwal(qty_pallet, qty_pecahan, catatan_str: str) -> str:
     """
     Jadwal yang 100% dipenuhi dari luar rak (target rak 0) tidak butuh release lot di RQC,
@@ -3646,7 +3678,7 @@ with tab_plot:
                             st.caption(
                                 f"📐 `1 {satuan_plot} = {pcs_satuan_master:,} pcs` • "
                                 f"`1 Palet = {isi_pallet_master // pcs_satuan_master} {satuan_plot}`. "
-                                f"No. Lot wajib diisi dengan format baku `1A1201221` (Mesin 1–6, Grup A–D, Shift 1–3, Tgl DDMMYY)."
+                                f"No. Lot **opsional** (isi kalau tahu, format baku `1A1201221`); bila kosong, lot diisi operator di LTOut2 saat muat."
                             )
                         df_init_luar = pd.DataFrame([
                             {"Nama Penerima": None, "Lot Number": "", f"Jumlah ({satuan_plot.title()})": 0}
@@ -3661,7 +3693,7 @@ with tab_plot:
                                     help="Kosongkan bila hanya ada 1 customer (otomatis diarahkan ke customer tersebut).",
                                 ),
                                 "Lot Number": st.column_config.TextColumn(
-                                    "No. Lot Barang Luar Rak",
+                                    "No. Lot (opsional, isi kalau tahu)",
                                     help="Format: [Mesin 1-6][Grup A-D][Shift 1-3][DDMMYY], contoh 1A1201221 = Mesin 1, Grup A, Shift 1, 20-12-2021.",
                                     max_chars=12,
                                 ),
@@ -3688,15 +3720,16 @@ with tab_plot:
                             if not nm_l or nm_l.upper() not in nama_upper_valid:
                                 luar_rak_error.append(f"Baris {q_l} {satuan_plot} belum dipilih customer-nya.")
                                 continue
-                            if not lot_l:
-                                luar_rak_error.append(f"Sisipan {q_l} {satuan_plot} untuk {nm_l} belum diisi No. Lot.")
-                                continue
-                            cek_lot = validasi_format_lot(lot_l)
-                            if not cek_lot["valid"]:
-                                luar_rak_error.append(f"{nm_l}: {cek_lot['pesan']}")
-                                continue
-                            lot_l = cek_lot["lot"]
-                            lot_info_map[lot_l] = cek_lot["info"]
+                            if not lot_l or lot_l == "-":
+                                # Lot belum diketahui admin -> diisi operator di LTOut2 sesuai label fisik
+                                lot_l = "-"
+                            else:
+                                cek_lot = validasi_format_lot(lot_l)
+                                if not cek_lot["valid"]:
+                                    luar_rak_error.append(f"{nm_l}: {cek_lot['pesan']}")
+                                    continue
+                                lot_l = cek_lot["lot"]
+                                lot_info_map[lot_l] = cek_lot["info"]
                             # Baris dobel (customer & lot sama) digabung jadi satu sisipan
                             daftar_cust = luar_rak_map.setdefault(nm_l.upper(), [])
                             sudah_ada = next((x for x in daftar_cust if x["lot"] == lot_l), None)
@@ -3711,6 +3744,12 @@ with tab_plot:
                                     f"`{lt}` = {inf}" for lt, inf in sorted(lot_info_map.items())
                                 )
                             )
+
+                        # Bantuan: barang item ini yang pernah keluar ke HOLD QC (kandidat Oke Sortir)
+                        df_hold_riw = riwayat_hold_qc_item(part_plot_clean)
+                        if not df_hold_riw.empty:
+                            st.markdown("**🛑 Riwayat HOLD QC item ini (60 hari terakhir)** — bantuan memilih barang Oke Sortir:")
+                            st.dataframe(df_hold_riw, hide_index=True, use_container_width=True)
 
             # ------------------------------------------------------
             # HITUNG TARGET TARIKAN DARI RAK PER CUSTOMER
