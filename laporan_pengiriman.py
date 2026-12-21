@@ -386,7 +386,7 @@ def is_transaksi_pengiriman(row: dict) -> bool:
     # JADWAL = rencana PPIC dari rx_2d (log lama sempat tersimpan sebagai KELUAR), bukan barang terkirim.
     exclude_jenis = [
         "WIP", "ERROR CORRECTION", "REVERSAL", "KOREKSI",
-        "BELUM TERJADWAL", "RELOKASI", "UNDO", "JADWAL"
+        "BELUM TERJADWAL", "RELOKASI", "UNDO", "JADWAL", "HOLD"
     ]
     if any(kw in jenis for kw in exclude_jenis):
         return False
@@ -398,7 +398,7 @@ def is_transaksi_pengiriman(row: dict) -> bool:
         return False
     invalid_tujuan_prefixes = (
         "OUT (", "WIP", "EC:", "EC ", "KOREKSI", "REVERSAL", "POOL:",
-        "JADWAL", "BATAL JADWAL", "UNDO", "OKE SORTIR"
+        "JADWAL", "BATAL JADWAL", "UNDO", "OKE SORTIR", "HOLD"
     )
     if tujuan_up.startswith(invalid_tujuan_prefixes):
         return False
