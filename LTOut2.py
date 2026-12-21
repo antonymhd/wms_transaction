@@ -8,6 +8,7 @@ import pandas as pd
 import streamlit as st
 import aturan_kemasan as _ak
 import aturan_ambil as _ambil
+import hold_lot as _hold
 from supabase import Client, create_client
 import wms_core as core
 from wms_core.db_store import hapus_draft_inbound, muat_draft_inbound
@@ -1290,9 +1291,14 @@ def scan_stok_approved_untuk_outbound(
     cust_c = core.clean_str(cust_target)
     wl_map = bangunkan_peta_whitelist_rqc(df_jadwal if df_jadwal is not None else pd.DataFrame(), jk_c, cust_c)
 
+    # Lot yang di-HOLD (komplain / instruksi QC) tidak boleh diambil ke customer
+    kunci_hold_aktif = _hold.kunci_hold(_hold.muat_hold_aktif(supabase))
+
     def is_slot_eligible(row) -> bool:
         pn = row["Part Number"]
         lot = row["Lot Number"] or "-"
+        if _hold.lot_dihold(pn, lot, kunci_hold_aktif):
+            return False
         jk_s = row["Jadwal Kirim"]
         tp_s = row["Target Penerima"]
         app_qc_s = row["Approval QC"]
@@ -2513,6 +2519,7 @@ elif st.session_state.slide == 2:
 
     st.markdown("### 🚚 2. Picking List Pengeluaran Barang")
     st.info(f"📅 **Jadwal Kirim:** `{jk_aktif}`  \n🏢 **Customer:** **{cust_aktif}**")
+    hold_aktif_rows = _hold.muat_hold_aktif(supabase)
 
     wl_aktif = bangunkan_peta_whitelist_rqc(df_jadwal_ppic, jk_aktif, cust_aktif)
     df_approved = scan_stok_approved_untuk_outbound(semua_data, jk_aktif, cust_aktif, df_jadwal_ppic)
@@ -2537,6 +2544,14 @@ elif st.session_state.slide == 2:
         ].copy()
 
     oke_sortir_customer = kumpulkan_oke_sortir_customer(df_j_detail)
+
+    pn_jadwal_ini = set(df_j_detail["Part Number"].astype(str).str.upper()) if not df_j_detail.empty else set()
+    hold_item_ini = [h for h in hold_aktif_rows if core.clean_str(h.get("part_number")).upper() in pn_jadwal_ini]
+    if hold_item_ini:
+        st.error(
+            "🛑 **Lot berikut sedang HOLD — jangan dimuat ke customer:** "
+            + "; ".join(f"`{core.clean_str(h.get('lot_number'))}` ({core.clean_str(h.get('alasan'))})" for h in hold_item_ini)
+        )
 
     # Banner barang Luar Rak (treatment / sortir) yang disisipkan PPIC di jadwal
     ref_luar_sudah = cek_ref_luar_rak_tercatat([x.get("Ref", "") for x in oke_sortir_customer]) if oke_sortir_customer else set()
