@@ -1,5 +1,6 @@
 import streamlit as st
 import aturan_kemasan as _ak
+import hold_lot as _hold
 import streamlit.components.v1 as components
 import pandas as pd
 from supabase import create_client, Client
@@ -1194,6 +1195,11 @@ def catat_log_mutasi(
     except Exception as e:
         st.toast(f"⚠️ Peringatan: Gagal mencatat log mutasi ({e})", icon="⚠️")
 
+@st.cache_data(ttl=30, show_spinner=False)
+def daftar_hold_aktif_rx() -> list:
+    return _hold.muat_hold_aktif(supabase)
+
+
 def hitung_ringkasan_stok_bebas_item(df_rak: pd.DataFrame, part_num: str, isi_pallet: int, pcs_satuan: int) -> dict:
     """Menghitung stok bebas serta stok yang sudah di-release RQC secara read-only."""
     pn = clean_str(part_num).upper()
@@ -1214,8 +1220,15 @@ def hitung_ringkasan_stok_bebas_item(df_rak: pd.DataFrame, part_num: str, isi_pa
 
     bebas_p, bebas_d, bebas_ec = 0, 0, 0
     released_p, released_d = 0, 0
+    hold_p, hold_d = 0, 0
+    kunci_hold_rx = _hold.kunci_hold(daftar_hold_aktif_rx())
     for idx_r, r in sub[is_free].iterrows():
         u, p, e = parse_keterangan_stok(r.get('Keterangan', ''))
+        if _hold.lot_dihold(pn, r.get('Lot Number', ''), kunci_hold_rx):
+            # Lot HOLD tidak dihitung sebagai stok yang bisa dijadwalkan
+            hold_p += u
+            hold_d += p
+            continue
         bebas_p += u
         bebas_d += p
         bebas_ec += e
@@ -1238,6 +1251,8 @@ def hitung_ringkasan_stok_bebas_item(df_rak: pd.DataFrame, part_num: str, isi_pa
         "released_d": int(released_d),
         "terkunci_p": int(terkunci_p),
         "terkunci_d": int(terkunci_d),
+        "hold_p": int(hold_p),
+        "hold_d": int(hold_d),
     }
 
 # ----------------------------------------------------------
@@ -2672,11 +2687,12 @@ col_m3.metric("🟡 Rak Campur (2 SKU)", f"{total_warning} Baris", f"{total_slot
 col_m4.metric("🔴 Rak Kritis (>= 3 SKU)", f"{total_critical} Baris", "Hindari Inbound", delta_color="off")
 col_m5.metric("⚪ Rak Kosong Bersih", f"{total_kosong} Baris")
 
-tab_grid, tab_cetak, tab_log, tab_plot = st.tabs([
+tab_grid, tab_cetak, tab_log, tab_plot, tab_hold = st.tabs([
     "🗺️ Grid 2D & Status Blok",
     "🖨️ Cetak Kartu Racking",
     "📊 Log Mutasi",
-    "📅 Jadwal Outbound"
+    "📅 Jadwal Outbound",
+    "🛑 Hold Lot · PPIC",
 ])
 
 # ==========================================================
@@ -3506,6 +3522,9 @@ with tab_plot:
                 f"📦 **Info Stok Gudang (`{part_plot_clean}`):** "
                 f"Total Stok Pool: **{stok_info['bebas_p']} Palet{bebas_pec_txt}** "
                 f"(*{stok_info['bebas_pcs']:,} pcs*){rel_txt}{kunci_txt}"
+                + (f" | 🛑 HOLD (tidak dihitung): **{stok_info.get('hold_p', 0)}P**"
+                   + (f"+{stok_info.get('hold_d', 0)}{satuan_plot}" if stok_info.get('hold_d', 0) > 0 else "")
+                   if (stok_info.get('hold_p', 0) or stok_info.get('hold_d', 0)) else "")
             )
 
             mode_input_plot = st.radio(
@@ -4107,3 +4126,22 @@ with tab_plot:
                                 st.rerun()
                             except Exception as e:
                                 st.error(f"❌ Gagal membatalkan jadwal: {e}")
+
+
+# ==========================================================
+# TAB 5: HOLD LOT DI RAK (PPIC) — komplain customer / instruksi QC
+# ==========================================================
+with tab_hold:
+    st.markdown("### 🛑 Hold Lot di Rak")
+    if not st.session_state.get('plot_authenticated', False):
+        st.info("🔒 Buka akses dulu dengan password PPIC di tab **📅 Jadwal Outbound**.")
+    else:
+        def _hold_selalu_boleh(_pn, _nm):
+            return True
+        _hold.render_menu_hold(
+            supabase, aktor="PPIC", peran="PPIC",
+            boleh_hold=_hold_selalu_boleh, boleh_lepas=_hold_selalu_boleh, key_prefix="hold_rx",
+        )
+        if st.button("🔄 Muat ulang status hold", key="hold_rx_refresh"):
+            daftar_hold_aktif_rx.clear()
+            st.rerun()
