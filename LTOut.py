@@ -9,6 +9,7 @@ import json
 import time
 from supabase import create_client
 import wms_core as core
+import hold_lot as _hold
 from wms_core.db_store import hapus_draft_inbound, muat_draft_inbound
 from wms_core.ui import render_alur_inbound_terpadu, render_pemilihan_produk
 
@@ -1242,10 +1243,19 @@ elif st.session_state.slide == 3:
     elif selisih_pcs_total <= 0:
         st.warning("⚠️ Masukkan minimal 1 Pallet atau Pecahan yang dikeluarkan.")
 
+    # Lot yang sedang HOLD (komplain / instruksi QC) hanya boleh keluar ke QC
+    try:
+        hold_rows_lt = _hold.muat_hold_aktif(get_sb_client())
+    except Exception:
+        hold_rows_lt = []
+    lot_ini_dihold = _hold.lot_dihold(part_pilih, lot_pilih, _hold.kunci_hold(hold_rows_lt))
+    if lot_ini_dihold:
+        st.error("🛑 Lot ini sedang **HOLD** — tidak boleh dikirim ke customer. Hanya bisa dikeluarkan ke QC untuk treatment.")
+
     # Tujuan keluar: ke customer, atau HOLD QC (lot yang di-hold untuk treatment / temuan QC)
     tujuan_lt = st.radio(
-        "🎯 Tujuan keluar", ["Customer", "Hold (ke QC)"], horizontal=True,
-        key=f"tujuan_lt_{k_pilih}_{b_pilih}_{lot_pilih}",
+        "🎯 Tujuan keluar", ["Hold (ke QC)"] if lot_ini_dihold else ["Customer", "Hold (ke QC)"], horizontal=True,
+        key=f"tujuan_lt_{k_pilih}_{b_pilih}_{lot_pilih}_{int(lot_ini_dihold)}",
     )
     is_hold_lt = tujuan_lt.startswith("Hold")
     hold_alasan_lt = hold_qc_lt = ""
