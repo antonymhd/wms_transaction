@@ -253,13 +253,13 @@ def is_pengiriman(row: dict) -> bool:
     tujuan = str(row.get("tujuan_kategori") or "").strip().upper()
     if arus != "KELUAR":
         return False
-    if any(k in jenis for k in ("WIP", "ERROR CORRECTION", "REVERSAL", "KOREKSI", "BELUM TERJADWAL", "RELOKASI", "UNDO", "JADWAL")):
+    if any(k in jenis for k in ("WIP", "ERROR CORRECTION", "REVERSAL", "KOREKSI", "BELUM TERJADWAL", "RELOKASI", "UNDO", "JADWAL", "HOLD")):
         return False
     if re.search(r"\bEC\b", jenis):
         return False
     if not tujuan or tujuan in ("-", "OUT", "WIP", "EC"):
         return False
-    return not tujuan.startswith(("OUT (", "WIP", "EC:", "EC ", "KOREKSI", "REVERSAL", "POOL:", "JADWAL", "BATAL JADWAL", "UNDO", "OKE SORTIR"))
+    return not tujuan.startswith(("OUT (", "WIP", "EC:", "EC ", "KOREKSI", "REVERSAL", "POOL:", "JADWAL", "BATAL JADWAL", "UNDO", "OKE SORTIR", "HOLD"))
 
 
 def jendela_hari_produksi(tgl: date):
