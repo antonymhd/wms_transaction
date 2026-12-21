@@ -1242,14 +1242,37 @@ elif st.session_state.slide == 3:
     elif selisih_pcs_total <= 0:
         st.warning("⚠️ Masukkan minimal 1 Pallet atau Pecahan yang dikeluarkan.")
 
+    # Tujuan keluar: ke customer, atau HOLD QC (lot yang di-hold untuk treatment / temuan QC)
+    tujuan_lt = st.radio(
+        "🎯 Tujuan keluar", ["Customer", "Hold (ke QC)"], horizontal=True,
+        key=f"tujuan_lt_{k_pilih}_{b_pilih}_{lot_pilih}",
+    )
+    is_hold_lt = tujuan_lt.startswith("Hold")
+    hold_alasan_lt = hold_qc_lt = ""
+    if is_hold_lt:
+        c_hl1, c_hl2 = st.columns(2)
+        with c_hl1:
+            hold_alasan_lt = st.selectbox(
+                "Alasan hold", ["Hold lot (komplain / instruksi QC)", "Jatuh / peyok", "Kotor", "Kemasan / label rusak", "Lainnya"],
+                key=f"hold_alasan_lt_{k_pilih}_{b_pilih}_{lot_pilih}",
+            )
+        with c_hl2:
+            hold_qc_lt = st.text_input("Diserahkan ke QC (nama)", key=f"hold_qc_lt_{k_pilih}_{b_pilih}_{lot_pilih}").strip()
+        st.caption("Barang keluar dari rak dengan tujuan **HOLD QC** (tidak terkirim ke customer). "
+                   "Formulir kertas Bukti Penyerahan Barang tetap diisi.")
+
     catatan_operator = st.text_input(
-        "📝 CATATAN (Opsional)",
-        placeholder="Cth: Muat DO / Kirim Customer",
+        "📝 CATATAN (Opsional)" if not is_hold_lt else "📝 KETERANGAN HOLD" + (" (wajib)" if hold_alasan_lt == "Lainnya" else " (opsional)"),
+        placeholder="Cth: Muat DO / Kirim Customer" if not is_hold_lt else "Cth: komplain PT A lot ini, treatment sortir",
         key=f"cat_op_{k_pilih}_{b_pilih}_{lot_pilih}"
     )
     st.write("")
 
-    if selisih_pcs_total > 0 and pcs_turun_input <= total_pcs_init:
+    hold_belum_lengkap = is_hold_lt and (not hold_qc_lt or (hold_alasan_lt == "Lainnya" and not catatan_operator.strip()))
+    if hold_belum_lengkap:
+        st.warning("⚠️ Hold: isi nama QC penerima" + (" dan keterangan hold." if hold_alasan_lt == "Lainnya" else "."))
+
+    if selisih_pcs_total > 0 and pcs_turun_input <= total_pcs_init and not hold_belum_lengkap:
         if st.button("📤 KONFIRMASI BARANG KELUAR", type="primary", use_container_width=True):
             with st.spinner("Menyimpan transaksi outbound ke Supabase..."):
                 try:
@@ -1271,7 +1294,8 @@ elif st.session_state.slide == 3:
                     )
 
                     teks_keterangan = (
-                        f"Op: {st.session_state.operator} | Rak {k_pilih}-{b_pilih} -> KELUAR | "
+                        (f"HOLD QC: {hold_alasan_lt} | Diserahkan ke QC: {hold_qc_lt} | " if is_hold_lt else "")
+                        + f"Op: {st.session_state.operator} | Rak {k_pilih}-{b_pilih} -> KELUAR | "
                         f"Keluar: {turun_pallet_eq}P {turun_dus_eq}{sat_kode} | "
                         f"Sisa Rak: {sisa_pallet_final}P {sisa_dus_final}{sat_kode}"
                     )
@@ -1297,14 +1321,15 @@ elif st.session_state.slide == 3:
                         teks_keterangan += f" | Catatan: {catatan_operator.strip()}"
 
                     core.catat_log_mutasi(
-                        "OUTBOUND LANGSUNG", k_pilih, b_pilih,
+                        "KELUAR HOLD QC" if is_hold_lt else "OUTBOUND LANGSUNG", k_pilih, b_pilih,
                         st.session_state.item, part_pilih, lot_pilih,
                         turun_pallet_eq, turun_dus_eq, selisih_pcs_total, teks_keterangan
                     )
 
                     pesan_tele = (
-                        f"📤 <b>OUTBOUND LANGSUNG (KELUAR)</b>\n"
-                        f"━━━━━━━━━━━━━━━━━━\n"
+                        (f"🛑 <b>KELUAR HOLD QC</b> — {core.escape_html(hold_alasan_lt)} → QC {core.escape_html(hold_qc_lt)}\n"
+                         if is_hold_lt else f"📤 <b>OUTBOUND LANGSUNG (KELUAR)</b>\n")
+                        + f"━━━━━━━━━━━━━━━━━━\n"
                         f"📦 <b>Item:</b> {core.escape_html(st.session_state.item)}\n"
                         f"📍 <b>Asal Rak:</b> {k_pilih}-{b_pilih} ➔ <b>KELUAR GUDANG</b>\n"
                         f"🏷️ <b>Lot:</b> <code>{core.escape_html(lot_pilih)}</code>\n"
