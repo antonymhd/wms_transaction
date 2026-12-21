@@ -2679,6 +2679,106 @@ with tab3:
             else:
                 st.warning("Database kosong.")
 
+    # ------------------------------------------------------
+    # BACKUP HARIAN SELURUH DATA PENTING (1 FILE EXCEL)
+    # ------------------------------------------------------
+    st.divider()
+    st.subheader("💾 Backup Harian Database")
+    st.write(
+        "Mengunduh salinan **seluruh data penting** (stok rak, riwayat mutasi, jadwal, approval QC, hold lot, "
+        "sisipan, riwayat COA) ke satu file Excel. Tekan **sekali sehari** (pagi sebelum operasional) dan simpan "
+        "filenya di komputer/Google Drive kantor. Bila suatu saat data rusak (bug, salah input massal), "
+        "file inilah yang dipakai untuk memulihkan."
+    )
+
+    TABEL_BACKUP = [
+        # (nama tabel, nama sheet, kolom kunci untuk urutan baca)
+        (TBL_STOK_RAK, "Stok Rak", "id"),
+        (TBL_LOG_MUTASI, "Log Mutasi", "id"),
+        ("jadwal_pengiriman", "Jadwal Pengiriman", "id"),
+        ("wms_qc_approval", "Approval QC", "doc_id"),
+        ("wms_hold_lot", "Hold Lot", "id"),
+        ("wms_sisipan_produksi", "Sisipan Produksi", "id"),
+        ("wms_reservasi_outbound", "Reservasi Outbound", "id"),
+        ("coa_riwayat", "Riwayat COA", "id"),
+        ("coa_sheet_map", "Peta Sheet COA", "id"),
+        ("alias_produk_csd", "Alias Produk CSD", "kunci"),
+    ]
+
+    def _baca_tabel_penuh(nama_tabel: str, kolom_urut: str) -> list:
+        """Membaca seluruh baris 1 tabel per 1.000 baris (batas Supabase), urut kolom kunci agar tidak ada yang terlewat."""
+        hasil, mulai, langkah = [], 0, 1000
+        while True:
+            res = (
+                supabase.table(nama_tabel).select("*")
+                .order(kolom_urut, desc=False)
+                .range(mulai, mulai + langkah - 1)
+                .execute()
+            )
+            log_sb_usage('read', 1)
+            batch = res.data or []
+            hasil.extend(batch)
+            if len(batch) < langkah:
+                return hasil
+            mulai += langkah
+
+    def _nilai_aman_excel(v):
+        """jsonb (dict/list) -> teks JSON; teks berawalan '=' diberi petik agar tidak dibaca Excel sebagai rumus."""
+        import json as _json
+        if isinstance(v, (dict, list)):
+            v = _json.dumps(v, ensure_ascii=False)
+        if isinstance(v, str) and v[:1] in ("=", "+", "-", "@") and len(v) > 1 and not v[1:2].isdigit():
+            v = "'" + v
+        return v
+
+    if st.button("💾 Buat File Backup Sekarang", type="primary", key="btn_backup_db"):
+        waktu_backup = get_waktu_jkt()
+        ringkasan_backup, gagal_backup = [], []
+        buf_backup = io.BytesIO()
+        with st.spinner("Membaca seluruh tabel dari Supabase..."):
+            with pd.ExcelWriter(buf_backup, engine="openpyxl") as penulis:
+                data_per_sheet = {}
+                for nama_tabel, nama_sheet, kolom_urut in TABEL_BACKUP:
+                    try:
+                        baris_tabel = _baca_tabel_penuh(nama_tabel, kolom_urut)
+                    except Exception as e:
+                        gagal_backup.append(f"{nama_tabel}: {e}")
+                        continue
+                    df_tb = pd.DataFrame(baris_tabel)
+                    if not df_tb.empty:
+                        df_tb = df_tb.apply(lambda kol: kol.map(_nilai_aman_excel))
+                    data_per_sheet[nama_sheet] = df_tb
+                    ringkasan_backup.append({"Sheet": nama_sheet, "Tabel Database": nama_tabel, "Jumlah Baris": len(df_tb)})
+
+                df_info = pd.DataFrame(ringkasan_backup)
+                df_info.loc[len(df_info)] = {
+                    "Sheet": "Dibuat",
+                    "Tabel Database": waktu_backup.strftime("%d-%m-%Y %H:%M:%S WIB"),
+                    "Jumlah Baris": None,
+                }
+                df_info.to_excel(penulis, sheet_name="Info Backup", index=False)
+                for nama_sheet, df_tb in data_per_sheet.items():
+                    df_tb.to_excel(penulis, sheet_name=nama_sheet, index=False)
+
+        if gagal_backup:
+            st.error("⚠️ Sebagian tabel GAGAL dibaca, file backup TIDAK lengkap:\n\n- " + "\n- ".join(gagal_backup))
+        st.session_state["backup_db_bytes"] = buf_backup.getvalue()
+        st.session_state["backup_db_nama"] = f"Backup_WMS_HDI_MJS_{waktu_backup.strftime('%Y%m%d_%H%M')}.xlsx"
+        st.session_state["backup_db_ringkas"] = ringkasan_backup
+        st.session_state["backup_db_lengkap"] = not gagal_backup
+
+    if st.session_state.get("backup_db_bytes"):
+        if st.session_state.get("backup_db_lengkap"):
+            st.success("✅ File backup siap. Unduh lalu simpan di tempat yang aman.")
+        st.dataframe(pd.DataFrame(st.session_state.get("backup_db_ringkas", [])), hide_index=True, use_container_width=True)
+        st.download_button(
+            label="⬇️ Unduh File Backup (.xlsx)",
+            data=st.session_state["backup_db_bytes"],
+            file_name=st.session_state["backup_db_nama"],
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key="dl_backup_db",
+        )
+
 # ----------------------------------------------------------
 # TAB 4: LAPORAN MUTASI & REVERSAL TRANSAKSI SALAH
 # ----------------------------------------------------------
