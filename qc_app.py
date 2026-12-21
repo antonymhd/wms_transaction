@@ -3,6 +3,7 @@
 #   ✅ Approval QC     -> RQC.py
 #   📄 Laporan & COA   -> laporan_pengiriman.py
 #   📚 Riwayat COA     -> riwayat_coa.py (laporan bulanan COA)
+#   🛑 Hold Lot        -> hold_lot_qc.py (hold / lepas hold lot di rak)
 # Login memakai PIN RQC; menu Laporan & COA ikut terkunci sampai login.
 # Hanya halaman yang dipilih yang dijalankan (lebih ringan daripada st.tabs).
 import streamlit as st
@@ -22,6 +23,7 @@ halaman = st.navigation(
         st.Page("RQC.py", title="Approval QC", icon="✅", default=True),
         st.Page("laporan_pengiriman.py", title="Laporan & COA", icon="📄"),
         st.Page("riwayat_coa.py", title="Riwayat COA", icon="📚"),
+        st.Page("hold_lot_qc.py", title="Hold Lot", icon="🛑"),
     ]
 )
 
