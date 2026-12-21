@@ -30,10 +30,20 @@ def urutan_produksi(lot):
     return tgl.toordinal() * 3 + (int(m.group(2)) - 1)
 
 
+def rentang_produksi(lot):
+    """
+    (urut_awal, urut_akhir) sebuah lot. Palet campur 2 lot (`4B2151226 + 4D3151226`, transisi shift)
+    mencakup kedua shift-nya, sehingga tetap menyambung dengan lot sebelum & sesudahnya.
+    None bila tidak ada bagian yang berformat lot produksi.
+    """
+    nilai = [u for u in (urutan_produksi(p) for p in str(lot or "").split("+")) if u is not None]
+    return (min(nilai), max(nilai)) if nilai else None
+
+
 def _kunci_urut(lot, tgl_sort) -> int:
-    u = urutan_produksi(lot)
-    if u is not None:
-        return u
+    r = rentang_produksi(lot)
+    if r is not None:
+        return r[0]  # palet campur diurutkan menurut lot tertuanya
     if isinstance(tgl_sort, datetime):
         tgl_sort = tgl_sort.date()
     if isinstance(tgl_sort, date) and tgl_sort.year < 2090:
@@ -43,12 +53,16 @@ def _kunci_urut(lot, tgl_sort) -> int:
 
 def bersambung(lot_depan, lot_belakang) -> bool:
     """True bila lot_belakang masih satu periode produksi dengan lot_depan (sama, atau shift berikutnya)."""
-    if str(lot_depan or "").strip() == str(lot_belakang or "").strip():
+    if str(lot_depan or "").replace(" ", "") == str(lot_belakang or "").replace(" ", ""):
         return True
-    a, b = urutan_produksi(lot_depan), urutan_produksi(lot_belakang)
+    a, b = rentang_produksi(lot_depan), rentang_produksi(lot_belakang)
+    if a is None or b is None:
+        return False
     # Dua arah: diambil dari depan urutannya maju (FIFO), dari belakang urutannya mundur (LIFO);
-    # keduanya tetap satu periode produksi selama selisihnya maksimal 1 shift.
-    return a is not None and b is not None and abs(b - a) <= 1
+    # keduanya tetap satu periode produksi selama jarak ujung terdekatnya maksimal 1 shift.
+    # Palet campur (rentang 2 shift) menjembatani lot sebelum & sesudahnya.
+    jarak = max(0, max(a[0], b[0]) - min(a[1], b[1]))
+    return jarak <= 1
 
 
 def alokasi_blok_produksi(baris: list, target_unit: int, unit_per_palet: int) -> dict:
