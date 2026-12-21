@@ -311,9 +311,33 @@ def render_produksi_vs_delivery():
         .groupby("Kategori", sort=False).sum().reindex([k for k in pvd.KATEGORI_URUT if k in {r["kategori"] for r in hasil}])
     )
     try:
-        st.bar_chart(df_kat, horizontal=True, stack=False, color=["#4fc1c6", "#e0b800"])
-    except TypeError:
-        st.bar_chart(df_kat)
+        import plotly.graph_objects as go
+
+        # Grafik batang mendatar + label angka di ujung setiap batang (nilai 0 tidak diberi label)
+        fig_kat = go.Figure()
+        for kol_nilai, warna in (("Produksi (palet)", "#4fc1c6"), ("Delivery (palet)", "#e0b800")):
+            nilai = [float(v) for v in df_kat[kol_nilai].fillna(0)]
+            fig_kat.add_trace(go.Bar(
+                y=list(df_kat.index), x=nilai, name=kol_nilai, orientation="h", marker_color=warna,
+                text=[f"{v:.1f}" if abs(v) >= 0.05 else "" for v in nilai],
+                textposition="outside", cliponaxis=False,
+                hovertemplate="%{y}: %{x:.1f} palet<extra>" + kol_nilai + "</extra>",
+            ))
+        nilai_maks = float(df_kat.max().max() or 0)
+        fig_kat.update_layout(
+            barmode="group", height=max(260, 70 * len(df_kat) + 80),
+            margin=dict(l=10, r=10, t=10, b=10),
+            legend=dict(orientation="h", yanchor="top", y=-0.08, xanchor="left", x=0),
+            xaxis=dict(range=[0, nilai_maks * 1.12 if nilai_maks > 0 else 1], gridcolor="#eeeeee"),
+            yaxis=dict(autorange="reversed"),
+            plot_bgcolor="white",
+        )
+        st.plotly_chart(fig_kat, use_container_width=True, config={"displayModeBar": False})
+    except Exception:
+        try:
+            st.bar_chart(df_kat, horizontal=True, stack=False, color=["#4fc1c6", "#e0b800"])
+        except TypeError:
+            st.bar_chart(df_kat)
 
     df_hasil = pd.DataFrame([{
         "Kategori": r["kategori"], "Part Number": r["pn"], "Produk": r["nama"],
