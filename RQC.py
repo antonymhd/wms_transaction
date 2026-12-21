@@ -7,6 +7,7 @@ import pandas as pd
 from postgrest.exceptions import APIError
 import streamlit as st
 import aturan_kemasan as _ak
+import hold_lot as _hold
 import aturan_ambil as _ambil
 from supabase import Client, create_client
 
@@ -931,6 +932,12 @@ def tentukan_sisi_ambil(pallet_lorong: list, pallet_grup: list) -> dict:
     return {"sisi": sisi, "terhalang": terhalang, "lorong_campur": lorong_campur, "label": label}
 
 
+@st.cache_data(ttl=30, show_spinner=False)
+def daftar_hold_aktif_rqc() -> list:
+    """Hold lot aktif (komplain / instruksi QC). Lot ini tidak ditawarkan untuk approval."""
+    return _hold.muat_hold_aktif(supabase)
+
+
 def agregasi_stok_bebas_per_lot(df_rak: pd.DataFrame, pn: str) -> list:
     """Mengelompokkan semua stok bebas di Kolom A-G per Lot Number secara Strict FIFO."""
     pn_clean = clean_str(pn).upper()
@@ -955,8 +962,11 @@ def agregasi_stok_bebas_per_lot(df_rak: pd.DataFrame, pn: str) -> list:
     sat_lbl = get_satuan_kemasan(pn_clean)
     lot_records = []
 
+    kunci_hold_rqc = _hold.kunci_hold(daftar_hold_aktif_rqc())
     for lot, grp_lot in sub.groupby('Lot Number', dropna=False):
         lot_clean = clean_str(lot) or "-"
+        if _hold.lot_dihold(pn_clean, lot_clean, kunci_hold_rqc):
+            continue  # lot HOLD tidak boleh di-approve
         tot_u, tot_p, tot_e = 0, 0, 0
         min_terhalang = 9999
         lokasi_badges = []
@@ -2205,6 +2215,12 @@ else:
 
     all_lot_fifo = agregasi_stok_bebas_per_lot(df_rak_all, sel_pn)
     lot_pool_map = {x["Lot Number"]: x for x in all_lot_fifo}
+    hold_item_rqc = [h for h in daftar_hold_aktif_rqc() if clean_str(h.get("part_number")).upper() == clean_str(sel_pn).upper()]
+    if hold_item_rqc:
+        st.error(
+            "🛑 **Lot HOLD (tidak ditampilkan & tidak bisa di-approve):** "
+            + "; ".join(f"`{clean_str(h.get('lot_number'))}` — {clean_str(h.get('alasan'))}" for h in hold_item_rqc)
+        )
 
     customer_rows = [r.to_dict() for _, r in df_item_customers.iterrows()]
     all_customer_names = [clean_str(r["Target Penerima"]) for r in customer_rows]
