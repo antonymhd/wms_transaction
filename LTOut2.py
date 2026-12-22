@@ -2095,22 +2095,34 @@ if undo_lt2:
                     try:
                         bak_kol = undo_lt2.get("backup_kolom") or {}
                         bak_jdw = undo_lt2.get("backup_jadwal") or []
+                        lorong_undo = undo_lt2.get("lorong_undo") or {}
+                        # UNDO per lorong: hanya lorong transaksi ini yang dipulihkan, dan ditolak bila lorong itu
+                        # sudah berubah (transaksi lain / approval QC / hold). Lorong lain di kolom yang sama aman.
+                        undo_ok, lorong_berubah = core.jalankan_undo_lorong(lorong_undo) if lorong_undo else (True, [])
+                        if not undo_ok:
+                            raise RuntimeError(
+                                f"UNDO ditolak: lorong {', '.join(lorong_berubah)} sudah berubah sejak transaksi Anda "
+                                f"(ada transaksi lain, approval QC, atau hold). Stok TIDAK diubah. "
+                                f"Lapor ke Admin Warehouse untuk koreksi."
+                            )
                         batalkan_log_transaksi(undo_lt2.get("log_ids") or [])
                         batalkan_sisipan_produksi(undo_lt2.get("sisipan_ids") or [])
-                        for k_res, recs_res in bak_kol.items():
-                            save_kolom_supabase(k_res, recs_res)
                         for rj_res in bak_jdw:
                             j_id_res = rj_res.get("id")
                             if j_id_res is not None:
-                                payload_res = copy.deepcopy(rj_res)
-                                payload_res.pop("id", None)
+                                # Hanya kolom yang diubah outbound (realisasi & status); approval QC dll. tidak ditimpa
+                                payload_res = {
+                                    k_f: rj_res.get(k_f)
+                                    for k_f in ("realisasi_pallet", "realisasi_pecahan", "realisasi_pcs", "status")
+                                    if k_f in rj_res
+                                }
                                 payload_res["updated_at"] = datetime.now(timezone.utc).isoformat()
                                 supabase.table(TBL_JADWAL_PENGIRIMAN).update(payload_res).eq("id", j_id_res).execute()
 
                         catat_log_outbound_supabase(
                             arus="KOREKSI",
                             jenis="UNDO OUTBOUND KELUAR",
-                            kolom=",".join(sorted(bak_kol.keys())) if bak_kol else "OUTBOUND",
+                            kolom=",".join(sorted(lorong_undo.keys())) if lorong_undo else "OUTBOUND",
                             baris=0,
                             produk="Pembatalan Outbound Keluar",
                             part_num="-",
@@ -4030,6 +4042,7 @@ elif st.session_state.slide == 2:
                         st.session_state.ltout2_undo_payload = {
                             "msg": msg_sukses,
                             "backup_kolom": backup_kolom,
+                            "lorong_undo": core.siapkan_undo_dari_backup(backup_kolom),
                             "backup_jadwal": backup_jadwal_rows,
                             "log_ids": [x for x in log_ids_trx if x is not None],
                         }
@@ -4217,6 +4230,7 @@ elif st.session_state.slide == 3:
                         st.session_state.ltout2_undo_payload = {
                             "msg": f"Batal muat {format_qty_label(int(p_add), int(d_add), satuan_bt)} {it_bt['Nama Produk']} kembali ke Rak {kol_bt}-{bar_bt}.",
                             "backup_kolom": backup_bt,
+                            "lorong_undo": core.siapkan_undo_dari_backup(backup_bt),
                             "backup_jadwal": bak_jdw_bt,
                             "log_ids": [log_id_bt] if log_id_bt is not None else [],
                         }
