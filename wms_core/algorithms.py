@@ -29,6 +29,7 @@ from .utils import (
     format_tag_campur_2_lot,
     get_satuan_kemasan,
     get_waktu_jkt,
+    has_tag_retur_wip,
     parse_fifo_key,
     parse_keterangan,
     parse_lifo_rank,
@@ -124,6 +125,7 @@ def hitung_kandidat_rak_inbound(
     target_lot: str = "",
     mode_fifo_retur: bool = False,
     qty_butuh: int = 0,
+    mode_retur_wip: bool = False,
 ) -> pd.DataFrame:
     """
     Urutan rekomendasi (Priority -> SubSort):
@@ -136,6 +138,9 @@ def hitung_kandidat_rak_inbound(
       2 = lorong kosong (tingkat rendah dulu: A sebelum B, lalu nomor baris).
       4 = TOLERANSI 2 JENIS: lorong berisi tepat 1 jenis item lain; yang muat seluruh qty & sisanya paling pas.
     qty_butuh: jumlah slot palet yang akan masuk (untuk aturan lot tidak terpecah). 0 = abaikan.
+    mode_retur_wip (Pengembalian WIP): 1 = ujung lot sama, 2 = ujung item sejenis lot BERAPA PUN
+          (urutan umur lot tidak dicek; palet ditandai [RETUR WIP] agar diambil dulu saat Ambil WIP),
+          3 = lorong kosong. OK Treatment & Bongkaran tetap memakai aturan umur lot.
     """
     qty_butuh = max(0, int(qty_butuh or 0))
     slot_map = {
@@ -320,6 +325,17 @@ def hitung_kandidat_rak_inbound(
                         isi_eksisting = f"{len(distinct_items)} jenis item | Lot {target_lot_clean} di ujung {sisi_clean.lower()}"
                     pos_sort = (b, pos_tk[0]) if sisi_clean == "DEPAN" else pos_tk
                     sub_sort = (0 if len(distinct_items) == 1 else 1, 0, 0, -used_cap, 0.0, pos_sort)
+                elif mode_retur_wip:
+                    # Pengembalian WIP: cukup item sejenis di ujung pintu, lot berapa pun (tanpa cek umur lot)
+                    prio = 2
+                    if len(distinct_items) == 1:
+                        status = "🟢 Gabung Item Sejenis (♻️ ditandai Retur WIP)"
+                        isi_eksisting = f"{jml_sejenis} Pallet (Lot {lot_ujung or '-'})"
+                    else:
+                        status = f"🟡 Lanjut Ekor {sisi_clean.title()} (♻️ ditandai Retur WIP)"
+                        isi_eksisting = f"{len(distinct_items)} jenis item | Ujung {sisi_clean.lower()}: Lot {lot_ujung or '-'}"
+                    pos_sort = (b, pos_tk[0]) if sisi_clean == "DEPAN" else pos_tk
+                    sub_sort = (0 if len(distinct_items) == 1 else 1, 0, 0, -used_cap, 0.0, pos_sort)
                 else:
                     krono_ujung = _ekstrak_kronologi_lot(lot_ujung)
                     if krono_target is None or krono_ujung is None:
@@ -404,6 +420,15 @@ def hitung_kandidat_rak_inbound(
                     status += " ⚠️ Lot lebih tua dari ujung"
                 if tidak_muat:
                     isi_eksisting += f" | sisa {sisa_slot_pallet} slot (tidak muat {qty_butuh})"
+                # LORONG ≥3 JENIS ITEM: pilihan terakhir. Menambah palet di ekornya membuat item di tengah
+                # lorong makin terkubur (rx_2d: "Rak Kritis, hindari inbound"). Baru direkomendasikan setelah
+                # semua lorong kosong / sejenis yang lebih bersih di zona layak habis (sebelum toleransi 2 jenis).
+                # Pengecualian: lorong sambung shift (lot sama / shift sebelumnya) tetap diutamakan.
+                if len(distinct_items) >= 3 and not sambung:
+                    zona_akhir = ZONA_TERAKHIR.get(jenis_zona_produk(target_item_clean, part_clean), 3)
+                    prio = 3
+                    zone_penalty = (zona_akhir - 0.5) if zone_penalty < zona_akhir else zone_penalty + 0.5
+                    status += " • pilihan terakhir (lorong ≥3 jenis)"
 
         if jenis_zona_produk(target_item_clean, part_clean) == "PREFORM" and k not in TINGKAT_BAWAH:
             status += " ⚠️ Preform di tingkat atas (hati-hati, berat)"
@@ -465,6 +490,7 @@ def cari_lokasi_stok_hibrida(
     exclude_staging: bool = False,
     exclude_plotted: bool = False,
     part_num: str = "",
+    utamakan_retur_wip: bool = False,
 ) -> pd.DataFrame:
     if not semua_data:
         return pd.DataFrame()
@@ -572,15 +598,19 @@ def cari_lokasi_stok_hibrida(
                 "MinPenghalang": min_penghalang,
                 "SisiAkses": sisi_akses,
                 "InfoPenghalang": info_penghalang,
+                # Palet Pengembalian WIP yang bisa langsung dijangkau (tanpa penghalang)
+                "ReturWIP": int(akses_rank in (0, 1) and any(has_tag_retur_wip(c) for c in df_group["Catatan"].tolist())),
             }
         )
 
+    kolom_urut = ["MinPenghalang", "HasBayangan", "FIFO_Key", "Pallet", "Dus", "AksesRank", "Lot Number", "Kolom", "Baris"]
+    arah_urut = [True, False, True, True, True, True, True, True, True]
+    if utamakan_retur_wip:
+        # Ambil WIP: palet retur yang menyelip di belakang lot lain diambil lebih dulu
+        kolom_urut, arah_urut = ["ReturWIP"] + kolom_urut, [False] + arah_urut
     return (
         pd.DataFrame(rekap_lokasi)
-        .sort_values(
-            by=["MinPenghalang", "HasBayangan", "FIFO_Key", "Pallet", "Dus", "AksesRank", "Lot Number", "Kolom", "Baris"],
-            ascending=[True, False, True, True, True, True, True, True, True],
-        )
+        .sort_values(by=kolom_urut, ascending=arah_urut)
         .reset_index(drop=True)
     )
 
