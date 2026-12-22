@@ -23,6 +23,7 @@ from .utils import (
     format_tag_campur_2_lot,
     get_master_konversi,
     get_satuan_kemasan,
+    TAG_RETUR_WIP,
     parse_keterangan,
     parse_qc_detail_label,
     parse_tag_campur_2_lot,
@@ -327,6 +328,14 @@ def proses_inbound_batch_transaction(transaction, doc_refs_dict, batch_items: li
                         f"Rak {k_pilih}-{b_int} memiliki item lain di posisi {sisi_masuk.lower()}, tidak boleh dikunci dari sisi {sisi_masuk.lower()}!"
                     )
 
+            catatan_alok = catatan
+            if b_item.get("retur_wip") and rak_ini:
+                # Pengembalian WIP yang ditaruh di belakang lot LAIN: tandai agar diambil dulu saat Ambil WIP
+                p_ujung_r = rak_ini[0] if sisi_masuk == "DEPAN" else rak_ini[-1]
+                lot_ujung_r = {x.strip().upper() for x in str(p_ujung_r.get("Lot Number", "")).split("+") if x.strip()}
+                if clean_str(lot_pilih).upper() not in lot_ujung_r:
+                    catatan_alok = f"{TAG_RETUR_WIP} | {catatan}".strip(" |") if clean_str(catatan) else TAG_RETUR_WIP
+
             pallets_baru = _build_pallets_inbound_alokasi(
                 k_pilih=k_pilih,
                 b_pilih=b_pilih,
@@ -336,7 +345,7 @@ def proses_inbound_batch_transaction(transaction, doc_refs_dict, batch_items: li
                 qty_p=qty_p,
                 qty_c=qty_c,
                 tipe_pecahan=tipe_pecahan,
-                catatan=catatan,
+                catatan=catatan_alok,
                 approval_qc=approval_qc,
                 palet_campur=palet_campur,
             )
