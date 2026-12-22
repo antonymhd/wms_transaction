@@ -616,13 +616,19 @@ def render_pemilihan_produk(df_master: pd.DataFrame, allow_back_to_slide1: bool 
 
         df_item = df_aktif[(df_aktif["Kategori"] == st.session_state.kategori) & (df_aktif["Gramasi"] == st.session_state.gramasi)]
 
-        def _tombol_item(idx, row):
+        def _nama_tanpa_badge(nama):
+            """Di dalam blok daerah: nama asli tanpa badge daerah (daerah sudah terbaca di judul blok)."""
+            parts = str(nama).rsplit(",", 1)
+            return f"{parts[0]}, **{parts[1].strip()}**" if len(parts) == 2 else str(nama)
+
+        def _tombol_item(idx, row, ringkas=False):
             nama_brg = row["Nama Barang"]
             part_num = _ak.bersihkan_part(row["Part Number"])
             tipe_kemasan = (_ak.badge_kemasan(part_num) + " ") if part_num else ""
+            label_nama = _nama_tanpa_badge(nama_brg) if ringkas else format_nama_warna_bold(nama_brg)
             if st.button(
                 # Part Number selalu ditampilkan: nama produk bisa sama untuk part berbeda (mis. MJS vs CK1)
-                f"{tipe_kemasan}{format_nama_warna_bold(nama_brg)}\n🔖 {part_num}",
+                f"{tipe_kemasan}{label_nama}\n🔖 {part_num}",
                 use_container_width=True,
                 key=f"btn_item_{idx}_{len(in_cart)}",
             ):
@@ -657,7 +663,7 @@ def render_pemilihan_produk(df_master: pd.DataFrame, allow_back_to_slide1: bool 
                     unsafe_allow_html=True,
                 )
                 for idx, row in anggota:
-                    _tombol_item(idx, row)
+                    _tombol_item(idx, row, ringkas=bool(kode_d))
         else:
             for idx, row in df_item.iterrows():
                 _tombol_item(idx, row)
