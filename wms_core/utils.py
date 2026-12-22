@@ -466,9 +466,24 @@ def ikon_buah(nama_barang) -> str:
     return _IKON_BUAH_MT.get(m.group(1).upper(), "") if m else ""
 
 
-def format_nama_warna_bold(nama_barang) -> str:
+_RE_VOLUME_ML = re.compile(r"(\d+(?:[.,]\d+)?\s*ml)\b", re.IGNORECASE)
+
+
+def tebalkan_volume(teks) -> str:
+    """'Preform ... 600ml, 10.8gr' -> volume (ml) dicetak tebal: 'Preform ... **600ml**, 10.8gr'."""
+    return _RE_VOLUME_ML.sub(r"**\1**", str(teks), count=1)
+
+
+def format_nama_bold(nama_barang) -> str:
+    """Nama produk: volume (ml) tebal + bagian setelah koma terakhir (warna/varian) tebal."""
     parts = str(nama_barang).rsplit(",", 1)
-    teks = f"{parts[0]}, **{parts[1].strip()}**" if len(parts) == 2 else str(nama_barang)
+    if len(parts) == 2:
+        return f"{tebalkan_volume(parts[0])}, **{parts[1].strip()}**"
+    return tebalkan_volume(nama_barang)
+
+
+def format_nama_warna_bold(nama_barang) -> str:
+    teks = format_nama_bold(nama_barang)
     ikon = ikon_buah(nama_barang)
     teks = f"{ikon} {teks}" if ikon else teks
     bdg = badge_daerah(nama_barang)
