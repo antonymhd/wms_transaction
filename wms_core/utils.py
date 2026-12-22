@@ -457,9 +457,20 @@ def badge_daerah(nama_barang) -> str:
     return BADGE_DAERAH.get(label_daerah(nama_barang), "")
 
 
+_IKON_BUAH_MT = {"B": "🍇", "A": "🍏", "R": "🍎"}   # MTB = blackcurrant, MTA = apel hijau, MTR = apel merah
+_RE_KODE_MT = re.compile(r"\bMT([A-Z])\d", re.IGNORECASE)
+
+
+def ikon_buah(nama_barang) -> str:
+    m = _RE_KODE_MT.search(str(nama_barang or ""))
+    return _IKON_BUAH_MT.get(m.group(1).upper(), "") if m else ""
+
+
 def format_nama_warna_bold(nama_barang) -> str:
     parts = str(nama_barang).rsplit(",", 1)
     teks = f"{parts[0]}, **{parts[1].strip()}**" if len(parts) == 2 else str(nama_barang)
+    ikon = ikon_buah(nama_barang)
+    teks = f"{ikon} {teks}" if ikon else teks
     bdg = badge_daerah(nama_barang)
     return f"**{bdg}** · {teks}" if bdg else teks
 
