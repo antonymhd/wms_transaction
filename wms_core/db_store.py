@@ -20,6 +20,8 @@ from .config import (
 )
 from .utils import (
     _parse_dt_wib,
+    _parse_pasangan_lot_qty,
+    parse_tag_porsi_lot,
     _safe_int_val,
     clean_str,
     ekstrak_gramasi,
@@ -563,23 +565,36 @@ def catat_log_mutasi(jenis, kolom, baris, produk, part_num, no_lot, pallet_utuh,
         pass
 
 
-def get_log_inbound_shift_hari_ini(tanggal_target, shift_num: str) -> pd.DataFrame:
+def _rentang_shift_utc(tanggal_target, shift_num: str):
     wib_tz = timezone(timedelta(hours=7))
     s_clean = str(shift_num).strip()
+    jam_mulai = {"1": 6, "2": 14}.get(s_clean, 22)
+    start_wib = datetime(tanggal_target.year, tanggal_target.month, tanggal_target.day, jam_mulai, 0, 0, tzinfo=wib_tz)
+    end_wib = start_wib + timedelta(hours=8)
+    return start_wib.astimezone(timezone.utc).isoformat(), end_wib.astimezone(timezone.utc).isoformat()
 
-    if s_clean == "1":
-        start_wib = datetime(tanggal_target.year, tanggal_target.month, tanggal_target.day, 6, 0, 0, tzinfo=wib_tz)
-        end_wib = datetime(tanggal_target.year, tanggal_target.month, tanggal_target.day, 14, 0, 0, tzinfo=wib_tz)
-    elif s_clean == "2":
-        start_wib = datetime(tanggal_target.year, tanggal_target.month, tanggal_target.day, 14, 0, 0, tzinfo=wib_tz)
-        end_wib = datetime(tanggal_target.year, tanggal_target.month, tanggal_target.day, 22, 0, 0, tzinfo=wib_tz)
-    else:
-        start_wib = datetime(tanggal_target.year, tanggal_target.month, tanggal_target.day, 22, 0, 0, tzinfo=wib_tz)
-        end_wib = start_wib + timedelta(hours=8)
 
-    start_utc = start_wib.astimezone(timezone.utc).isoformat()
-    end_utc = end_wib.astimezone(timezone.utc).isoformat()
+_RE_KOMPOSISI_CAMPUR_LOG = re.compile(r"Campur\s*2\s*Lot\s*:\s*([^|\]]+)", re.IGNORECASE)
+_KOLOM_SUMMARY = ["Lokasi Rak", "Nama Item", "Part Number", "No. Lot", "Qty Palet", "Qty Pecahan", "Komposisi"]
 
+
+def komposisi_lot_dari_log(keterangan) -> list:
+    """
+    Rincian isi per lot pada log palet campur 2 lot:
+    - inbound   : '... | Campur 2 Lot: A=4 + B=17'
+    - pengambilan: '... [PORSI LOT: A=4 + B=6]' (porsi yang benar-benar diambil)
+    """
+    teks = str(keterangan or "")
+    porsi = parse_tag_porsi_lot(teks)
+    if porsi:
+        return porsi
+    m = _RE_KOMPOSISI_CAMPUR_LOG.search(teks)
+    return _parse_pasangan_lot_qty(m.group(1)) if m else []
+
+
+def _rekap_log_operator_shift(tanggal_target, shift_num: str, arus_wajib: str, cocok_jenis) -> pd.DataFrame:
+    """Rekap log input operator lapangan (berlabel "(Remote)") pada 1 shift; log Admin, UNDO & batal tidak ikut."""
+    start_utc, end_utc = _rentang_shift_utc(tanggal_target, shift_num)
     try:
         res = (
             supabase.table(DB_LOG_MUTASI)
@@ -597,37 +612,44 @@ def get_log_inbound_shift_hari_ini(tanggal_target, shift_num: str) -> pd.DataFra
     for r in rows:
         arus = clean_str(r.get("arus")).upper()
         jenis = clean_str(r.get("jenis_transaksi")).upper()
-        if arus != "MASUK" or "UNDO" in jenis or "BATAL" in jenis or "REVERSAL" in jenis:
+        if arus != arus_wajib or "UNDO" in jenis or "BATAL" in jenis or "REVERSAL" in jenis:
             continue
-        # Khusus input operator lapangan (LTIn / LTIn2, berlabel "(Remote)"): inbound lewat aplikasi
-        # admin ("(Admin)") tidak ikut, sehingga summary ini bisa dipakai untuk mengecek input operator.
-        if "(REMOTE)" not in jenis or not ("INBOUND" in jenis or "PENGEMBALIAN WIP" in jenis):
+        if "(REMOTE)" not in jenis or not cocok_jenis(jenis):
             continue
 
         lok = clean_str(r.get("lokasi_rak")) or "-"
         nama = clean_str(r.get("nama_produk")) or "-"
         pn = clean_str(r.get("part_number")).upper() or "-"
         lot = clean_str(r.get("lot_number")).upper() or "-"
-        qty_p = _safe_int_val(r.get("mutasi_pallet"), 0)
-        qty_d = _safe_int_val(r.get("mutasi_pecahan"), 0)
-
         key = (lok, nama, pn, lot)
         if key not in rekap_map:
             rekap_map[key] = {
-                "Lokasi Rak": lok,
-                "Nama Item": nama,
-                "Part Number": pn,
-                "No. Lot": lot,
-                "Qty Palet": 0,
-                "Qty Pecahan": 0,
+                "Lokasi Rak": lok, "Nama Item": nama, "Part Number": pn, "No. Lot": lot,
+                "Qty Palet": 0, "Qty Pecahan": 0, "Komposisi": [],
             }
-        rekap_map[key]["Qty Palet"] += qty_p
-        rekap_map[key]["Qty Pecahan"] += qty_d
+        rekap_map[key]["Qty Palet"] += _safe_int_val(r.get("mutasi_pallet"), 0)
+        rekap_map[key]["Qty Pecahan"] += _safe_int_val(r.get("mutasi_pecahan"), 0)
+        if "+" in lot:
+            komp = komposisi_lot_dari_log(r.get("keterangan") or r.get("detail_sistem"))
+            if komp:
+                rekap_map[key]["Komposisi"].append(komp)
 
     if not rekap_map:
-        return pd.DataFrame(columns=["Lokasi Rak", "Nama Item", "Part Number", "No. Lot", "Qty Palet", "Qty Pecahan"])
-
+        return pd.DataFrame(columns=_KOLOM_SUMMARY)
     return pd.DataFrame(list(rekap_map.values()))
+
+
+def get_log_inbound_shift_hari_ini(tanggal_target, shift_num: str) -> pd.DataFrame:
+    # Khusus input operator lapangan (LTIn / LTIn2): inbound reguler, retur WIP, OK treatment, bongkaran.
+    return _rekap_log_operator_shift(
+        tanggal_target, shift_num, "MASUK",
+        lambda jenis: "INBOUND" in jenis or "PENGEMBALIAN WIP" in jenis,
+    )
+
+
+def get_log_ambil_wip_shift(tanggal_target, shift_num: str) -> pd.DataFrame:
+    # Pengambilan WIP oleh operator lapangan (LTIn / LTIn2).
+    return _rekap_log_operator_shift(tanggal_target, shift_num, "KELUAR", lambda jenis: "AMBIL WIP" in jenis)
 
 
 def simpan_draft_inbound(prefix_app: str, operator_name: str, draft_payload: dict) -> bool:
