@@ -51,6 +51,7 @@ from .utils import (
     format_nama_warna_bold,
     label_daerah,
     ikon_buah,
+    format_nama_bold,
     format_tag_campur_2_lot,
     get_master_konversi,
     get_satuan_kemasan,
@@ -619,8 +620,7 @@ def render_pemilihan_produk(df_master: pd.DataFrame, allow_back_to_slide1: bool 
 
         def _nama_tanpa_badge(nama):
             """Di dalam blok daerah: nama asli tanpa badge daerah (daerah sudah terbaca di judul blok)."""
-            parts = str(nama).rsplit(",", 1)
-            teks = f"{parts[0]}, **{parts[1].strip()}**" if len(parts) == 2 else str(nama)
+            teks = format_nama_bold(nama)
             ikon = ikon_buah(nama)
             return f"{ikon} {teks}" if ikon else teks
 
