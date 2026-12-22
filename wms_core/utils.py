@@ -193,6 +193,14 @@ def tebak_lot_shift_sebelumnya(lot_sekarang: str) -> str:
     return f"{prefix}{prev_sh}{prev_tgl.strftime('%d%m%y')}"
 
 
+# Palet Pengembalian WIP yang ditaruh di belakang lot lain: diambil dulu saat Ambil WIP berikutnya
+TAG_RETUR_WIP = "[RETUR WIP]"
+
+
+def has_tag_retur_wip(catatan_str) -> bool:
+    return TAG_RETUR_WIP in str(catatan_str or "").upper()
+
+
 def format_tag_campur_2_lot(lot_lama: str, qty_lama: int, lot_baru: str, qty_baru: int) -> str:
     """Format STANDAR tag palet campur (dipakai semua aplikasi): [CAMPUR 2 LOT: LOT_LAMA=x + LOT_BARU=y]."""
     return (
