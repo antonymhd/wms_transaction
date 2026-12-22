@@ -432,11 +432,36 @@ def set_kategori(nama) -> str:
     return "LAINNYA"
 
 
+_RE_KELUARGA_DAERAH = re.compile(r"\bMT[A-Z]\d\b", re.IGNORECASE)   # MTA4, MTB4, MTR4, MTG4, ...
+_RE_SUMBAWA = re.compile(r"\b(SMW|SUMBAWA)\b", re.IGNORECASE)
+_RE_LOMBOK = re.compile(r"\b(LOB|LOMBOK)\b", re.IGNORECASE)
+BADGE_DAERAH = {"SUMBAWA": "🟦 SUMBAWA", "LOMBOK": "🟩 LOMBOK", "UMUM": "⬜ UMUM (tanpa SMW/LOB)"}
+
+
+def label_daerah(nama_barang) -> str:
+    """
+    Daerah tujuan produk cup printing yang punya varian per daerah (penulisan di master tidak seragam:
+    'SMW' / ', Sumbawa' / 'LOB' / 'Lombok'). Return 'SUMBAWA' / 'LOMBOK' / 'UMUM', atau '' bila bukan produk berdaerah.
+    """
+    nama = str(nama_barang or "")
+    if _RE_SUMBAWA.search(nama):
+        return "SUMBAWA"
+    if _RE_LOMBOK.search(nama):
+        return "LOMBOK"
+    if _RE_KELUARGA_DAERAH.search(nama):
+        return "UMUM"
+    return ""
+
+
+def badge_daerah(nama_barang) -> str:
+    return BADGE_DAERAH.get(label_daerah(nama_barang), "")
+
+
 def format_nama_warna_bold(nama_barang) -> str:
     parts = str(nama_barang).rsplit(",", 1)
-    if len(parts) == 2:
-        return f"{parts[0]}, **{parts[1].strip()}**"
-    return str(nama_barang)
+    teks = f"{parts[0]}, **{parts[1].strip()}**" if len(parts) == 2 else str(nama_barang)
+    bdg = badge_daerah(nama_barang)
+    return f"**{bdg}** · {teks}" if bdg else teks
 
 
 def get_master_konversi(df_master: pd.DataFrame, part_num: str) -> tuple[int, int]:
