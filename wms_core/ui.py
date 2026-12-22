@@ -624,10 +624,11 @@ def render_pemilihan_produk(df_master: pd.DataFrame, allow_back_to_slide1: bool 
             ikon = ikon_buah(nama)
             return f"{ikon} {teks}" if ikon else teks
 
-        def _tombol_item(idx, row, ringkas=False):
+        def _tombol_item(idx, row, ringkas=False, tanpa_kemasan=False):
             nama_brg = row["Nama Barang"]
             part_num = _ak.bersihkan_part(row["Part Number"])
-            tipe_kemasan = (_ak.badge_kemasan(part_num) + " ") if part_num else ""
+            # Di blok per kemasan (SAK / BOX) badge kemasan tidak diulang di tombol
+            tipe_kemasan = (_ak.badge_kemasan(part_num) + " ") if (part_num and not tanpa_kemasan) else ""
             label_nama = _nama_tanpa_badge(nama_brg) if ringkas else format_nama_warna_bold(nama_brg)
             if st.button(
                 # Part Number selalu ditampilkan: nama produk bisa sama untuk part berbeda (mis. MJS vs CK1)
@@ -664,6 +665,13 @@ def render_pemilihan_produk(df_master: pd.DataFrame, allow_back_to_slide1: bool 
                 kata = kata[1:]
             return " ".join(kata).strip().title()
 
+        # Preform: halaman yang berisi kemasan sak DAN box dikelompokkan per kemasan
+        def _satuan_item(row):
+            return "SAK" if str(get_satuan_kemasan(_ak.bersihkan_part(row["Part Number"]))).lower() == "sak" else "BOX"
+
+        satuan_item = {idx: _satuan_item(row) for idx, row in df_item.iterrows()}
+        per_kemasan = "PREFORM" in str(st.session_state.kategori).upper() and len(set(satuan_item.values())) > 1
+
         def _kelompok(nama):
             d = label_daerah(nama)
             if d:
@@ -674,7 +682,10 @@ def render_pemilihan_produk(df_master: pd.DataFrame, allow_back_to_slide1: bool 
                 return "RASA:" + (_rasa(nama) or "Lainnya")
             return ""
 
-        kelompok_item = {idx: _kelompok(row["Nama Barang"]) for idx, row in df_item.iterrows()}
+        kelompok_item = {
+            idx: ("KMS:" + satuan_item[idx]) if per_kemasan else _kelompok(row["Nama Barang"])
+            for idx, row in df_item.iterrows()
+        }
         if any(kelompok_item.values()):
             def _ml(nama):
                 m = re.search(r"(\d+(?:[.,]\d+)?)\s*ml", str(nama), re.IGNORECASE)
@@ -686,6 +697,8 @@ def render_pemilihan_produk(df_master: pd.DataFrame, allow_back_to_slide1: bool 
                 ("UMUM", "⬜ UMUM — label palet TANPA tulisan Sumbawa / Lombok", "#6B7280"),
                 ("PG02", "🆕 02 PG — versi terbaru", "#7C3AED"),
                 ("PG_LAMA", "Versi lama", "#9CA3AF"),
+                ("KMS:SAK", "👝 SAK", "#B45309"),
+                ("KMS:BOX", "📦 BOX", "#92400E"),
             ]
             daftar_blok += [
                 (k, k.split(":", 1)[1], "#0F766E")
@@ -704,7 +717,7 @@ def render_pemilihan_produk(df_master: pd.DataFrame, allow_back_to_slide1: bool 
                     unsafe_allow_html=True,
                 )
                 for idx, row in anggota:
-                    _tombol_item(idx, row, ringkas=True)
+                    _tombol_item(idx, row, ringkas=True, tanpa_kemasan=kode_b.startswith("KMS:"))
         else:
             for idx, row in df_item.iterrows():
                 _tombol_item(idx, row)
