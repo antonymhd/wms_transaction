@@ -1288,6 +1288,7 @@ elif st.session_state.slide == 3:
                 try:
                     qty_unit_keluar = (turun_pallet_eq * pecahan_per_pallet) + turun_dus_eq
                     info_sisi_eks = {}
+                    log_sejak_undo = datetime.now(timezone.utc).isoformat()
                     backup_dict = proses_outbound_langsung_supabase(
                         k_asal=k_pilih,
                         b_asal=b_pilih,
@@ -1373,7 +1374,10 @@ elif st.session_state.slide == 3:
                         f"📉 Sisa rak: {sisa_pallet_final} Plt {sisa_dus_final} {satuan} • 👤 {st.session_state.operator}"
                         f"{porsi_msg}{catatan_msg}"
                     )
-                    core.simpan_undo_firestore(PREFIX_APP, st.session_state.operator, backup_dict, msg_sukses, mode_label="OUTBOUND")
+                    core.simpan_undo_firestore(
+                        PREFIX_APP, st.session_state.operator, backup_dict, msg_sukses, mode_label="OUTBOUND",
+                        lorong_undo=core.siapkan_undo_dari_backup(backup_dict), log_sejak=log_sejak_undo,
+                    )
 
                     st.toast(
                         f"{st.session_state.item} • Lot {lot_pilih}: keluar {turun_pallet_eq} Plt {turun_dus_eq} {satuan} dari {k_pilih}-{b_pilih}",
