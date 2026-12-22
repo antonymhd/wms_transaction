@@ -2,7 +2,7 @@ import time
 # wms_core/ui.py
 import hmac
 import re
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 import pandas as pd
 import streamlit as st
@@ -13,6 +13,9 @@ from .algorithms import hitung_kandidat_rak_inbound
 from .config import BARIS_RAK_UTAMA, NAMA_DATABASE, PART_KHUSUS_TOP_TIER, db
 from .db_store import (
     _sync_kolom_to_supabase,
+    jalankan_undo_lorong,
+    siapkan_undo_lorong,
+    tandai_log_dibatalkan,
     catat_log_mutasi,
     get_all_racking_data,
     get_df_master_terfilter,
@@ -302,11 +305,25 @@ def render_header_dan_undo(app_title, accent_color, prefix_app, mode_badge="", r
                 with c_u1:
                     st.markdown('<div class="btn-undo">', unsafe_allow_html=True)
                     if st.button("⏪ BATALKAN (UNDO)", use_container_width=True):
-                        with st.spinner("Memulihkan posisi stok..."):
-                            kol_terdampak = []
-                            for kol, dat in undo_rec.get("undo_dict", {}).items():
-                                _sync_kolom_to_supabase(kol, dat)
-                                kol_terdampak.append(kol)
+                        lorong_undo = undo_rec.get("lorong_undo") or {}
+                        undo_ok, lorong_berubah = False, []
+                        with st.spinner("Memeriksa & memulihkan posisi stok..."):
+                            if lorong_undo:
+                                undo_ok, lorong_berubah = jalankan_undo_lorong(lorong_undo)
+                        if not lorong_undo:
+                            st.error(
+                                "❌ Data UNDO transaksi ini tersimpan dengan format lama dan tidak bisa dipakai. "
+                                "Stok TIDAK diubah. Lapor ke Admin Warehouse untuk koreksi."
+                            )
+                        elif not undo_ok:
+                            st.error(
+                                f"❌ UNDO ditolak: lorong **{', '.join(lorong_berubah)}** sudah berubah sejak input Anda "
+                                f"(ada transaksi lain, approval QC, atau hold). Stok TIDAK diubah. "
+                                f"Lapor ke Admin Warehouse untuk koreksi."
+                            )
+                        else:
+                            kol_terdampak = list(lorong_undo.keys())
+                            tandai_log_dibatalkan(kol_terdampak, st.session_state.operator, undo_rec.get("log_sejak", ""))
 
                             get_all_racking_data.clear()
                             tutup_undo_firestore(prefix_app, st.session_state.operator, "UNDONE")
@@ -327,7 +344,7 @@ def render_header_dan_undo(app_title, accent_color, prefix_app, mode_badge="", r
                                 f"⏪ <b>UNDO {mode_undo} - RACK NAVIGATOR</b>\n"
                                 f"━━━━━━━━━━━━━━━━━━\n"
                                 f"🧾 <b>Transaksi Dibatalkan:</b>\n{escape_html(str(undo_rec.get('action_msg', '')).replace('  ' + chr(10), chr(10)))}\n"
-                                f"📍 <b>Kolom Dipulihkan:</b> {', '.join(kol_terdampak)}\n"
+                                f"📍 <b>Lorong Dipulihkan:</b> {', '.join(kol_terdampak)}\n"
                                 f"👤 <b>Operator:</b> {escape_html(st.session_state.operator)} (Shift {shift_aktif})\n"
                                 f"🕒 <b>Waktu:</b> {get_waktu_jkt().strftime('%H:%M:%S WIB')}"
                             )
@@ -1898,7 +1915,12 @@ def render_alur_inbound_terpadu(
                     transaction = db.transaction()
 
                     try:
+                        log_sejak_undo = datetime.now(timezone.utc).isoformat()
                         backup_kolom = proses_inbound_batch_transaction(transaction, doc_refs_dict, batch_payload)
+                        lorong_undo_inb = siapkan_undo_lorong(
+                            backup_kolom,
+                            [(al["Kolom"], al["Baris"]) for b_it in batch_payload for al in b_it["alokasi_list"]],
+                        )
 
                         blok_tele_items = []
                         ringkasan_undo_items = []
@@ -2023,7 +2045,10 @@ def render_alur_inbound_terpadu(
                         get_all_racking_data.clear()
 
                         msg_sukses = "MASUK RAK  \n" + "  \n".join(ringkasan_undo_items) + f"  \n👤 {st.session_state.operator}"
-                        simpan_undo_firestore(prefix_app, st.session_state.operator, backup_kolom, msg_sukses, mode_label=mode_undo_label)
+                        simpan_undo_firestore(
+                            prefix_app, st.session_state.operator, backup_kolom, msg_sukses, mode_label=mode_undo_label,
+                            lorong_undo=lorong_undo_inb, log_sejak=log_sejak_undo,
+                        )
 
                         st.toast(ringkasan_undo_items[0] if len(ringkasan_undo_items) == 1 else f"{len(ringkasan_undo_items)} item masuk rak.", icon="✅")
                         keys_clear = [
@@ -2164,6 +2189,7 @@ def render_alur_pengambilan_terpadu(
                 transaction = db.transaction()
 
                 try:
+                    log_sejak_undo = datetime.now(timezone.utc).isoformat()
                     data_sebelum_update = proses_pengambilan_stok(
                         transaction,
                         doc_ref,
@@ -2225,7 +2251,9 @@ def render_alur_pengambilan_terpadu(
                         f"📉 Sisa rak: {sisa_pallet_final} Plt {sisa_dus_final} {satuan} • 👤 {st.session_state.operator}"
                     )
                     simpan_undo_firestore(
-                        prefix_app, st.session_state.operator, {k_pilih: data_sebelum_update}, msg_sukses, mode_label=mode_undo_label
+                        prefix_app, st.session_state.operator, {k_pilih: data_sebelum_update}, msg_sukses, mode_label=mode_undo_label,
+                        lorong_undo=siapkan_undo_lorong({str(k_pilih).upper(): data_sebelum_update}, [(k_pilih, b_pilih)]),
+                        log_sejak=log_sejak_undo,
                     )
 
                     st.toast(msg_sukses, icon="✅")
