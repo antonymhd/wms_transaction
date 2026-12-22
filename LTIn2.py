@@ -235,7 +235,7 @@ elif st.session_state.mode_transaksi == "WIP":
 
         with st.spinner("🔍 Memindai posisi lorong depan & belakang..."):
             semua_data = core.get_all_racking_data()
-            df_rekap = core.cari_lokasi_stok_hibrida(semua_data, st.session_state.item)
+            df_rekap = core.cari_lokasi_stok_hibrida(semua_data, st.session_state.item, utamakan_retur_wip=True)
 
             if df_rekap.empty:
                 st.error("❌ Stok WIP untuk item ini tidak ditemukan di seluruh rak!")
@@ -253,6 +253,8 @@ elif st.session_state.mode_transaksi == "WIP":
                         akses_badge = f"⚠️ TERHALANG {row.get('MinPenghalang', 0)} PALET ({sisi_str})"
                         prioritas_label = f"🚧 PERLU LANGSIR ({row.get('InfoPenghalang', '-')})"
 
+                    if int(row.get('ReturWIP', 0) or 0):
+                        prioritas_label = "♻️ AMBIL DULU — PALET RETUR WIP"
                     catatan_raw = row.get('Catatan') or ""
                     satuan_row = row.get('Satuan', '')
                     komp_cmp = core.parse_tag_campur_2_lot(catatan_raw) if hasattr(core, "parse_tag_campur_2_lot") else []
@@ -262,6 +264,7 @@ elif st.session_state.mode_transaksi == "WIP":
                         if len(komp_cmp) >= 2
                         else ""
                     )
+                    catatan_bersih = catatan_bersih.replace("[RETUR WIP]", "").strip(" |")  # sudah tampil sebagai label
                     catatan_label = f"\n🔖 Catatan: {catatan_bersih}" if catatan_bersih else ""
 
                     btn_label = f"📍 RAK {row['Kolom']}-{row['Baris']}  |  🏷️ Lot: {row['Lot Number']}\n"
