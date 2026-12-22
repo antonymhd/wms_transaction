@@ -637,33 +637,71 @@ def render_pemilihan_produk(df_master: pd.DataFrame, allow_back_to_slide1: bool 
                 st.session_state.slide = 5
                 st.rerun()
 
-        daerah_item = {idx: label_daerah(row["Nama Barang"]) for idx, row in df_item.iterrows()}
-        if any(daerah_item.values()):
-            # Halaman berisi produk bervarian daerah (MTA4/MTB4/MTR4/MTG4 ...): dikelompokkan per daerah
-            # sesuai tulisan di label palet, lalu diurutkan per ukuran (ml) dan nama.
+        # Halaman berisi produk bervarian (daerah MTA4/MTB4 ..., atau versi 02 PG) dikelompokkan per blok,
+        # lalu diurutkan per ukuran (ml) dan nama. Halaman lain tetap daftar biasa.
+        def _dasar_versi(nama):
+            return re.sub(r"\s+", " ", re.sub(r"\b0\d\s*(PG|REPLIKA)\b", "", str(nama), flags=re.IGNORECASE)).strip().upper()
+
+        semua_nama = [str(r["Nama Barang"]) for _, r in df_item.iterrows()]
+        dasar_02pg = {_dasar_versi(n) for n in semua_nama if re.search(r"\b02\s*PG\b", n, re.IGNORECASE)}
+
+        # Item berkode customer di akhir nama, mis. "Panther Grape (BTU)": dikelompokkan per rasa
+        _RE_KODE_AKHIR = re.compile(r"\(\s*[A-Z]{2,4}\s*\)\s*$")
+        nama_berkode = [n for n in semua_nama if _RE_KODE_AKHIR.search(n.rsplit(",", 1)[-1])]
+        kata_merek = None
+        if len(nama_berkode) >= 2:
+            kata_pertama = {n.rsplit(",", 1)[-1].strip().split(" ")[0].upper() for n in nama_berkode}
+            kata_merek = kata_pertama.pop() if len(kata_pertama) == 1 else None
+
+        def _rasa(nama):
+            seg = _RE_KODE_AKHIR.sub("", str(nama).rsplit(",", 1)[-1])
+            seg = re.sub(r"\bND\b", "", seg, flags=re.IGNORECASE)
+            kata = seg.split()
+            if kata_merek and kata and kata[0].upper() == kata_merek:
+                kata = kata[1:]
+            return " ".join(kata).strip().title()
+
+        def _kelompok(nama):
+            d = label_daerah(nama)
+            if d:
+                return d
+            if dasar_02pg:
+                return "PG02" if re.search(r"\b02\s*PG\b", str(nama), re.IGNORECASE) else "PG_LAMA"
+            if len(nama_berkode) >= 2 and _RE_KODE_AKHIR.search(str(nama).rsplit(",", 1)[-1]):
+                return "RASA:" + (_rasa(nama) or "Lainnya")
+            return ""
+
+        kelompok_item = {idx: _kelompok(row["Nama Barang"]) for idx, row in df_item.iterrows()}
+        if any(kelompok_item.values()):
             def _ml(nama):
                 m = re.search(r"(\d+(?:[.,]\d+)?)\s*ml", str(nama), re.IGNORECASE)
                 return float(m.group(1).replace(",", ".")) if m else 0.0
 
-            blok_daerah = [
+            daftar_blok = [
                 ("SUMBAWA", "🟦 SUMBAWA — label palet tertulis Sumbawa / SMW", "#1D4ED8"),
                 ("LOMBOK", "🟩 LOMBOK — label palet tertulis Lombok / LOB", "#15803D"),
                 ("UMUM", "⬜ UMUM — label palet TANPA tulisan Sumbawa / Lombok", "#6B7280"),
-                ("", "Item lainnya", "#6B7280"),
+                ("PG02", "🆕 02 PG — versi terbaru", "#7C3AED"),
+                ("PG_LAMA", "Versi lama", "#9CA3AF"),
             ]
-            for kode_d, judul_d, warna_d in blok_daerah:
-                anggota = [(idx, row) for idx, row in df_item.iterrows() if daerah_item.get(idx, "") == kode_d]
+            daftar_blok += [
+                (k, k.split(":", 1)[1], "#0F766E")
+                for k in sorted({v for v in kelompok_item.values() if v.startswith("RASA:")})
+            ]
+            daftar_blok.append(("", "Item lainnya", "#6B7280"))
+            for kode_b, judul_b, warna_b in daftar_blok:
+                anggota = [(idx, row) for idx, row in df_item.iterrows() if kelompok_item.get(idx, "") == kode_b]
                 if not anggota:
                     continue
                 anggota.sort(key=lambda x: (_ml(x[1]["Nama Barang"]), str(x[1]["Nama Barang"]).upper()))
                 st.markdown(
-                    f"<div style='border-left:6px solid {warna_d}; padding:4px 10px; margin:14px 0 6px 0; "
-                    f"font-weight:800; font-size:16px;'>{judul_d} <span style='font-weight:400; opacity:.7;'>"
+                    f"<div style='border-left:6px solid {warna_b}; padding:4px 10px; margin:14px 0 6px 0; "
+                    f"font-weight:800; font-size:16px;'>{judul_b} <span style='font-weight:400; opacity:.7;'>"
                     f"({len(anggota)} item)</span></div>",
                     unsafe_allow_html=True,
                 )
                 for idx, row in anggota:
-                    _tombol_item(idx, row, ringkas=bool(kode_d))
+                    _tombol_item(idx, row, ringkas=True)
         else:
             for idx, row in df_item.iterrows():
                 _tombol_item(idx, row)
