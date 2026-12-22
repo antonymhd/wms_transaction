@@ -595,7 +595,11 @@ def get_log_inbound_shift_hari_ini(tanggal_target, shift_num: str) -> pd.DataFra
     for r in rows:
         arus = clean_str(r.get("arus")).upper()
         jenis = clean_str(r.get("jenis_transaksi")).upper()
-        if arus != "MASUK" or "INBOUND" not in jenis or "UNDO" in jenis or "BATAL" in jenis:
+        if arus != "MASUK" or "UNDO" in jenis or "BATAL" in jenis or "REVERSAL" in jenis:
+            continue
+        # Khusus input operator lapangan (LTIn / LTIn2, berlabel "(Remote)"): inbound lewat aplikasi
+        # admin ("(Admin)") tidak ikut, sehingga summary ini bisa dipakai untuk mengecek input operator.
+        if "(REMOTE)" not in jenis or not ("INBOUND" in jenis or "PENGEMBALIAN WIP" in jenis):
             continue
 
         lok = clean_str(r.get("lokasi_rak")) or "-"
