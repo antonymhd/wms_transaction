@@ -49,6 +49,7 @@ from .utils import (
     clean_str,
     escape_html,
     format_nama_warna_bold,
+    label_daerah,
     format_tag_campur_2_lot,
     get_master_konversi,
     get_satuan_kemasan,
@@ -479,6 +480,27 @@ def render_login_operator(
                         st.error(f"❌ {res}")
 
 
+def render_cocokkan_label_palet(nama_barang, part_number):
+    """Produk yang punya varian per daerah (MTA4/MTB4/MTR4/MTG4 ...): minta operator mencocokkan label palet."""
+    daerah = label_daerah(nama_barang)
+    if not daerah:
+        return
+    warna = {"SUMBAWA": ("#1D4ED8", "rgba(29,78,216,0.10)"), "LOMBOK": ("#15803D", "rgba(21,128,61,0.10)")}.get(
+        daerah, ("#6B7280", "rgba(107,114,128,0.10)")
+    )
+    teks_daerah = (
+        f"tertulis <b>{daerah}</b>" if daerah != "UMUM" else "<b>TIDAK</b> ada tulisan Sumbawa / Lombok"
+    )
+    st.markdown(
+        f"<div style='border:2px solid {warna[0]}; background:{warna[1]}; border-radius:10px; padding:10px 14px; margin:6px 0;'>"
+        f"⚠️ <b>Produk ini punya varian per daerah.</b> Cocokkan dengan label palet sebelum lanjut:<br>"
+        f"🔖 Part Number <span style='font-size:19px; font-weight:800; letter-spacing:1px;'>{escape_html(part_number)}</span>"
+        f"<br>📍 Label palet {teks_daerah}"
+        f"</div>",
+        unsafe_allow_html=True,
+    )
+
+
 def render_pemilihan_produk(df_master: pd.DataFrame, allow_back_to_slide1: bool = True, back_label: str = "🔙 GANTI AKSI"):
     if df_master is not None and not df_master.empty:
         st.session_state["_cached_df_master"] = df_master
@@ -733,6 +755,7 @@ def render_alur_inbound_terpadu(
         badge_ke = f" (Item ke-{item_ke} dari {max_items})" if max_items > 1 else ""
         st.markdown(f"### {judul_inbound}{badge_ke}")
         st.info(format_nama_warna_bold(st.session_state.item))
+        render_cocokkan_label_palet(st.session_state.item, st.session_state.pilih_part)
         part_aktif_s5 = str(st.session_state.pilih_part).strip().upper()
         if part_aktif_s5 in PART_KHUSUS_TOP_TIER:
             st.caption("🏗️ *Item Zona Khusus: Utama di Rak F5–F16, cadangan di E1–E4 & G17–G28.*")
@@ -2101,6 +2124,7 @@ def render_alur_pengambilan_terpadu(
     st.markdown(f"### {judul_ambil}")
     with st.container(border=True):
         st.markdown(format_nama_warna_bold(st.session_state.item))
+        render_cocokkan_label_palet(st.session_state.item, st.session_state.pilih_part)
         st.markdown(f"**Lokasi:** Rak {k_pilih}-{b_pilih}  |  **Lot:** `{lot_pilih}`")
         st.info(f"📦 **Stok Tercatat di Rak:** **{init_p} Pallet**, **{init_d} {satuan}** ({total_pcs_init:,} Pcs)")
         if len(komp_campur) >= 2:
