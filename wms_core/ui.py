@@ -615,7 +615,8 @@ def render_pemilihan_produk(df_master: pd.DataFrame, allow_back_to_slide1: bool 
         st.caption(f"{st.session_state.kategori} | {st.session_state.gramasi}")
 
         df_item = df_aktif[(df_aktif["Kategori"] == st.session_state.kategori) & (df_aktif["Gramasi"] == st.session_state.gramasi)]
-        for idx, row in df_item.iterrows():
+
+        def _tombol_item(idx, row):
             nama_brg = row["Nama Barang"]
             part_num = _ak.bersihkan_part(row["Part Number"])
             tipe_kemasan = (_ak.badge_kemasan(part_num) + " ") if part_num else ""
@@ -629,6 +630,37 @@ def render_pemilihan_produk(df_master: pd.DataFrame, allow_back_to_slide1: bool 
                 st.session_state.pilih_part = part_num
                 st.session_state.slide = 5
                 st.rerun()
+
+        daerah_item = {idx: label_daerah(row["Nama Barang"]) for idx, row in df_item.iterrows()}
+        if any(daerah_item.values()):
+            # Halaman berisi produk bervarian daerah (MTA4/MTB4/MTR4/MTG4 ...): dikelompokkan per daerah
+            # sesuai tulisan di label palet, lalu diurutkan per ukuran (ml) dan nama.
+            def _ml(nama):
+                m = re.search(r"(\d+(?:[.,]\d+)?)\s*ml", str(nama), re.IGNORECASE)
+                return float(m.group(1).replace(",", ".")) if m else 0.0
+
+            blok_daerah = [
+                ("SUMBAWA", "🟦 SUMBAWA — label palet tertulis Sumbawa / SMW", "#1D4ED8"),
+                ("LOMBOK", "🟩 LOMBOK — label palet tertulis Lombok / LOB", "#15803D"),
+                ("UMUM", "⬜ UMUM — label palet TANPA tulisan Sumbawa / Lombok", "#6B7280"),
+                ("", "Item lainnya", "#6B7280"),
+            ]
+            for kode_d, judul_d, warna_d in blok_daerah:
+                anggota = [(idx, row) for idx, row in df_item.iterrows() if daerah_item.get(idx, "") == kode_d]
+                if not anggota:
+                    continue
+                anggota.sort(key=lambda x: (_ml(x[1]["Nama Barang"]), str(x[1]["Nama Barang"]).upper()))
+                st.markdown(
+                    f"<div style='border-left:6px solid {warna_d}; padding:4px 10px; margin:14px 0 6px 0; "
+                    f"font-weight:800; font-size:16px;'>{judul_d} <span style='font-weight:400; opacity:.7;'>"
+                    f"({len(anggota)} item)</span></div>",
+                    unsafe_allow_html=True,
+                )
+                for idx, row in anggota:
+                    _tombol_item(idx, row)
+        else:
+            for idx, row in df_item.iterrows():
+                _tombol_item(idx, row)
 
 
 def _bangun_payload_draft_inbound(in_cart: list, last_slide: int) -> dict:
