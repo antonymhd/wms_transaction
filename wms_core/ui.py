@@ -347,7 +347,7 @@ def render_header_dan_undo(app_title, accent_color, prefix_app, mode_badge="", r
                                 + str(undo_rec.get("action_msg", "")).replace("  \n", " | "),
                             )
                             pesan_undo = (
-                                f"⏪ <b>UNDO {mode_undo} - RACK NAVIGATOR</b>\n"
+                                f"⏪ <b>RMS · UNDO {mode_undo}</b>\n"
                                 f"━━━━━━━━━━━━━━━━━━\n"
                                 f"🧾 <b>Transaksi Dibatalkan:</b>\n{escape_html(str(undo_rec.get('action_msg', '')).replace('  ' + chr(10), chr(10)))}\n"
                                 f"📍 <b>Lorong Dipulihkan:</b> {', '.join(kol_terdampak)}\n"
@@ -805,7 +805,7 @@ def _parse_lot_bongkaran_awal(lot_str: str, default_date):
 
 def render_alur_inbound_terpadu(
     prefix_app, judul_inbound, default_sisi_masuk: str = "BELAKANG",
-    jenis_log: str = "INBOUND (Remote)", judul_tele: str = "INBOUND - RACK NAVIGATOR",
+    jenis_log: str = "INBOUND (Remote)", judul_tele: str = "RMS · INBOUND",
     mode_undo_label: str = "INBOUND", reset_keys=None, max_items: int = 2,
     df_master=None,
 ):
@@ -1390,6 +1390,7 @@ def render_alur_inbound_terpadu(
                             target_lot=lot_aktif,
                             mode_fifo_retur=is_retur_fifo,
                             qty_butuh=total_slot_butuh,
+                            mode_retur_wip=str(it_data.get("jenis_inbound") or "").upper() == "RETUR_WIP",
                         )
                         in_is_sac = _ak.is_satuan_sak(part_aktif)
                         for loc_lw, alasan_lw in (df_kandidat.attrs.get("lanjutan_dilewati") or []):
@@ -1887,6 +1888,7 @@ def render_alur_inbound_terpadu(
                         target_lot=lot_aktif,
                         mode_fifo_retur=is_retur_fifo,
                         qty_butuh=max(0, sisa_p_belum) + (1 if sisa_c_belum > 0 else 0),
+                        mode_retur_wip=str(it_data.get("jenis_inbound") or "").upper() == "RETUR_WIP",
                     )
                     rak_sudah_dipakai = {f"{x['Kolom']}-{x['Baris']}" for x in alokasi_aktual}
 
@@ -2026,6 +2028,7 @@ def render_alur_inbound_terpadu(
                                 "catatan": catatan_operator,
                                 "sisi_masuk": it_data.get("in_sisi_masuk", default_sisi_masuk),
                                 "approval_qc": label_qc_awal,
+                                "retur_wip": str(it_data.get("jenis_inbound") or "").upper() == "RETUR_WIP",
                             }
                         )
 
@@ -2532,7 +2535,7 @@ def buat_gambar_summary_inbound(df_rekap: pd.DataFrame, shift_num: str, tanggal_
     )
     draw.text(
         (margin_x, 62),
-        f"Rack Navigator WMS  |  Input operator LTIn/LTIn2  |  Dicetak: {waktu_cetak}",
+        f"RMS HDI MJS  |  Input operator LTIn/LTIn2  |  Dicetak: {waktu_cetak}",
         fill=(255, 237, 213) if is_wip else (209, 250, 229),
         font=font_sub,
     )
