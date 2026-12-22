@@ -13,6 +13,7 @@ from .algorithms import hitung_kandidat_rak_inbound
 from .config import BARIS_RAK_UTAMA, NAMA_DATABASE, PART_KHUSUS_TOP_TIER, db
 from .db_store import (
     _sync_kolom_to_supabase,
+    get_log_ambil_wip_shift,
     jalankan_undo_lorong,
     siapkan_undo_lorong,
     tandai_log_dibatalkan,
@@ -54,6 +55,8 @@ from .utils import (
     get_waktu_jkt,
     kirim_notif_telegram,
     parse_tag_campur_2_lot,
+    format_tag_porsi_lot,
+    hitung_porsi_ambil_campur,
     strip_tag_campur_2_lot,
 )
 
@@ -2215,6 +2218,13 @@ def render_alur_pengambilan_terpadu(
                         teks_keterangan += f" [Koreksi Fisik dari {sisa_p_hitung}P {sisa_d_hitung}{satuan[0]}]"
                     if catatan_operator.strip():
                         teks_keterangan += f" | Catatan: {catatan_operator.strip()}"
+                    if len(komp_campur) >= 2 and pcs_per_pecahan > 0:
+                        # Palet campur 2 lot: catat porsi per lot yang diambil (lot lama habis dulu / FIFO)
+                        unit_campur = sum(int(q) for _, q in komp_campur)
+                        unit_ambil = min(unit_campur, max(0, int(selisih_pcs_total) // int(pcs_per_pecahan)))
+                        tag_porsi = format_tag_porsi_lot(hitung_porsi_ambil_campur(catatan_rak_lama, unit_ambil)["ambil"])
+                        if tag_porsi:
+                            teks_keterangan += f" | {tag_porsi}"
 
                     catat_log_mutasi(
                         jenis_log,
@@ -2311,7 +2321,13 @@ def _wrap_text_lines(text: str, max_chars: int) -> list:
     return lines or ["-"]
 
 
-def buat_gambar_summary_inbound(df_rekap: pd.DataFrame, shift_num: str, tanggal_dt) -> bytes:
+def _teks_komposisi_campur(daftar_komposisi: list, satuan: str) -> list:
+    """[[(lot, 4), (lot, 6)], ...] -> ['4b+6b', ...]  (b = box/dus, s = sak)."""
+    hrf = "s" if str(satuan).strip().lower() == "sak" else "b"
+    return ["+".join(f"{int(q)}{hrf}" for _, q in komp) for komp in (daftar_komposisi or []) if komp]
+
+
+def buat_gambar_summary_inbound(df_rekap: pd.DataFrame, shift_num: str, tanggal_dt, jenis: str = "INBOUND") -> bytes:
     from PIL import Image, ImageDraw
 
     bulan_id = [
@@ -2328,7 +2344,7 @@ def buat_gambar_summary_inbound(df_rekap: pd.DataFrame, shift_num: str, tanggal_
     font_td_bold = _load_pil_font(17, bold=True)
 
     margin_x = 30
-    col_widths = [50, 125, 400, 165, 195, 125, 150]
+    col_widths = [50, 125, 400, 165, 195, 125, 185]
     headers = ["No", "Lokasi Rak", "Nama Item", "Part Number", "No. Lot", "Qty Palet", "Qty Sak/Dus"]
     table_w = sum(col_widths)
     img_w = table_w + (margin_x * 2)
@@ -2350,10 +2366,15 @@ def buat_gambar_summary_inbound(df_rekap: pd.DataFrame, shift_num: str, tanggal_
         else:
             tot_dus += qd
 
-        pec_txt = f"{qd} {satuan}" if qd > 0 else "-"
+        komp_txt = _teks_komposisi_campur(r.get("Komposisi") if isinstance(r.get("Komposisi"), list) else [], satuan)
+        if komp_txt:
+            # Palet campur 2 lot: tampilkan isi per lot, mis. 4b+6b (box/dus) atau 2s+14s (sak)
+            pec_lines = komp_txt
+        else:
+            pec_lines = [f"{qd} {satuan}" if qd > 0 else "-"]
         item_lines = _wrap_text_lines(str(r.get("Nama Item") or "-"), max_chars=35)
         lot_lines = _wrap_text_lines(lot_str, max_chars=17)
-        max_baris_teks = max(len(item_lines), len(lot_lines))
+        max_baris_teks = max(len(item_lines), len(lot_lines), len(pec_lines))
         row_h = max(46, max_baris_teks * 24 + 20)
 
         rows_prepared.append(
@@ -2364,7 +2385,7 @@ def buat_gambar_summary_inbound(df_rekap: pd.DataFrame, shift_num: str, tanggal_
                 "pn": pn,
                 "lot_lines": lot_lines,
                 "palet": f"{qp} Palet",
-                "pecahan": pec_txt,
+                "pecahan_lines": pec_lines,
                 "height": row_h,
             }
         )
@@ -2379,22 +2400,29 @@ def buat_gambar_summary_inbound(df_rekap: pd.DataFrame, shift_num: str, tanggal_
     img = Image.new("RGB", (img_w, img_h), color=(255, 255, 255))
     draw = ImageDraw.Draw(img)
 
-    draw.rectangle([0, 0, img_w, header_banner_h], fill=(6, 95, 70))
+    is_wip = str(jenis).upper() == "WIP"
+    judul_jenis = "Pengambilan WIP" if is_wip else "Hasil Inbound"
+    warna_banner = (146, 64, 14) if is_wip else (6, 95, 70)
+    warna_th = (217, 119, 6) if is_wip else (16, 185, 129)
+    warna_teks_tot = (146, 64, 14) if is_wip else (6, 95, 70)
+    warna_bg_tot = (255, 251, 235) if is_wip else (236, 253, 245)
+
+    draw.rectangle([0, 0, img_w, header_banner_h], fill=warna_banner)
     draw.text(
         (margin_x, 20),
-        f"Hasil Inbound Shift {shift_num} — Tanggal {tgl_label}",
+        f"{judul_jenis} Shift {shift_num} — Tanggal {tgl_label}",
         fill=(255, 255, 255),
         font=font_title,
     )
     draw.text(
         (margin_x, 62),
-        f"Rack Navigator WMS  |  Dicetak: {waktu_cetak}",
-        fill=(209, 250, 229),
+        f"Rack Navigator WMS  |  Input operator LTIn/LTIn2  |  Dicetak: {waktu_cetak}",
+        fill=(255, 237, 213) if is_wip else (209, 250, 229),
         font=font_sub,
     )
 
     y_curr = header_banner_h
-    draw.rectangle([margin_x, y_curr, margin_x + table_w, y_curr + th_h], fill=(16, 185, 129))
+    draw.rectangle([margin_x, y_curr, margin_x + table_w, y_curr + th_h], fill=warna_th)
     x_curr = margin_x
     for i, h_txt in enumerate(headers):
         cw = col_widths[i]
@@ -2402,14 +2430,14 @@ def buat_gambar_summary_inbound(df_rekap: pd.DataFrame, shift_num: str, tanggal_
         tw = bbox[2] - bbox[0]
         tx = x_curr + 12 if i == 2 else x_curr + (cw - tw) // 2
         draw.text((tx, y_curr + 13), h_txt, fill=(255, 255, 255), font=font_th)
-        draw.line([(x_curr, y_curr), (x_curr, y_curr + th_h)], fill=(5, 150, 105), width=1)
+        draw.line([(x_curr, y_curr), (x_curr, y_curr + th_h)], fill=warna_th, width=1)
         x_curr += cw
-    draw.line([(margin_x + table_w, y_curr), (margin_x + table_w, y_curr + th_h)], fill=(5, 150, 105), width=1)
+    draw.line([(margin_x + table_w, y_curr), (margin_x + table_w, y_curr + th_h)], fill=warna_th, width=1)
     y_curr += th_h
 
     if not rows_prepared:
         draw.rectangle([margin_x, y_curr, margin_x + table_w, y_curr + body_h], fill=(249, 250, 251), outline=(209, 213, 219))
-        msg_empty = f"Belum ada transaksi Inbound tercatat pada Shift {shift_num} tanggal {tgl_label}."
+        msg_empty = f"Belum ada transaksi {judul_jenis.replace('Hasil ', '')} tercatat pada Shift {shift_num} tanggal {tgl_label}."
         bbox = draw.textbbox((0, 0), msg_empty, font=font_td)
         tw = bbox[2] - bbox[0]
         draw.text((margin_x + (table_w - tw) // 2, y_curr + 28), msg_empty, fill=(107, 114, 128), font=font_td)
@@ -2420,7 +2448,7 @@ def buat_gambar_summary_inbound(df_rekap: pd.DataFrame, shift_num: str, tanggal_
             bg_col = (255, 255, 255) if r_idx % 2 == 0 else (243, 244, 246)
             draw.rectangle([margin_x, y_curr, margin_x + table_w, y_curr + rh], fill=bg_col)
 
-            vals = [rp["no"], rp["rak"], None, rp["pn"], None, rp["palet"], rp["pecahan"]]
+            vals = [rp["no"], rp["rak"], None, rp["pn"], None, rp["palet"], None]
             x_curr = margin_x
             for c_idx, cw in enumerate(col_widths):
                 if c_idx == 2:
@@ -2428,6 +2456,13 @@ def buat_gambar_summary_inbound(df_rekap: pd.DataFrame, shift_num: str, tanggal_
                     ty = y_curr + max(10, (rh - total_text_h) // 2)
                     for line in rp["item_lines"]:
                         draw.text((x_curr + 12, ty), line, fill=(17, 24, 39), font=font_td)
+                        ty += 24
+                elif c_idx == 6:
+                    total_pec_h = len(rp["pecahan_lines"]) * 24
+                    ty = y_curr + max(10, (rh - total_pec_h) // 2)
+                    for line in rp["pecahan_lines"]:
+                        bbox_p = draw.textbbox((0, 0), line, font=font_td)
+                        draw.text((x_curr + (cw - (bbox_p[2] - bbox_p[0])) // 2, ty), line, fill=(17, 24, 39), font=font_td)
                         ty += 24
                 elif c_idx == 4:
                     total_lot_h = len(rp["lot_lines"]) * 24
@@ -2453,14 +2488,14 @@ def buat_gambar_summary_inbound(df_rekap: pd.DataFrame, shift_num: str, tanggal_
             draw.line([(margin_x, y_curr + rh), (margin_x + table_w, y_curr + rh)], fill=(209, 213, 219), width=1)
             y_curr += rh
 
-    draw.rectangle([margin_x, y_curr, margin_x + table_w, y_curr + footer_h], fill=(236, 253, 245), outline=(16, 185, 129), width=2)
+    draw.rectangle([margin_x, y_curr, margin_x + table_w, y_curr + footer_h], fill=warna_bg_tot, outline=warna_th, width=2)
     w_label_tot = sum(col_widths[:5])
-    draw.text((margin_x + 16, y_curr + 16), f"TOTAL INBOUND SHIFT {shift_num}", fill=(6, 95, 70), font=font_th)
+    draw.text((margin_x + 16, y_curr + 16), f"TOTAL {'AMBIL WIP' if is_wip else 'INBOUND'} SHIFT {shift_num}", fill=warna_teks_tot, font=font_th)
 
     tot_p_str = f"{tot_palet} Palet"
     bbox_p = draw.textbbox((0, 0), tot_p_str, font=font_th)
     x_pal = margin_x + w_label_tot
-    draw.text((x_pal + (col_widths[5] - (bbox_p[2] - bbox_p[0])) // 2, y_curr + 16), tot_p_str, fill=(6, 95, 70), font=font_th)
+    draw.text((x_pal + (col_widths[5] - (bbox_p[2] - bbox_p[0])) // 2, y_curr + 16), tot_p_str, fill=warna_teks_tot, font=font_th)
 
     pec_parts = []
     if tot_dus > 0:
@@ -2470,7 +2505,7 @@ def buat_gambar_summary_inbound(df_rekap: pd.DataFrame, shift_num: str, tanggal_
     tot_pec_str = " + ".join(pec_parts) if pec_parts else "-"
     bbox_d = draw.textbbox((0, 0), tot_pec_str, font=font_th)
     x_pec = x_pal + col_widths[5]
-    draw.text((x_pec + (col_widths[6] - (bbox_d[2] - bbox_d[0])) // 2, y_curr + 16), tot_pec_str, fill=(6, 95, 70), font=font_th)
+    draw.text((x_pec + (col_widths[6] - (bbox_d[2] - bbox_d[0])) // 2, y_curr + 16), tot_pec_str, fill=warna_teks_tot, font=font_th)
 
     buf = BytesIO()
     img.save(buf, format="PNG")
@@ -2530,10 +2565,26 @@ def render_summary_inbound_harian():
 
     nama_file_png = f"Hasil_Inbound_Shift_{shift_aktif_lihat}_{tgl_pilih.strftime('%d-%m-%Y')}.png"
     st.download_button(
-        label=f"🖼️ UNDUH GAMBAR TABEL SHIFT {shift_aktif_lihat} (PNG)",
+        label=f"🖼️ UNDUH GAMBAR INBOUND SHIFT {shift_aktif_lihat} (PNG)",
         data=img_bytes,
         file_name=nama_file_png,
         mime="image/png",
         type="primary",
         use_container_width=True,
+    )
+
+    # Pengambilan WIP pada shift yang sama (input operator LTIn / LTIn2)
+    st.divider()
+    st.markdown(f"#### 🏭 Pengambilan WIP — Shift {shift_aktif_lihat}")
+    with st.spinner(f"Memuat data pengambilan WIP Shift {shift_aktif_lihat}..."):
+        df_wip = get_log_ambil_wip_shift(tgl_pilih, shift_aktif_lihat)
+        img_wip = buat_gambar_summary_inbound(df_wip, shift_aktif_lihat, tgl_pilih, jenis="WIP")
+    st.image(img_wip, use_container_width=True)
+    st.download_button(
+        label=f"🖼️ UNDUH GAMBAR AMBIL WIP SHIFT {shift_aktif_lihat} (PNG)",
+        data=img_wip,
+        file_name=f"Ambil_WIP_Shift_{shift_aktif_lihat}_{tgl_pilih.strftime('%d-%m-%Y')}.png",
+        mime="image/png",
+        use_container_width=True,
+        key="dl_summary_wip",
     )
