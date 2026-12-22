@@ -531,6 +531,8 @@ def catat_log_mutasi(jenis, kolom, baris, produk, part_num, no_lot, pallet_utuh,
 
     j_up = str(jenis).upper()
     arus = "KELUAR" if any(x in j_up for x in ("KELUAR", "OUTBOUND", "WIP", "STAGING")) else "MASUK"
+    if "PENGEMBALIAN WIP" in j_up or "RETUR" in j_up:
+        arus = "MASUK"  # retur WIP = barang kembali MASUK ke rak
     if "UNDO" in j_up or "PEMBATALAN" in j_up:
         arus = "KOREKSI"
 
@@ -713,11 +715,197 @@ def hapus_draft_outbound(prefix_app: str, operator_name: str):
         pass
 
 
-def simpan_undo_firestore(prefix_app: str, operator_name: str, undo_dict: dict, action_msg: str, mode_label: str):
+# ----------------------------------------------------------
+# UNDO PER LORONG (aman bila ada transaksi lain di kolom yang sama)
+# ----------------------------------------------------------
+# UNDO lama memulihkan SELURUH kolom (mis. D-1 s/d D-28) ke kondisi saat transaksi disimpan, sehingga
+# transaksi operator lain di kolom yang sama dalam 30 menit itu ikut terhapus diam-diam.
+# Sekarang UNDO hanya memulihkan lorong yang disentuh transaksi, dan DITOLAK bila lorong itu
+# sudah berubah sejak disimpan (ada transaksi lain / label QC / hold).
+_KOLOM_SIDIK_LORONG = ("Part Number", "Lot Number", "Keterangan", "Catatan", "Approval QC", "Jadwal Kirim", "Target Penerima")
+
+
+def ambil_isi_lorong(kolom_id, baris) -> list:
+    kol = clean_str(kolom_id).upper()
+    b_int = _safe_int_val(baris, 0)
+    res = (
+        supabase.table(NAMA_DATABASE).select("*")
+        .eq("kolom", kol).eq("baris", b_int)
+        .order("pallet_ke", desc=False)
+        .execute()
+    )
+    return [_row_db_to_slot_dict(r) for r in (res.data or [])]
+
+
+def sidik_lorong(slot_dicts: list) -> list:
+    """Ringkasan isi 1 lorong (urutan palet + isi + label) untuk mendeteksi perubahan."""
+    hasil = []
+    for d in slot_dicts or []:
+        if not clean_str(d.get("Part Number")):
+            continue
+        hasil.append("|".join(
+            [str(_safe_int_val(d.get("Pallet Ke"), 0))]
+            + [
+                (clean_str(d.get(k)) or ("Utuh" if k == "Keterangan" else "")).upper()
+                for k in _KOLOM_SIDIK_LORONG
+            ]
+        ))
+    return sorted(hasil)
+
+
+def siapkan_undo_dari_backup(backup_kolom: dict) -> dict:
+    """
+    Untuk transaksi yang hanya menyimpan snapshot kolom (LTOut, LTOut2): dipanggil SETELAH transaksi tersimpan.
+    Lorong yang isinya berbeda antara snapshot dan kondisi sekarang = lorong yang diubah transaksi ini.
+    """
+    hasil = {}
+    for kol_key, rows_sebelum in (backup_kolom or {}).items():
+        kol = clean_str(kol_key).replace("Kolom_", "").upper()
+        if not kol:
+            continue
+        sebelum_per_baris, sekarang_per_baris = {}, {}
+        for d in rows_sebelum or []:
+            if clean_str(d.get("Part Number")):
+                sebelum_per_baris.setdefault(_safe_int_val(d.get("Baris"), 0), []).append(d)
+        for d in _fetch_kolom_rows(kol):
+            if clean_str(d.get("Part Number")):
+                sekarang_per_baris.setdefault(_safe_int_val(d.get("Baris"), 0), []).append(d)
+        for b_int in sorted(set(sebelum_per_baris) | set(sekarang_per_baris)):
+            if b_int <= 0:
+                continue
+            sidik_skr = sidik_lorong(sekarang_per_baris.get(b_int, []))
+            if sidik_lorong(sebelum_per_baris.get(b_int, [])) != sidik_skr:
+                hasil[f"{kol}-{b_int}"] = {
+                    "kolom": kol,
+                    "baris": b_int,
+                    "sebelum": sebelum_per_baris.get(b_int, []),
+                    "sesudah": sidik_skr,
+                }
+    return hasil
+
+
+def siapkan_undo_lorong(backup_kolom: dict, daftar_lorong) -> dict:
+    """
+    Dipanggil SETELAH transaksi tersimpan. daftar_lorong = [(kolom, baris), ...] yang disentuh transaksi.
+    Menyimpan isi lorong SEBELUM transaksi (dari backup kolom) + sidik lorong SESUDAH transaksi (dibaca ulang dari DB).
+    """
+    hasil = {}
+    for kol, bar in daftar_lorong or []:
+        kol = clean_str(kol).upper()
+        b_int = _safe_int_val(bar, 0)
+        kunci = f"{kol}-{b_int}"
+        if not kol or b_int <= 0 or kunci in hasil:
+            continue
+        sebelum = [
+            d for d in (backup_kolom.get(kol) or [])
+            if _safe_int_val(d.get("Baris"), 0) == b_int and clean_str(d.get("Part Number"))
+        ]
+        hasil[kunci] = {
+            "kolom": kol,
+            "baris": b_int,
+            "sebelum": sebelum,
+            "sesudah": sidik_lorong(ambil_isi_lorong(kol, b_int)),
+        }
+    return hasil
+
+
+def _sync_lorong_to_supabase(kolom_id: str, baris, slot_dicts: list):
+    """Menulis ulang isi SATU lorong saja (lorong lain di kolom yang sama tidak disentuh)."""
+    kol = clean_str(kolom_id).upper()
+    b_int = _safe_int_val(baris, 0)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    payload_map = {}
+    for item in slot_dicts or []:
+        pn = clean_str(item.get("Part Number")).upper()
+        plt_ke = _safe_int_val(item.get("Pallet Ke"), 0)
+        if not pn or plt_ke <= 0 or _safe_int_val(item.get("Baris"), b_int) != b_int:
+            continue
+        payload_map[plt_ke] = {
+            "kolom": kol,
+            "baris": b_int,
+            "pallet_ke": plt_ke,
+            "part_number": pn,
+            "nama_produk": clean_str(item.get("Nama Produk")),
+            "lot_number": clean_str(item.get("Lot Number")),
+            "keterangan": clean_str(item.get("Keterangan")) or "Utuh",
+            "catatan": clean_str(item.get("Catatan")),
+            "approval_qc": clean_str(item.get("Approval QC")),
+            "jadwal_kirim": clean_str(item.get("Jadwal Kirim")),
+            "target_penerima": clean_str(item.get("Target Penerima")),
+            "status": clean_str(item.get("Status")) or "Terisi",
+            "updated_at": now_iso,
+        }
+    if payload_map:
+        supabase.table(NAMA_DATABASE).upsert(list(payload_map.values()), on_conflict="kolom,baris,pallet_ke").execute()
+    res_ex = (
+        supabase.table(NAMA_DATABASE).select("id,pallet_ke")
+        .eq("kolom", kol).eq("baris", b_int)
+        .execute()
+    )
+    ids_hapus = [r["id"] for r in (res_ex.data or []) if _safe_int_val(r.get("pallet_ke"), 0) not in payload_map]
+    if ids_hapus:
+        supabase.table(NAMA_DATABASE).delete().in_("id", ids_hapus).execute()
+
+
+def jalankan_undo_lorong(lorong_undo: dict):
+    """
+    Return (berhasil, lorong_berubah). Lorong dipulihkan HANYA bila semuanya belum berubah sejak transaksi disimpan;
+    bila satu saja berubah, tidak ada yang dipulihkan.
+    """
+    berubah = [
+        kunci for kunci, v in (lorong_undo or {}).items()
+        if sidik_lorong(ambil_isi_lorong(v["kolom"], v["baris"])) != list(v.get("sesudah") or [])
+    ]
+    if berubah:
+        return False, berubah
+    for v in (lorong_undo or {}).values():
+        _sync_lorong_to_supabase(v["kolom"], v["baris"], v.get("sebelum") or [])
+    return True, []
+
+
+def tandai_log_dibatalkan(daftar_lokasi, operator_name: str, sejak_iso: str) -> int:
+    """Log MASUK/KELUAR transaksi yang di-UNDO diubah jadi arus KOREKSI `[DIBATALKAN UNDO]` (jejak audit tetap ada)."""
+    lokasi_set = {clean_str(x).upper() for x in (daftar_lokasi or []) if clean_str(x)}
+    op = clean_str(operator_name)
+    if not lokasi_set or not op or not clean_str(sejak_iso):
+        return 0
+    try:
+        res = (
+            supabase.table(DB_LOG_MUTASI).select("id,jenis_transaksi,arus,lokasi_rak,operator")
+            .gte("waktu_transaksi", sejak_iso)
+            .execute()
+        )
+    except Exception:
+        return 0
+    jumlah = 0
+    for r in res.data or []:
+        jenis_lama = clean_str(r.get("jenis_transaksi"))
+        if (
+            clean_str(r.get("operator")) == op
+            and clean_str(r.get("lokasi_rak")).upper() in lokasi_set
+            and clean_str(r.get("arus")).upper() in {"MASUK", "KELUAR"}
+            and "UNDO" not in jenis_lama.upper()
+        ):
+            try:
+                supabase.table(DB_LOG_MUTASI).update({
+                    "arus": "KOREKSI",
+                    "jenis_transaksi": f"{jenis_lama} [DIBATALKAN UNDO]",
+                }).eq("id", r["id"]).execute()
+                jumlah += 1
+            except Exception:
+                pass
+    return jumlah
+
+
+def simpan_undo_firestore(prefix_app: str, operator_name: str, undo_dict: dict, action_msg: str, mode_label: str,
+                          lorong_undo: dict = None, log_sejak: str = ""):
     payload = {
         "status": "DONE",
         "mode": mode_label,
-        "undo_dict": undo_dict,
+        # Versi per lorong: snapshot kolom penuh tidak disimpan lagi (UNDO kolom penuh berbahaya)
+        "undo_dict": {} if lorong_undo else undo_dict,
+        "lorong_undo": lorong_undo or {},
+        "log_sejak": log_sejak or "",
         "action_msg": action_msg,
         "created_at": get_waktu_jkt().strftime("%Y-%m-%d %H:%M:%S"),
     }
