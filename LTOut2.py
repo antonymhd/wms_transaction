@@ -15,7 +15,7 @@ from wms_core.db_store import hapus_draft_inbound, muat_draft_inbound
 from wms_core.ui import render_alur_inbound_terpadu, render_pemilihan_produk
 
 st.set_page_config(
-    page_title="Outbound Pengiriman & QC - Rack Navigator",
+    page_title="RMS HDI MJS · Outbound Pengiriman & QC",
     layout="centered",
     initial_sidebar_state="collapsed"
 )
@@ -2047,7 +2047,7 @@ def selesaikan_jadwal_100_oke_sortir(jk_aktif: str, cust_aktif: str) -> list:
 # ==========================================================
 if st.session_state.slide == 0:
     core.render_login_operator(
-        app_title="Outbound Pengiriman & QC - Rack Navigator",
+        app_title="RMS HDI MJS · Outbound Pengiriman & QC",
         subtitle="Pengeluaran Barang Approved QC (Tercatat KELUAR)",
         accent_color="#F59E0B",
         prefix_app=PREFIX_APP,
@@ -2072,7 +2072,7 @@ badge_aktif = (
 )
 
 core.render_header_dan_undo(
-    app_title="Outbound Pengiriman & QC - Rack Navigator",
+    app_title="RMS HDI MJS · Outbound Pengiriman & QC",
     accent_color="#F59E0B",
     prefix_app=PREFIX_APP,
     mode_badge=badge_aktif,
@@ -2511,7 +2511,7 @@ elif is_bongkaran_mode:
             judul_inbound="Inbound Bongkaran (Plant Lain)",
             default_sisi_masuk="BELAKANG",
             jenis_log="INBOUND BONGKARAN (Remote)",
-            judul_tele="INBOUND BONGKARAN - RACK NAVIGATOR",
+            judul_tele="RMS · INBOUND BONGKARAN",
             mode_undo_label="INBOUND BONGKARAN",
             reset_keys=RESET_KEYS_ALL,
             max_items=2,
@@ -2884,7 +2884,7 @@ elif st.session_state.slide == 2:
                             for x in oke_sortir_final
                         ]
                         pesan_tele_os = (
-                            f"🚚 <b>OUTBOUND PENGIRIMAN (100% LUAR RAK) - RACK NAVIGATOR</b>\n"
+                            f"🚚 <b>RMS · OUTBOUND PENGIRIMAN (100% LUAR RAK)</b>\n"
                             f"━━━━━━━━━━━━━━━━━━\n"
                             f"📅 <b>Jadwal Kirim:</b> {core.escape_html(jk_aktif)}\n"
                             f"🏢 <b>Customer:</b> {core.escape_html(cust_aktif)}\n"
@@ -3982,7 +3982,7 @@ elif st.session_state.slide == 2:
                         log_ids_trx.extend(log_ids_luar)
 
                         pesan_tele = (
-                            f"🚚 <b>OUTBOUND PENGIRIMAN (KELUAR) - RACK NAVIGATOR</b>\n"
+                            f"🚚 <b>RMS · OUTBOUND PENGIRIMAN (KELUAR)</b>\n"
                             f"━━━━━━━━━━━━━━━━━━\n"
                             f"📅 <b>Jadwal Kirim:</b> {core.escape_html(jk_aktif)}\n"
                             f"🏢 <b>Customer:</b> {core.escape_html(cust_aktif)}\n"
