@@ -2469,7 +2469,10 @@ def render_summary_inbound_harian():
         format="DD/MM/YYYY",
         key="summary_tgl_pilih",
     )
-    st.caption("Pilih Shift untuk menampilkan & mengunduh gambar tabel laporan inbound:")
+    st.caption(
+        "Berisi input operator dari LTIn / LTIn2 saja (inbound reguler, retur WIP, OK treatment, bongkaran). "
+        "Inbound yang diinput lewat aplikasi admin tidak ditampilkan. Pilih Shift untuk menampilkan & mengunduh gambar tabel:"
+    )
 
     c_s1, c_s2, c_s3 = st.columns(3)
     shift_btns = [
