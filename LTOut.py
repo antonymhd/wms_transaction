@@ -14,7 +14,7 @@ from wms_core.db_store import hapus_draft_inbound, muat_draft_inbound
 from wms_core.ui import render_alur_inbound_terpadu, render_pemilihan_produk
 
 st.set_page_config(
-    page_title="Outbound Racking HDI",
+    page_title="RMS HDI MJS · Outbound",
     layout="wide",
     initial_sidebar_state="collapsed"
 )
@@ -796,7 +796,7 @@ badge_aktif = (
 )
 
 core.render_header_dan_undo(
-    app_title="Outbound Racking HDI",
+    app_title="RMS HDI MJS · Outbound",
     accent_color="#2563EB",
     prefix_app=PREFIX_APP,
     mode_badge=badge_aktif,
@@ -946,7 +946,7 @@ elif is_bongkaran_mode:
             judul_inbound="Inbound Bongkaran (Plant Lain)",
             default_sisi_masuk="BELAKANG",
             jenis_log="INBOUND BONGKARAN (Remote)",
-            judul_tele="INBOUND BONGKARAN - RACK NAVIGATOR",
+            judul_tele="RMS · INBOUND BONGKARAN",
             mode_undo_label="INBOUND BONGKARAN",
             reset_keys=RESET_KEYS_ALL,
             max_items=2,
