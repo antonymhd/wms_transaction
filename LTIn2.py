@@ -2,7 +2,7 @@
 import streamlit as st
 import wms_core as core
 
-st.set_page_config(page_title="RMS HDI MJS · Inbound & WIP (Line 2)", layout="wide", initial_sidebar_state="collapsed")
+st.set_page_config(page_title="RMS HDI MJS · Inbound & WIP", layout="wide", initial_sidebar_state="collapsed")
 core.inject_custom_css(accent_color="#10B981", accent_border="#059669", accent_bg_rgba="rgba(16, 185, 129, 0.1)")
 
 PREFIX_APP = "IN2"
@@ -90,7 +90,7 @@ def pulihkan_draft_ke_session(draft):
 # ==========================================================
 if st.session_state.slide == 0:
     core.render_login_operator(
-        app_title="RMS HDI MJS · Inbound & WIP (Line 2)",
+        app_title="RMS HDI MJS · Inbound & WIP",
         subtitle="Pilih Operator Forklift yang Bertugas",
         accent_color="#10B981",
         prefix_app=PREFIX_APP,
@@ -112,7 +112,7 @@ elif st.session_state.mode_transaksi == "SUMMARY_INBOUND":
     mode_badge = "  |  <span style='color:#3B82F6;font-weight:bold;'>📊 SUMMARY INBOUND</span>"
 
 core.render_header_dan_undo(
-    app_title="RMS HDI MJS · Inbound & WIP (Line 2)",
+    app_title="RMS HDI MJS · Inbound & WIP",
     accent_color="#10B981",
     prefix_app=PREFIX_APP,
     mode_badge=mode_badge,
@@ -216,7 +216,7 @@ elif st.session_state.mode_transaksi == "INBOUND":
         judul_inbound="Detail Barang Masuk (Inbound)",
         default_sisi_masuk="BELAKANG",
         jenis_log="INBOUND (Remote)",
-        judul_tele="RMS · INBOUND (LINE 2)",
+        judul_tele="RMS · INBOUND",
         mode_undo_label="INBOUND",
         reset_keys=['in_jenis_inbound', 'in_palet_campur'],
         df_master=df_master,
@@ -289,7 +289,7 @@ elif st.session_state.mode_transaksi == "WIP":
             judul_ambil="Ambil WIP (Suplai Produksi)",
             label_tombol_eksekusi="🏭 KONFIRMASI AMBIL WIP",
             jenis_log="AMBIL WIP (Remote)",
-            judul_tele="RMS · AMBIL WIP (LINE 2)",
+            judul_tele="RMS · AMBIL WIP",
             mode_undo_label="AMBIL WIP",
             reset_keys={
                 'kolom': 'wip_kolom',
