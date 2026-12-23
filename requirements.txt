@@ -2,7 +2,7 @@ supabase
 requests
 google-genai
 pillow
-streamlit
+streamlit==1.69.0
 pandas
 openpyxl
 st-gsheets-connection
