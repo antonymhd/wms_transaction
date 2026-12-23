@@ -13,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 # ==========================================================
 # 1. KONFIGURASI WEB, STATE & SISTEM LOGIN
 # ==========================================================
-st.set_page_config(page_title="WMS Data Entry - Hokkan Deltapack", page_icon="📝", layout="wide")
+st.set_page_config(page_title="RMS HDI MJS · Admin", page_icon="📝", layout="wide")
 
 DEFAULT_SESSION_STATE = {
     'logged_in': False,
@@ -45,7 +45,7 @@ def log_sb_usage(op_type, count=1):
 
 
 if not st.session_state['logged_in']:
-    st.title("🔒 WMS Security Login")
+    st.title("🔒 RMS HDI MJS · Login Admin")
     st.caption("Silakan masukkan kata sandi untuk mengakses form mutasi gudang.")
 
     # Kata sandi WAJIB diatur di Secrets (TOML): wms_password = "..."; tanpa itu login ditolak.
@@ -964,14 +964,58 @@ def build_kartu_lapangan(baris_num, kolom_id, baris_records):
     return hasil
 
 
+_POLA_LOT_KARTU = re.compile(r'^\s*\d[A-Za-z]([1-3])(\d{2})(\d{2})(\d{2})\s*$')
+
+
+def _urut_produksi_kartu(lot):
+    """Urutan produksi lot 'MGSDDMMYY' (tanggal x 3 + shift): shift berikutnya = +1, termasuk shift 3 -> shift 1 esok hari."""
+    m = _POLA_LOT_KARTU.match(str(lot or ""))
+    if not m:
+        return None
+    try:
+        tgl = datetime(2000 + int(m.group(4)), int(m.group(3)), int(m.group(2)))
+    except ValueError:
+        return None
+    return tgl.toordinal() * 3 + int(m.group(1)) - 1
+
+
+def pecah_kartu_per_item(rows):
+    """
+    1 kartu = 1 item. Lot-lot item itu tetap di kartu yang sama selama shift & tanggalnya berurutan
+    (1-2-3-1-2 ... / 2-3-1 ...). Shift loncat, lot non-produksi yang berbeda, atau item lain -> kartu baru,
+    meski masih di lorong yang sama. 2 bagian 1 palet campur tidak pernah dipisah.
+    """
+    kartu = []
+    for r in rows:
+        if kartu:
+            akhir = kartu[-1][-1]
+            if akhir["Part Number"] == r["Part Number"]:
+                a, b = _urut_produksi_kartu(akhir["Lot"]), _urut_produksi_kartu(r["Lot"])
+                if (
+                    clean_str(akhir["Lot"]).upper() == clean_str(r["Lot"]).upper()
+                    or (akhir.get("_kanan_campur") and r.get("_kiri_campur"))
+                    or (a is not None and b is not None and abs(b - a) <= 1)
+                ):
+                    kartu[-1].append(r)
+                    continue
+        kartu.append([r])
+    return kartu
+
+
 def render_kartu_lapangan_html(lorong_list, judul_cetak, waktu_cetak, satu_per_halaman=True):
     """
     lorong_list: [(baris, kolom, [baris_kartu...]), ...] -> HTML A4 landscape siap cetak.
-    satu_per_halaman=True: tiap lorong (mis. 24C, 24B, 24A) tercetak di kertas sendiri untuk ditempel di raknya.
+    1 kartu = 1 item dengan lot yang berurutan (lihat pecah_kartu_per_item); 1 lorong bisa lebih dari 1 kartu.
+    satu_per_halaman=True: tiap kartu tercetak di kertas sendiri untuk ditempel di raknya.
     """
     e = lambda v: html.escape(str(v if v is not None else ""))
-    tbodies = []
+    kartu_list = []
     for b_num, k_id, rows in lorong_list:
+        pecahan_kartu = pecah_kartu_per_item(rows) if rows else [rows]
+        for no_k, rows_k in enumerate(pecahan_kartu, start=1):
+            kartu_list.append((b_num, k_id, rows_k, no_k, len(pecahan_kartu)))
+    tbodies = []
+    for b_num, k_id, rows, _no_k, _jml_k in kartu_list:
         if not rows:
             tbodies.append(
                 f"<tbody class='lorong'><tr><td class='c'>-</td><td class='c b'>{b_num}</td><td class='c b'>{e(k_id)}</td>"
@@ -1015,9 +1059,10 @@ def render_kartu_lapangan_html(lorong_list, judul_cetak, waktu_cetak, satu_per_h
     if satu_per_halaman:
         isi_tabel = "".join(
             f"<div class='halaman'><div class='judul-lorong'>RAK {b_l}{e(k_l)}"
-            f"<span class='waktu'>Dicetak {e(waktu_cetak)} • Palet ke-1 = DEPAN • ungu = 1 palet campur 2 lot</span></div>"
+            + (f" <span class='no-kartu'>Kartu {no_k}/{jml_k}</span>" if jml_k > 1 else "")
+            + f"<span class='waktu'>Dicetak {e(waktu_cetak)} • Palet ke-1 = DEPAN • ungu = 1 palet campur 2 lot</span></div>"
             f"<table>{kepala_tabel}{tb}</table></div>"
-            for (b_l, k_l, _), tb in zip(lorong_list, tbodies)
+            for (b_l, k_l, _, no_k, jml_k), tb in zip(kartu_list, tbodies)
         )
     else:
         isi_tabel = f"<table>{kepala_tabel}{''.join(tbodies)}</table>"
@@ -1045,12 +1090,14 @@ def render_kartu_lapangan_html(lorong_list, judul_cetak, waktu_cetak, satu_per_h
         .halaman {{ margin-bottom: 18px; }}
         .judul-lorong {{ font-size: 20px; font-weight: bold; margin: 4px 0 6px 0; }}
         .judul-lorong .waktu {{ font-size: 11px; font-weight: normal; color: #475569; margin-left: 12px; }}
+        .judul-lorong .no-kartu {{ font-size: 14px; font-weight: bold; color: #0f172a; border: 1px solid #0f172a;
+                                   border-radius: 4px; padding: 0 6px; margin-left: 8px; }}
         @page {{ size: A4 landscape; margin: 10mm; }}
         @media print {{ .halaman {{ page-break-after: always; break-after: page; margin-bottom: 0; }}
                         .halaman:last-child {{ page-break-after: auto; break-after: auto; }} }}
         @media print {{ .toolbar {{ display:none !important; }} body {{ margin:0; }} }}
     </style></head><body>
-    <div class="toolbar"><div class="meta"><strong>{e(judul_cetak)}</strong> • Dicetak: {e(waktu_cetak)} • {len(lorong_list)} lorong</div>
+    <div class="toolbar"><div class="meta"><strong>{e(judul_cetak)}</strong> • Dicetak: {e(waktu_cetak)} • {len(lorong_list)} lorong • {len(kartu_list)} kartu</div>
     <button class="btn-print" onclick="window.print()">🖨️ Cetak / Simpan PDF</button></div>
     <div class="legend">Palet ke-1 = sisi DEPAN (pintu keluar). Box/sak kiri = pecahan di awal lot, kanan = di akhir lot.
     <span style="background:#ede9fe;color:#5b21b6;font-weight:bold;padding:0 4px;">Ungu</span> = bagian dari 1 palet campur 2 lot. Dicetak {e(waktu_cetak)}.</div>
@@ -1871,7 +1918,7 @@ st.sidebar.button("🚪 Logout", on_click=lambda: st.session_state.update({'logg
 # ==========================================================
 # 7. HEADER & NOTIFIKASI UNDO
 # ==========================================================
-st.title("📝 WMS Entry Form (Inbound, Outbound & Relokasi)")
+st.title("📝 RMS HDI MJS · Admin (Inbound, Outbound & Relokasi)")
 st.caption(f"Alat khusus PPIC. Terhubung ke database: **Supabase PostgreSQL (`{TBL_STOK_RAK}`)**")
 
 if st.session_state['action_status'] in ['DONE', 'DONE_NO_UNDO']:
