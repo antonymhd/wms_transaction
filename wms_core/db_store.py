@@ -20,6 +20,7 @@ from .config import (
 )
 from .utils import (
     _parse_dt_wib,
+    grup_dari_pola,
     _parse_pasangan_lot_qty,
     parse_tag_porsi_lot,
     _safe_int_val,
@@ -164,6 +165,48 @@ def _read_json_doc(table_name: str, doc_ids: list):
         if isinstance(data, dict):
             hasil.append(data)
     return hasil
+
+
+@st.cache_data(ttl=300)
+def grup_produksi_shift(shift: str, tgl_ddmmyy: str) -> str:
+    """
+    Grup kerja pada 1 shift & tanggal produksi. Dalam 1 shift semua mesin memakai grup yang sama, jadi grup
+    diambil dari lot-lot shift itu yang sudah ada (stok rak + log): grup yang dipakai paling banyak lot berbeda.
+    '' bila belum ada data.
+    """
+    s_c, d_c = str(shift or "").strip(), str(tgl_ddmmyy or "").strip()
+    if s_c not in ("1", "2", "3") or not re.fullmatch(r"\d{6}", d_c):
+        return ""
+    pola = re.compile(rf"^[1-9]([A-Z]){s_c}{d_c}$")
+    lot_unik = set()
+    for tabel in (NAMA_DATABASE, DB_LOG_MUTASI):
+        try:
+            res = supabase.table(tabel).select("lot_number").ilike("lot_number", f"%{s_c}{d_c}%").limit(3000).execute()
+            for r in res.data or []:
+                for bagian in str(r.get("lot_number") or "").upper().split("+"):
+                    if pola.match(bagian.strip()):
+                        lot_unik.add(bagian.strip())
+        except Exception:
+            continue
+    hitung = {}
+    for lot in lot_unik:
+        hitung[lot[1]] = hitung.get(lot[1], 0) + 1
+    return max(hitung.items(), key=lambda kv: kv[1])[0] if hitung else ""
+
+
+def tebak_grup_shift(shift, tanggal):
+    """
+    Grup kerja untuk lot produksi (shift, tanggal): dari data lot shift itu di database; bila belum ada,
+    dari pola rotasi grup. Return (grup, sumber) dengan sumber 'data' / 'pola' / ''.
+    """
+    try:
+        g_data = grup_produksi_shift(str(shift), tanggal.strftime("%d%m%y"))
+    except Exception:
+        g_data = ""
+    if g_data:
+        return g_data, "data"
+    g_pola = grup_dari_pola(shift, tanggal)
+    return (g_pola, "pola") if g_pola else ("", "")
 
 
 @st.cache_data(ttl=300)
