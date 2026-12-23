@@ -13,6 +13,7 @@ from .algorithms import hitung_kandidat_rak_inbound
 from .config import BARIS_RAK_UTAMA, NAMA_DATABASE, PART_KHUSUS_TOP_TIER, db
 from .db_store import (
     _sync_kolom_to_supabase,
+    cari_inbound_serupa,
     get_log_ambil_wip_shift,
     grup_produksi_shift,
     tebak_grup_shift,
@@ -290,6 +291,10 @@ def render_header_dan_undo(app_title, accent_color, prefix_app, mode_badge="", r
             st.session_state.slide = 0
             st.rerun()
         st.markdown("</div>", unsafe_allow_html=True)
+
+    info_simpan = st.session_state.pop("_inb_info_simpan", None)
+    if info_simpan:
+        st.warning(info_simpan)
 
     if not show_undo:
         return
@@ -724,6 +729,23 @@ def render_pemilihan_produk(df_master: pd.DataFrame, allow_back_to_slide1: bool 
             for idx, row in df_item.iterrows():
                 _tombol_item(idx, row)
 
+
+def _selesaikan_form_inbound(prefix_app: str, reset_keys=None, info: str = ""):
+    """Kosongkan form inbound & kembali ke awal (transaksi sudah tersimpan)."""
+    hapus_draft_inbound(prefix_app, st.session_state.operator)
+    st.session_state.pop("_last_draft_sig", None)
+    get_all_racking_data.clear()
+    keys_clear = [
+        "kategori", "gramasi", "item", "pilih_part", "mode_transaksi", "in_cart",
+        "in_jenis_inbound", "in_palet_campur", "in_lot", "in_qty_p", "in_qty_c", "in_tipe_c",
+        "in_sisi_masuk", "in_rak_skip", "alokasi_terpilih",
+    ] + (list(reset_keys) if reset_keys else [])
+    for k in set(keys_clear):
+        if k in st.session_state:
+            st.session_state[k] = None
+    if info:
+        st.session_state["_inb_info_simpan"] = info
+    st.session_state.slide = 1
 
 def _bangun_payload_draft_inbound(in_cart: list, last_slide: int) -> dict:
     if not in_cart:
@@ -2072,27 +2094,53 @@ def render_alur_inbound_terpadu(
                 st.warning("Simpan otomatis dibatalkan: periksa kuantitas di bawah, lalu simpan manual.")
             st.error("⚠️ Pastikan setiap item memiliki minimal 1 kuantitas aktual pada rak tujuan.")
         else:
-            # PENGAMAN DOBEL SIMPAN: transaksi identik yang baru saja dikirim (< 90 detik) diblokir.
-            # Penyebab umum: tombol ditekan 2x saat sistem masih memproses (layar belum berganti).
+            # PENGAMAN DOBEL SIMPAN
+            # 1) Sesi: transaksi identik yang baru dikirim (< 90 detik). Ketukan kedua di Streamlit bisa MEMOTONG
+            #    proses simpan pertama (stok & log sudah masuk, tapi form belum dikosongkan).
+            # 2) Database: simpanan operator ini dengan isi SAMA dalam 15 menit terakhir. Tetap berlaku setelah
+            #    refresh / pindah HP. Operator tidak diminta menebak apakah transaksi sudah masuk.
             kunci_simpan = st.session_state.get("_inb_kunci_simpan") or {}
             baru_dikirim = (
                 kunci_simpan.get("sig") == draft_sig_s7
                 and (time.time() - float(kunci_simpan.get("waktu", 0))) < 90
             )
-            if baru_dikirim:
+            serupa = cari_inbound_serupa(st.session_state.operator, in_cart)
+            konfirmasi_beda = False
+            if serupa:
+                with st.container(border=True):
+                    st.success(
+                        f"✅ **Transaksi ini SUDAH TERSIMPAN** pukul **{serupa['waktu']}** di **{serupa['lokasi']}** "
+                        f"({serupa['palet']} palet). Tidak perlu dikirim lagi."
+                    )
+                    if st.button("✔️ SELESAI, KEMBALI KE AWAL", type="primary", use_container_width=True,
+                                 key=f"btn_selesai_serupa_{prefix_app}"):
+                        _selesaikan_form_inbound(prefix_app, reset_keys)
+                        st.rerun()
+                    konfirmasi_beda = st.checkbox(
+                        "Ini palet BERBEDA (produksi baru, bukan input ulang)",
+                        key=f"chk_palet_beda_{prefix_app}_{serupa['waktu']}",
+                    )
+                if not konfirmasi_beda:
+                    auto_simpan_rek = False
+            elif baru_dikirim:
                 st.warning(
-                    "⏳ Transaksi yang sama baru saja dikirim. Cek dulu pesan BERHASIL / Log sebelum mengirim ulang, "
+                    "⏳ Transaksi yang sama baru saja dikirim. Tunggu pesan BERHASIL atau cek Log sebelum mengirim ulang, "
                     "agar palet tidak tercatat DOBEL."
                 )
                 if st.button("Saya sudah cek, transaksi BELUM masuk → izinkan kirim ulang",
                              key=f"btn_buka_kunci_inb_{prefix_app}"):
                     st.session_state["_inb_kunci_simpan"] = None
                     st.rerun()
-            if baru_dikirim and auto_simpan_rek:
+            terkunci = (bool(serupa) and not konfirmasi_beda) or (baru_dikirim and not serupa)
+            if terkunci and auto_simpan_rek:
                 auto_simpan_rek = False  # transaksi identik baru saja dikirim -> jangan simpan otomatis lagi
+            if konfirmasi_beda and serupa:
+                catatan_operator = (
+                    f"{catatan_operator.strip()} | " if catatan_operator.strip() else ""
+                ) + f"Dikonfirmasi palet BERBEDA dari input {serupa['waktu']}"
             tekan_simpan = st.button("📥 MASUKKAN KE DATABASE SEKARANG", type="primary", use_container_width=True,
-                                     key=f"btn_exec_inb_{prefix_app}", disabled=baru_dikirim)
-            if (tekan_simpan or auto_simpan_rek) and not baru_dikirim:
+                                     key=f"btn_exec_inb_{prefix_app}", disabled=terkunci)
+            if (tekan_simpan or auto_simpan_rek) and not terkunci:
                 st.session_state["_inb_kunci_simpan"] = {"sig": draft_sig_s7, "waktu": time.time()}
                 with st.spinner("Memasukkan data aktual ke rak..."):
                     qc_map = get_qc_approval_map()
@@ -2142,9 +2190,15 @@ def render_alur_inbound_terpadu(
                     doc_refs_dict = {kol: db.collection(NAMA_DATABASE).document(f"Kolom_{kol}") for kol in sorted(kolom_unik_set)}
                     transaction = db.transaction()
 
+                    sudah_tersimpan = False
                     try:
+                        # UNDO transaksi sebelumnya ditutup dulu: bila simpan ini terpotong, tombol UNDO tidak
+                        # menunjuk ke transaksi lama.
+                        if (st.session_state.get("undo_record") or {}).get("status") == "DONE":
+                            tutup_undo_firestore(prefix_app, st.session_state.operator, "CLOSED")
                         log_sejak_undo = datetime.now(timezone.utc).isoformat()
                         backup_kolom = proses_inbound_batch_transaction(transaction, doc_refs_dict, batch_payload)
+                        sudah_tersimpan = True
                         lorong_undo_inb = siapkan_undo_lorong(
                             backup_kolom,
                             [(al["Kolom"], al["Baris"]) for b_it in batch_payload for al in b_it["alokasi_list"]],
@@ -2291,9 +2345,21 @@ def render_alur_inbound_terpadu(
                         st.rerun()
 
                     except ValueError as err:
+                        if sudah_tersimpan:
+                            _selesaikan_form_inbound(prefix_app, reset_keys, info=(
+                                f"✅ Data SUDAH MASUK RAK, tetapi proses lanjutan gagal ({err}). "
+                                "UNDO tidak tersedia untuk transaksi ini. JANGAN input ulang; bila ada yang salah, lapor Admin."
+                            ))
+                            st.rerun()
                         st.session_state["_inb_kunci_simpan"] = None  # gagal -> boleh kirim ulang
                         st.error(f"❌ Validasi Kapasitas: {err}")
                     except Exception as err:
+                        if sudah_tersimpan:
+                            _selesaikan_form_inbound(prefix_app, reset_keys, info=(
+                                f"✅ Data SUDAH MASUK RAK, tetapi proses lanjutan gagal ({err}). "
+                                "UNDO tidak tersedia untuk transaksi ini. JANGAN input ulang; bila ada yang salah, lapor Admin."
+                            ))
+                            st.rerun()
                         st.session_state["_inb_kunci_simpan"] = None
                         st.error(f"❌ Kesalahan Sistem: {err}")
 
