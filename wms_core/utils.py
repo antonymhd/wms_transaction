@@ -2,7 +2,7 @@
 import html
 import math
 import re
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 import pandas as pd
 import requests
 import streamlit as st
@@ -191,6 +191,27 @@ def tebak_lot_shift_sebelumnya(lot_sekarang: str) -> str:
         prev_tgl = tgl - timedelta(days=1)
 
     return f"{prefix}{prev_sh}{prev_tgl.strftime('%d%m%y')}"
+
+
+# ----------------------------------------------------------
+# POLA ROTASI GRUP KERJA (A -> B -> C -> D)
+# ----------------------------------------------------------
+# Tiap shift dipegang 1 grup selama 5 hari lalu berganti ke grup berikutnya. Shift 2 berganti 1 hari setelah
+# Shift 1, Shift 3 berganti 3 hari setelah Shift 1 (siklus 1 grup = 20 hari). Titik acuan dari data lot:
+# cocok 309 dari 310 shift (10 Sep - 22 Des 2026). Bila jadwal HRD berubah, cukup geser titik acuan ini.
+_ACUAN_ROTASI_GRUP = {"1": (date(2026, 12, 18), "D"), "2": (date(2026, 12, 19), "C"), "3": (date(2026, 12, 21), "B")}
+_URUTAN_GRUP = "ABCD"
+
+
+def grup_dari_pola(shift, tanggal) -> str:
+    """Grup kerja menurut pola rotasi untuk shift & tanggal produksi (tanggal mulai shift). '' bila tidak valid."""
+    acuan = _ACUAN_ROTASI_GRUP.get(str(shift or "").strip())
+    if not acuan or not isinstance(tanggal, date):
+        return ""
+    if isinstance(tanggal, datetime):
+        tanggal = tanggal.date()
+    tgl_acuan, grup_acuan = acuan
+    return _URUTAN_GRUP[(_URUTAN_GRUP.index(grup_acuan) + (tanggal - tgl_acuan).days // 5) % 4]
 
 
 # Palet Pengembalian WIP yang ditaruh di belakang lot lain: diambil dulu saat Ambil WIP berikutnya
