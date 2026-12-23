@@ -14,6 +14,8 @@ from .config import BARIS_RAK_UTAMA, NAMA_DATABASE, PART_KHUSUS_TOP_TIER, db
 from .db_store import (
     _sync_kolom_to_supabase,
     get_log_ambil_wip_shift,
+    grup_produksi_shift,
+    tebak_grup_shift,
     jalankan_undo_lorong,
     siapkan_undo_lorong,
     tandai_log_dibatalkan,
@@ -941,6 +943,13 @@ def render_alur_inbound_terpadu(
                 idx_s = opsi_shift.index(shift_lot_terkunci)
                 tgl_default_form = tgl_lot_terkunci
 
+                # Grup lot sekarang (inbound reguler): otomatis dari data produksi / pola rotasi grup
+                grup_auto, sumber_grup_auto = ("", "")
+                if not is_mode_retur_fifo:
+                    grup_auto, sumber_grup_auto = tebak_grup_shift(shift_lot_terkunci, tgl_lot_terkunci)
+                    if grup_auto in opsi_grup:
+                        idx_g = opsi_grup.index(grup_auto)
+
                 if len(lot_awal) == 9:
                     if lot_awal[0] in opsi_mesin:
                         idx_m = opsi_mesin.index(lot_awal[0])
@@ -958,7 +967,13 @@ def render_alur_inbound_terpadu(
                 with c_l1:
                     sel_mesin = st.selectbox("Mesin", opsi_mesin, index=idx_m, key=f"lot_m_{prefix_app}_{item_ke}")
                 with c_l2:
-                    sel_grup = st.selectbox("Grup", opsi_grup, index=idx_g, key=f"lot_g_{prefix_app}_{item_ke}")
+                    sel_grup = st.selectbox(
+                        "Grup", opsi_grup, index=idx_g,
+                        key=(
+                            f"lot_g_{prefix_app}_{item_ke}" if is_mode_retur_fifo
+                            else f"lot_g_{prefix_app}_{item_ke}_{shift_lot_terkunci}{tgl_lot_terkunci.strftime('%d%m%y')}"
+                        ),
+                    )
 
                 if is_mode_retur_fifo:
                     with c_l3:
@@ -1014,9 +1029,17 @@ def render_alur_inbound_terpadu(
                             key=f"lot_d_{prefix_app}_{item_ke}_{tgl_lot_terkunci.strftime('%d%m%y')}",
                         )
 
+                    ket_grup_auto = ""
+                    if grup_auto:
+                        ket_grup_auto = (
+                            f" Grup **{grup_auto}** dari "
+                            + ("data produksi shift itu" if sumber_grup_auto == "data" else "pola rotasi grup")
+                            + ", cocokkan dengan label."
+                        )
                     st.caption(
                         f"🔒 *Jam kerja **Shift {shift_kerja_wib}** ({now_jkt.strftime('%H:%M WIB')}): "
                         f"Lot otomatis terkunci ke produksi **Shift {sel_shift}**, tanggal **{sel_tgl.strftime('%d/%m/%Y')}**.*"
+                        + ket_grup_auto
                     )
 
                     in_lot = f"{sel_mesin}{sel_grup}{sel_shift}{sel_tgl.strftime('%d%m%y')}"
@@ -1039,7 +1062,10 @@ def render_alur_inbound_terpadu(
                     if ada_campur:
                         shift_prev_def, tgl_prev_def = _hitung_shift_sebelumnya(sel_shift, sel_tgl)
                         idx_m_prev = opsi_mesin.index(sel_mesin)
-                        idx_g_prev = opsi_grup.index(sel_grup)
+                        # Grup lama: dari data produksi shift itu (1 shift = 1 grup untuk semua mesin).
+                        # Tidak disamakan dengan grup sekarang: saat pergantian shift grupnya hampir selalu berbeda.
+                        grup_lama_db, sumber_grup_lama = tebak_grup_shift(shift_prev_def, tgl_prev_def)
+                        idx_g_prev = opsi_grup.index(grup_lama_db) if grup_lama_db in opsi_grup else None
                         idx_s_prev = opsi_shift.index(shift_prev_def)
                         qty_lama_def = 1
                         qty_baru_def = max(1, kap_palet_satuan - 1) if kap_palet_satuan > 1 else 1
@@ -1066,19 +1092,30 @@ def render_alur_inbound_terpadu(
                             st.markdown("**🔀 Susun Komposisi 1 Palet Campur (Ditempatkan Paling Depan):**")
                             cp1, cp2, cp3, cp4 = st.columns([1, 1, 1, 1.8])
                             with cp1:
-                                prev_m = st.selectbox("Mesin Lama", opsi_mesin, index=idx_m_prev, key=f"cm_m_{prefix_app}_{item_ke}")
+                                prev_m = st.selectbox("Mesin Lama", opsi_mesin, index=idx_m_prev, key=f"cm_m_{prefix_app}_{item_ke}_{in_lot}")
                             with cp2:
-                                prev_g = st.selectbox("Grup Lama", opsi_grup, index=idx_g_prev, key=f"cm_g_{prefix_app}_{item_ke}")
+                                prev_g = st.selectbox(
+                                    "Grup Lama", opsi_grup, index=idx_g_prev, placeholder="Pilih",
+                                    key=f"cm_g_{prefix_app}_{item_ke}_{in_lot}",
+                                )
                             with cp3:
-                                prev_s = st.selectbox("Shift Lama", opsi_shift, index=idx_s_prev, key=f"cm_s_{prefix_app}_{item_ke}")
+                                prev_s = st.selectbox("Shift Lama", opsi_shift, index=idx_s_prev, key=f"cm_s_{prefix_app}_{item_ke}_{in_lot}")
                             with cp4:
                                 prev_d = st.date_input(
                                     "Tanggal Lama",
                                     value=tgl_prev_def,
                                     format="DD/MM/YYYY",
-                                    key=f"cm_d_{prefix_app}_{item_ke}",
+                                    key=f"cm_d_{prefix_app}_{item_ke}_{in_lot}",
                                 )
-                            lot_lama_str = f"{prev_m}{prev_g}{prev_s}{prev_d.strftime('%d%m%y')}"
+                            if grup_lama_db:
+                                st.caption(
+                                    f"Grup lama **{grup_lama_db}** dari "
+                                    + ("data produksi" if sumber_grup_lama == "data" else "pola rotasi grup")
+                                    + f" Shift {shift_prev_def} tanggal {tgl_prev_def.strftime('%d/%m/%Y')}. Cocokkan dengan label palet."
+                                )
+                            else:
+                                st.caption("Belum ada data grup untuk shift itu. Pilih Grup Lama sesuai label palet.")
+                            lot_lama_str = f"{prev_m}{prev_g or '?'}{prev_s}{prev_d.strftime('%d%m%y')}"
 
                             max_unit_campur = max(1, kap_palet_satuan - 1) if kap_palet_satuan > 1 else 999
                             cq1, cq2 = st.columns(2)
@@ -1118,7 +1155,10 @@ def render_alur_inbound_terpadu(
                             )
                             std_info = f" (Standar 1 palet: {kap_palet_satuan} {satuan_otomatis})" if kap_palet_satuan > 1 else ""
 
-                            if lot_lama_str == in_lot:
+                            if not prev_g:
+                                campur_valid = False
+                                st.error("⚠️ Pilih Grup Lama sesuai label palet.")
+                            elif lot_lama_str == in_lot:
                                 campur_valid = False
                                 st.error("⚠️ Nomor Lot Lama dan Lot Sekarang identik! Jika lot sama, matikan opsi palet campur.")
                             else:
