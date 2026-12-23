@@ -1,6 +1,7 @@
 # riwayat_coa.py — RIWAYAT / LAPORAN BULANAN COA (halaman di Aplikasi QC)
 # Sumber data: tabel coa_riwayat (diisi otomatis setiap QC menekan "Buat COA" di menu Laporan & COA).
 import io
+import re
 from datetime import datetime, timedelta, timezone
 
 import pandas as pd
@@ -70,6 +71,7 @@ with st.expander("ℹ️ Cara membaca status & nomor COA", expanded=False):
         "masing-masing tetap punya nomor sendiri.\n"
         "- **AKTIF** = COA yang berlaku.\n"
         "- **Cetak ulang** dengan isian yang sama memakai **nomor yang sama** (kolom *Jumlah Cetak* bertambah).\n"
+        "- **DIKOREKSI** = nomor COA diganti oleh Admin QC (salah nomor); nomor lama tidak dipakai lagi.\n"
         "- **BATAL** = COA lama yang isiannya direvisi; kolom *Diganti Oleh* menunjukkan nomor penggantinya. "
         "Nomor yang sudah BATAL **tidak dipakai lagi**, sehingga urutan nomor bisa terlihat melompat — itu wajar.\n"
         "- **Dibuat Oleh** adalah nama yang diisi saat membuat COA (tidak tercetak di lembar COA)."
@@ -89,7 +91,7 @@ with st.container(border=True):
     with c1:
         pilih = st.selectbox("Bulan", opsi_bulan, format_func=lambda x: f"{NAMA_BULAN[x[1] - 1]} {x[0]}")
     with c2:
-        status_pilih = st.selectbox("Status", ["Semua", "AKTIF", "BATAL"])
+        status_pilih = st.selectbox("Status", ["Semua", "AKTIF", "BATAL", "DIKOREKSI"])
     with c3:
         cari = st.text_input("Cari (nomor / customer / produk / lot / pembuat)")
     with c4:
@@ -137,13 +139,13 @@ if df.empty:
 aktif = df[df["status"] == "AKTIF"]
 m1, m2, m3, m4 = st.columns(4)
 m1.metric("COA aktif", f"{len(aktif):,}")
-m2.metric("COA batal (revisi)", f"{int((df['status'] == 'BATAL').sum()):,}")
+m2.metric("COA batal / dikoreksi", f"{int(df['status'].isin(['BATAL', 'DIKOREKSI']).sum()):,}")
 m3.metric("Total qty COA aktif", f"{int(pd.to_numeric(aktif['qty_pcs'], errors='coerce').fillna(0).sum()):,} pcs")
 m4.metric("Customer", f"{aktif['customer_cetak'].fillna(aktif['customer']).nunique():,}")
 
 
 def _keterangan(r):
-    if r.get("status") == "BATAL":
+    if r.get("status") in ("BATAL", "DIKOREKSI"):
         teks = str(r.get("alasan_batal") or "Dibatalkan")
         if r.get("diganti_oleh"):
             teks += f" → diganti {r['diganti_oleh']}"
@@ -184,6 +186,65 @@ with st.expander("📊 Rekap per customer (COA aktif)"):
             .sort_values("Jumlah COA", ascending=False)
         )
         st.dataframe(rekap, hide_index=True, use_container_width=True)
+
+# ---------- Koreksi nomor COA (Admin QC) ----------
+POLA_NOMOR_COA = re.compile(r"^MJS/QC/(\d{2})/(\d{2})/(\d{3})$")
+if st.session_state.get("rqc_role_key") == "admin_qc":
+    with st.expander("✏️ Koreksi Nomor COA (Admin QC)", expanded=False):
+        st.caption(
+            "Untuk COA yang terlanjur tercetak dengan nomor salah. Nomor lama berstatus **DIKOREKSI** dan tidak dipakai lagi. "
+            "Setelah dikoreksi, cetak ulang COA itu di menu **📄 Laporan & COA** (isian sama) agar PDF memakai nomor baru."
+        )
+        aktif_opsi = df[df["status"] == "AKTIF"]
+        if aktif_opsi.empty:
+            st.caption("Tidak ada COA aktif pada filter ini.")
+        else:
+            lbl_opsi = {
+                f"{r['certificate_no']} — {r.get('customer_cetak') or r.get('customer') or '-'} · {r.get('nama_produk') or '-'}": r
+                for _, r in aktif_opsi.iterrows()
+            }
+            k1, k2 = st.columns([1.4, 1])
+            with k1:
+                pilih_lbl = st.selectbox("COA yang dikoreksi", list(lbl_opsi.keys()), key="kor_coa_pilih")
+            with k2:
+                nomor_baru = st.text_input("Nomor baru *", placeholder="MJS/QC/27/01/012", key="kor_coa_baru")
+            alasan_kor = st.text_input("Alasan koreksi *", placeholder="mis. salah ketik, seharusnya melanjutkan master", key="kor_coa_alasan")
+            if st.button("✏️ Simpan Koreksi Nomor", type="primary", key="kor_coa_simpan"):
+                nb = re.sub(r"\s+", "", nomor_baru or "").upper()
+                m_nb = POLA_NOMOR_COA.match(nb)
+                rek = lbl_opsi[pilih_lbl]
+                if not m_nb or not (1 <= int(m_nb.group(2)) <= 12) or int(m_nb.group(3)) < 1:
+                    st.error("❌ Format nomor salah. Contoh: `MJS/QC/27/01/012`.")
+                elif not str(alasan_kor or "").strip():
+                    st.error("❌ Alasan koreksi wajib diisi.")
+                else:
+                    dipakai = (supabase.table(TBL_COA_RIWAYAT).select("certificate_no,status")
+                               .eq("certificate_no", nb).limit(1).execute().data or [])
+                    if dipakai:
+                        st.error(f"❌ Nomor {nb} sudah pernah dipakai ({dipakai[0]['status']}). Pilih nomor lain.")
+                    else:
+                        def _asli(v):
+                            if v is None or (isinstance(v, float) and pd.isna(v)):
+                                return None
+                            return v.item() if hasattr(v, "item") and not isinstance(v, (dict, list, str)) else v
+                        baru = {k: _asli(v) for k, v in rek.to_dict().items()
+                                if k not in ("id", "_kat", "certificate_no", "tahun", "bulan", "nomor_urut", "status",
+                                             "diganti_oleh", "alasan_batal", "dibatalkan_at", "dibuat_at")}
+                        baru.update({
+                            "certificate_no": nb, "tahun": 2000 + int(m_nb.group(1)), "bulan": int(m_nb.group(2)),
+                            "nomor_urut": int(m_nb.group(3)), "status": "AKTIF",
+                        })
+                        try:
+                            supabase.table(TBL_COA_RIWAYAT).insert(baru).execute()
+                            supabase.table(TBL_COA_RIWAYAT).update({
+                                "status": "DIKOREKSI", "diganti_oleh": nb,
+                                "alasan_batal": f"Koreksi nomor (Admin QC): {alasan_kor.strip()}",
+                                "dibatalkan_at": datetime.now(timezone.utc).isoformat(),
+                            }).eq("id", int(rek["id"])).execute()
+                            ambil_riwayat.clear()
+                            st.success(f"✅ {rek['certificate_no']} dikoreksi menjadi {nb}. Cetak ulang COA-nya di menu Laporan & COA.")
+                        except Exception as e_kor:
+                            st.error(f"❌ Koreksi gagal: {e_kor}")
 
 buf = io.BytesIO()
 with pd.ExcelWriter(buf, engine="openpyxl") as xw:
