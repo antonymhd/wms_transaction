@@ -272,4 +272,4 @@ def render_menu_hold(sb, aktor: str, peran: str, boleh_hold, boleh_lepas, key_pr
                         except Exception as e:
                             st.error(f"❌ Gagal lepas hold: {e}")
                 else:
-                    st.caption("Lepas hold: PIC QC kategori / Admin QC / PPIC")
+                    st.caption("Lepas hold: PIC QC kategori / Admin QC / Admin Peta Rak")
