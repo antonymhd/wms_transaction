@@ -524,6 +524,9 @@ def ambil_kunci_outbound_direversal(start_utc: str) -> set:
             .execute()
         )
         for r in (res.data or []):
+            # Reversal yang kemudian di-UNDO tidak berlaku: pengiriman aslinya tetap dihitung
+            if "DIBATALKAN UNDO" in clean_str(r.get('jenis_transaksi')).upper():
+                continue
             teks = f"{clean_str(r.get('detail_sistem'))} {clean_str(r.get('keterangan'))}"
             m = re.search(r'Membalikkan transaksi \[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\]', teks)
             if m:
@@ -768,6 +771,149 @@ def generate_coa_breakdown(rows_selected: list, df_master: pd.DataFrame) -> pd.D
     return df_hasil
 
 
+
+# ==========================================================
+# 2b. PERINGATAN COA: PENGIRIMAN BERUBAH / DIBATALKAN SETELAH COA DIBUAT
+# ==========================================================
+PERAN_TANPA_BATAL_COA = ("", "qc_delivery", "qc_outgoing")
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def coa_aktif_untuk_cek(hari: int = 60) -> list:
+    """COA AKTIF yang dibuat dalam `hari` terakhir (pengiriman per jadwal/rit, bukan pilih manual)."""
+    batas = (datetime.now(timezone.utc) - timedelta(days=hari)).isoformat()
+    try:
+        res = (
+            supabase.table(TBL_COA_RIWAYAT)
+            .select("id,certificate_no,kunci_kirim,halaman_ke,lot,qty_pcs,customer,customer_cetak,part_number,nama_produk,dibuat_at")
+            .eq("status", "AKTIF").gte("dibuat_at", batas).limit(3000).execute()
+        )
+    except Exception:
+        return []
+    return [r for r in (res.data or []) if re.match(r"^\d{4}-\d{2}-\d{2}_", clean_str(r.get("kunci_kirim")))]
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _logs_pengiriman_cek(tgl_1: date, tgl_2: date) -> list:
+    return fetch_pengiriman_logs(tgl_1, tgl_2)
+
+
+def _urai_kunci_kirim(ks: str) -> tuple:
+    """'2026-12-23_Awi Sengon_Rit #1_MJSCN0302804D' -> (tanggal, customer, rit, part_number)."""
+    awal, pn = ks.rsplit("_", 1)
+    awal, rit = awal.rsplit("_", 1)
+    tgl, cust = awal[:10], awal[11:]
+    return tgl, cust, rit, pn
+
+
+def periksa_coa_vs_pengiriman(gap_menit: int) -> dict:
+    """
+    Bandingkan COA AKTIF dengan data pengiriman SEKARANG (setelah UNDO / reversal, termasuk yang dilakukan
+    berhari-hari kemudian). Return {"hilang": [rekaman COA], "berubah": {kunci_kirim: info}}.
+    """
+    coas = coa_aktif_untuk_cek()
+    if not coas:
+        return {"hilang": [], "berubah": {}}
+    tgls = sorted({c["kunci_kirim"][:10] for c in coas})
+    logs = _logs_pengiriman_cek(date.fromisoformat(tgls[0]), date.fromisoformat(tgls[-1]))
+    df_cek = assign_rit_pengiriman(pd.DataFrame(logs), gap_menit=int(gap_menit)) if logs else pd.DataFrame()
+    df_master_cek = load_master_produk()
+
+    isi_kirim = {}
+    if not df_cek.empty:
+        for (tgl_c, cust_c, rit_c, pn_c), grp_c in df_cek.groupby(['Tanggal Kirim', 'Customer', 'Rit', 'Part Number'], sort=False):
+            br = generate_coa_breakdown(grp_c.to_dict('records'), df_master_cek)
+            lots_c = ({clean_str(x) for x in br['Production Lot']} - {"", "-"}) if not br.empty else set()
+            qty_c = int(br['Delivery Quantity (Pcs)'].sum()) if not br.empty else 0
+            isi_kirim[f"{tgl_c}_{cust_c}_{rit_c}_{pn_c}"] = (lots_c, qty_c)
+
+    per_kunci = {}
+    for c in coas:
+        per_kunci.setdefault(c["kunci_kirim"], []).append(c)
+
+    hilang, berubah = [], {}
+    for ks, rows in per_kunci.items():
+        lots_coa = {l.strip() for r in rows for l in clean_str(r.get("lot")).split(",")} - {"", "-"}
+        qty_coa = sum(safe_int(r.get("qty_pcs"), 0) for r in rows)
+        # Jeda rit di layar bisa berbeda dengan saat COA dibuat (rit terpecah / tergabung): bandingkan juga dengan
+        # rit lain dan gabungan semua rit di tanggal, customer & produk yang sama.
+        tgl_k, cust_k, _rit_k, pn_k = _urai_kunci_kirim(ks)
+        alt = [v for k, v in isi_kirim.items()
+               if (lambda u: (u[0], u[1], u[3]) == (tgl_k, cust_k, pn_k))(_urai_kunci_kirim(k))]
+        if not alt:
+            hilang.extend(rows)
+            continue
+        gabungan = (set().union(*[a[0] for a in alt]), sum(a[1] for a in alt))
+        kandidat = ([isi_kirim[ks]] if ks in isi_kirim else []) + alt + [gabungan]
+        if any(a == (lots_coa, qty_coa) for a in kandidat):
+            continue
+        skrg = isi_kirim.get(ks) or max(alt, key=lambda a: len(a[0] & lots_coa))
+        if skrg != (lots_coa, qty_coa):
+            berubah[ks] = {
+                "rows": sorted(rows, key=lambda r: safe_int(r.get("halaman_ke"), 1)),
+                "lot_hilang": sorted(lots_coa - skrg[0]),
+                "lot_baru": sorted(skrg[0] - lots_coa),
+                "qty_coa": qty_coa,
+                "qty_kirim": skrg[1],
+            }
+    return {"hilang": hilang, "berubah": berubah}
+
+
+def teks_perubahan_coa(info: dict) -> str:
+    bagian = []
+    if info["lot_hilang"]:
+        bagian.append(f"lot {', '.join(info['lot_hilang'])} dibatalkan")
+    if info["lot_baru"]:
+        bagian.append(f"lot {', '.join(info['lot_baru'])} bertambah")
+    if info["qty_coa"] != info["qty_kirim"]:
+        bagian.append(f"qty {info['qty_coa']:,} → {info['qty_kirim']:,} pcs")
+    return "; ".join(bagian) or "isi pengiriman berbeda"
+
+
+def render_peringatan_coa(cek: dict):
+    """Ditampilkan ke semua akun QC. Tombol Batalkan COA hanya untuk PIC QC & Admin QC."""
+    hilang, berubah = cek.get("hilang") or [], cek.get("berubah") or {}
+    if not hilang and not berubah:
+        return
+    boleh_batal = clean_str(st.session_state.get("rqc_role_key")) not in PERAN_TANPA_BATAL_COA
+    with st.container(border=True):
+        if hilang:
+            st.warning(f"⚠️ **{len(hilang)} COA aktif, pengirimannya sudah dibatalkan** (di-UNDO / di-reversal).")
+            for c in sorted(hilang, key=lambda r: clean_str(r.get("certificate_no"))):
+                tgl_h, cust_h, rit_h, _pn_h = _urai_kunci_kirim(c["kunci_kirim"])
+                try:
+                    tgl_h = date.fromisoformat(tgl_h).strftime("%d-%m-%Y")
+                except ValueError:
+                    pass
+                baris_h = (f"**{c['certificate_no']}** — {clean_str(c.get('customer_cetak')) or cust_h}, {tgl_h} ({rit_h}) · "
+                           f"{clean_str(c.get('nama_produk'))} · Lot {clean_str(c.get('lot'))}")
+                if boleh_batal:
+                    b1, b2, b3 = st.columns([3.2, 2, 1.1])
+                    b1.markdown(baris_h)
+                    alasan_h = b2.text_input("Alasan", key=f"alasan_batal_coa_{c['id']}", label_visibility="collapsed",
+                                             placeholder="Alasan (wajib)")
+                    if b3.button("Batalkan COA", key=f"btn_batal_coa_{c['id']}", disabled=not clean_str(alasan_h),
+                                 use_container_width=True):
+                        batalkan_coa(c["certificate_no"], f"Pengiriman dibatalkan: {clean_str(alasan_h)}")
+                        coa_aktif_untuk_cek.clear()
+                        st.toast(f"COA {c['certificate_no']} dibatalkan.", icon="🗑️")
+                        st.rerun()
+                else:
+                    st.markdown(f"- {baris_h}")
+            if not boleh_batal:
+                st.caption("Pembatalan COA dilakukan oleh PIC QC atau Admin QC.")
+        if berubah:
+            daftar_b = []
+            for ks, info in berubah.items():
+                tgl_b, cust_b, rit_b, _pn_b = _urai_kunci_kirim(ks)
+                nomor_b = ", ".join(clean_str(r.get("certificate_no")) for r in info["rows"])
+                daftar_b.append(f"- **{nomor_b}** — {cust_b}, {tgl_b} ({rit_b}): {teks_perubahan_coa(info)}")
+            st.info(
+                f"✏️ **{len(berubah)} pengiriman berubah setelah COA dibuat.** "
+                "Pilih pengirimannya di bagian 2, lalu buat COA lagi (revisi).\n\n" + "\n".join(daftar_b)
+            )
+
+
 # ==========================================================
 # 3. ANTARMUKA UTAMA LAPORAN PENGIRIMAN & TARIK DATA COA
 # ==========================================================
@@ -797,6 +943,17 @@ if btn_muat or 'pengiriman_logs_cache' not in st.session_state or st.session_sta
         st.session_state['pengiriman_range'] = (tgl_awal, tgl_akhir)
 
 raw_logs = st.session_state.get('pengiriman_logs_cache', [])
+
+if btn_muat:
+    coa_aktif_untuk_cek.clear()
+    _logs_pengiriman_cek.clear()
+cek_coa = {"hilang": [], "berubah": {}}
+if riwayat_coa_siap()[0]:
+    try:
+        cek_coa = periksa_coa_vs_pengiriman(int(gap_rit_menit))
+    except Exception as e_cek:
+        st.caption(f"⚠️ Pemeriksaan COA vs pengiriman gagal: {e_cek}")
+render_peringatan_coa(cek_coa)
 
 if not raw_logs:
     st.info("Belum ada jadwal pengiriman Customer yang selesai Outbound pada rentang tanggal tersebut.")
@@ -922,6 +1079,14 @@ if mode_tarik_coa.startswith("📦"):
         key="sel_jadwal_coa"
     )
     sel_meta = next(x[1] for x in opsi_pengiriman if x[0] == pilih_lbl)
+    info_ubah = cek_coa["berubah"].get(
+        f"{sel_meta['Tanggal Kirim']}_{sel_meta['Customer']}_{sel_meta['Rit']}_{sel_meta['Part Number']}"
+    )
+    if info_ubah:
+        st.warning(
+            f"⚠️ Pengiriman ini berubah setelah COA **{', '.join(clean_str(r.get('certificate_no')) for r in info_ubah['rows'])}** "
+            f"dibuat: {teks_perubahan_coa(info_ubah)}. Buat COA lagi = revisi, nomor lama otomatis BATAL."
+        )
 
     rows_for_coa = df_filtered[
         (df_filtered['Tanggal Kirim'] == sel_meta['Tanggal Kirim'])
