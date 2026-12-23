@@ -2734,18 +2734,35 @@ col_m3.metric("🟡 Rak Campur (2 SKU)", f"{total_warning} Baris", f"{total_slot
 col_m4.metric("🔴 Rak Kritis (>= 3 SKU)", f"{total_critical} Baris", "Hindari Inbound", delta_color="off")
 col_m5.metric("⚪ Rak Kosong Bersih", f"{total_kosong} Baris")
 
-tab_grid, tab_cetak, tab_log, tab_plot, tab_hold = st.tabs([
+# Menu utama pengganti st.tabs: pilihan disimpan di session_state, sehingga halaman TIDAK kembali ke menu
+# pertama setiap kali ada tombol simpan / rerun. Hanya menu yang dipilih yang dijalankan (lebih ringan).
+MENU_RX = [
     "🗺️ Grid 2D & Status Blok",
     "🖨️ Cetak Kartu Racking",
     "📊 Log Mutasi",
     "📅 Jadwal Outbound",
     "🛑 Hold Lot · PPIC",
-])
+]
+if st.session_state.get("menu_rx") not in MENU_RX:
+    st.session_state["menu_rx"] = MENU_RX[0]
+try:
+    _pilih_menu = st.segmented_control(
+        "Menu", MENU_RX, key="menu_rx_pilih", default=st.session_state["menu_rx"], label_visibility="collapsed",
+    )
+except AttributeError:  # Streamlit lama tanpa segmented_control
+    _pilih_menu = st.radio(
+        "Menu", MENU_RX, key="menu_rx_pilih", horizontal=True,
+        index=MENU_RX.index(st.session_state["menu_rx"]), label_visibility="collapsed",
+    )
+if _pilih_menu in MENU_RX:  # segmented_control bisa None bila tombol aktif ditekan ulang
+    st.session_state["menu_rx"] = _pilih_menu
+menu_rx = st.session_state["menu_rx"]
+st.divider()
 
 # ==========================================================
 # TAB 1: DUAL PIE CHART, GRID 2D, & DAFTAR LOKASI BLOK
 # ==========================================================
-with tab_grid:
+if menu_rx == MENU_RX[0]:
     st.write("")
     col_chart_kiri, col_chart_kanan = st.columns(2)
 
@@ -2953,7 +2970,7 @@ with tab_grid:
 # ==========================================================
 # TAB 2: CETAK KARTU RACKING / PICKING LIST (1 KARTU PER ITEM)
 # ==========================================================
-with tab_cetak:
+if menu_rx == MENU_RX[1]:
     st.markdown("### 🖨️ Cetak Kartu Racking / Petunjuk Pengambilan (A-1 s/d G-28)")
     st.caption("0 Kuota Database tambahan: kartu disusun langsung dari cache memori aktif. 1 kartu mewakili 1 Part Number (memuat seluruh Lot sejenis di rak tersebut).")
 
@@ -3150,7 +3167,7 @@ with tab_cetak:
 # ==========================================================
 # TAB 3: LOG MUTASI & REVERSAL TRANSAKSI SALAH
 # ==========================================================
-with tab_log:
+if menu_rx == MENU_RX[2]:
     st.markdown("### 📊 Laporan Riwayat Mutasi & Reversal")
     st.caption("Total Pcs otomatis dihitung ulang mengikuti Master_Produk.csv terbaru. Gunakan fitur Reversal untuk membatalkan transaksi outbound/inbound yang keliru.")
 
@@ -3461,7 +3478,7 @@ with tab_log:
 # ==========================================================
 # TAB 4: JADWAL PENGIRIMAN OUTBOUND (PPIC — PER CUSTOMER)
 # ==========================================================
-with tab_plot:
+if menu_rx == MENU_RX[3]:
     if not st.session_state.get('plot_authenticated', False):
         st.markdown("### 🔒 Akses Terbatas — Jadwal Outbound")
         st.info("Halaman ini dilindungi password. Silakan masukkan password Admin untuk membuat atau mengelola jadwal pengiriman.")
@@ -4178,7 +4195,7 @@ with tab_plot:
 # ==========================================================
 # TAB 5: HOLD LOT DI RAK (PPIC) — komplain customer / instruksi QC
 # ==========================================================
-with tab_hold:
+if menu_rx == MENU_RX[4]:
     st.markdown("### 🛑 Hold Lot di Rak")
     if not st.session_state.get('plot_authenticated', False):
         st.info("🔒 Buka akses dulu dengan password PPIC di tab **📅 Jadwal Outbound**.")
