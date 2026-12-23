@@ -160,9 +160,13 @@ def simpan_peta_sheet(part_number: str, customer: str, file_master: str, sheet_n
 # ==========================================================
 # Aturan nomor:
 #   - 1 tanggal produksi = 1 COA = 1 nomor (2 COA bisa dicetak kiri-kanan dalam 1 lembar, nomor masing-masing).
-#     Urut per bulan pembuatan, kembali ke 001 setiap ganti bulan.
-#   - Cetak ulang dengan isian yang SAMA -> nomor yang sama (tidak menghabiskan nomor).
-#   - Isian DIUBAH untuk pengiriman yang sama -> nomor baru; nomor lama berstatus BATAL (tidak dipakai lagi).
+#     Urut per bulan pembuatan, kembali ke 001 setiap ganti bulan. Nomor otomatis = nomor terbesar bulan itu + 1.
+#   - QC boleh mengetik nomor sendiri (mis. melanjutkan master manual), asal format benar dan BELUM PERNAH ada
+#     di riwayat (termasuk yang BATAL / DIKOREKSI). Nomor otomatis berikutnya melanjutkan dari nomor terbesar.
+#   - Cetak ulang dengan isi COA yang SAMA -> nomor yang sama. Delivery date, nama customer tercetak & note
+#     tidak dianggap isi COA: diubah pun nomor tetap sama (riwayat ikut diperbarui).
+#   - Isi COA DIUBAH (lot, qty, production date, hasil uji / isian master) -> nomor baru; nomor lama BATAL.
+#   - Koreksi nomor COA yang sudah tercetak: Admin QC di menu Riwayat COA (nomor lama berstatus DIKOREKSI).
 @st.cache_data(ttl=300, show_spinner=False)
 def riwayat_coa_siap() -> tuple:
     try:
@@ -209,8 +213,58 @@ def cari_coa_sidik(sidik: str):
     return (res.data or [None])[0]
 
 
-def daftarkan_coa_baru(rekaman: dict) -> str:
-    """Ambil nomor urut berikutnya di bulan berjalan lalu simpan. Nomor unik dijaga database (aman bila 2 QC bersamaan)."""
+POLA_NOMOR_COA = re.compile(r"^MJS/QC/(\d{2})/(\d{2})/(\d{3})$")
+KUNCI_DATA_KIRIM_COA = ("delivery_date", "customer", "note")  # diubah -> nomor tetap sama
+
+
+def urai_nomor_coa(teks: str):
+    """'MJS/QC/27/01/012' -> (2027, 1, 12) atau None bila format salah."""
+    m = POLA_NOMOR_COA.match(re.sub(r"\s+", "", str(teks or "")).upper())
+    if not m:
+        return None
+    th, bl, urut = 2000 + int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if not (1 <= bl <= 12) or urut < 1:
+        return None
+    return th, bl, urut
+
+
+def nomor_coa_berikutnya(tahun: int, bulan: int) -> int:
+    res = (
+        supabase.table(TBL_COA_RIWAYAT).select("nomor_urut")
+        .eq("tahun", tahun).eq("bulan", bulan).order("nomor_urut", desc=True).limit(1).execute()
+    )
+    return int((res.data or [{}])[0].get("nomor_urut") or 0) + 1
+
+
+def cek_nomor_coa_dipakai(certificate_no: str):
+    """Rekaman COA yang sudah memakai nomor ini (status apa pun), atau None."""
+    res = (
+        supabase.table(TBL_COA_RIWAYAT).select("certificate_no,status,customer_cetak,customer,dibuat_at")
+        .eq("certificate_no", certificate_no).limit(1).execute()
+    )
+    return (res.data or [None])[0]
+
+
+def daftarkan_coa_baru(rekaman: dict, nomor_manual: str = "") -> str:
+    """
+    Simpan COA baru. Tanpa nomor_manual: nomor urut berikutnya di bulan berjalan. Dengan nomor_manual: nomor yang
+    diketik QC (sudah dicek formatnya). Nomor unik dijaga database (aman bila 2 QC bersamaan).
+    """
+    if clean_str(nomor_manual):
+        nomor = re.sub(r"\s+", "", nomor_manual).upper()
+        th, bl, urut = urai_nomor_coa(nomor)
+        try:
+            supabase.table(TBL_COA_RIWAYAT).insert({
+                **rekaman, "certificate_no": nomor, "tahun": th, "bulan": bl, "nomor_urut": urut, "status": "AKTIF",
+            }).execute()
+            return nomor
+        except Exception as e:
+            if "duplicate" in str(e).lower() or "23505" in str(e):
+                raise ValueError(
+                    f"Nomor {nomor} sudah dipakai di riwayat. Nomor kosong berikutnya: "
+                    f"{format_nomor_coa(th, bl, nomor_coa_berikutnya(th, bl))}"
+                )
+            raise
     sekarang = get_waktu_jkt()
     th, bl = sekarang.year, sekarang.month
     galat = None
@@ -1155,6 +1209,14 @@ if rows_for_coa:
                     except Exception:
                         coa_sudah_ada = []
 
+                    saran_nomor = []
+                    if riwayat_ok:
+                        try:
+                            _skr = get_waktu_jkt()
+                            _berikut = nomor_coa_berikutnya(_skr.year, _skr.month)
+                            saran_nomor = [format_nomor_coa(_skr.year, _skr.month, _berikut + i) for i in range(12)]
+                        except Exception:
+                            saran_nomor = []
                     with st.form(key=f"form_coa_{ks}_{sheet_pilih['sheet']}", border=False):
                         # ---------- Isian bersama (berlaku untuk semua COA pengiriman ini) ----------
                         tgl_kirim_opsi = sorted({clean_str(x.get('Tanggal Kirim')) for x in rows_for_coa if clean_str(x.get('Tanggal Kirim'))}, reverse=True)
@@ -1167,8 +1229,14 @@ if rows_for_coa:
                                 key=f"coa_cust_{ks}_{sheet_pilih['sheet']}",
                             )
                         with c_i2:
-                            tgl_kirim_lbl = st.selectbox("Delivery Date", tgl_kirim_opsi or [get_waktu_jkt().strftime("%Y-%m-%d")], key=f"coa_deliv_{ks}")
-                            tgl_kirim_val = datetime.strptime(tgl_kirim_lbl, "%Y-%m-%d").date()
+                            tgl_muat_default = (
+                                datetime.strptime(tgl_kirim_opsi[0], "%Y-%m-%d").date() if tgl_kirim_opsi
+                                else get_waktu_jkt().date()
+                            )
+                            tgl_kirim_val = st.date_input(
+                                "Delivery Date", value=tgl_muat_default, format="DD/MM/YYYY", key=f"coa_deliv_{ks}",
+                                help="Otomatis tanggal muat. Ganti bila truk berangkat di tanggal lain (mis. muat malam, berangkat besok).",
+                            )
                         with c_i3:
                             note_coa = st.text_input("Note (opsional, untuk semua COA)", key=f"coa_note_{ks}")
                         nama_pembuat = ""
@@ -1256,7 +1324,14 @@ if rows_for_coa:
                                 c_g1, c_g2 = st.columns([1, 2])
                                 with c_g1:
                                     if riwayat_ok:
-                                        st.caption("🔢 Certificate No. **otomatis** (MJS/QC/YY/MM/urut), diberikan saat tombol ditekan.")
+                                        cert_g = st.text_input(
+                                            "Certificate No. (kosongkan = otomatis)",
+                                            placeholder=f"Otomatis: {saran_nomor[i_g - 1] if i_g - 1 < len(saran_nomor) else 'nomor berikutnya'}",
+                                            help="Boleh diketik sendiri (mis. melanjutkan nomor master manual). "
+                                                 "Format MJS/QC/YY/MM/NNN dan belum pernah dipakai. "
+                                                 "Diabaikan bila COA ini hanya cetak ulang (nomor tetap).",
+                                            key=f"coa_cert_auto_{ks}_{i_g}",
+                                        )
                                     else:
                                         cert_g = st.text_input(
                                             "Certificate No. *", placeholder="Diketik QC",
@@ -1336,10 +1411,11 @@ if rows_for_coa:
                         if riwayat_ok:
                             with st.container(border=True):
                                 st.markdown(
-                                    "ℹ️ **Nomor Certificate otomatis** — format `MJS/QC/YY/MM/urut`, urut kembali ke 001 tiap ganti bulan.  \n"
-                                    "• **Cetak ulang** (isian tidak diubah) → nomor **tetap sama**.  \n"
-                                    "• **Isian diubah** untuk pengiriman yang sama → **nomor baru**, nomor lama otomatis **BATAL** "
-                                    "(tercatat di Riwayat COA, tidak dipakai lagi)."
+                                    "ℹ️ **Nomor Certificate** — format `MJS/QC/YY/MM/NNN`, urut kembali ke 001 tiap ganti bulan. "
+                                    "Kosongkan = otomatis; boleh diketik asal belum pernah dipakai.  \n"
+                                    "• **Cetak ulang** atau hanya ganti **Delivery Date / nama customer / note** → nomor **tetap sama**.  \n"
+                                    "• **Lot, qty, production date, atau hasil uji diubah** → **nomor baru**, nomor lama otomatis **BATAL**.  \n"
+                                    "• Salah nomor setelah tercetak → **Admin QC** mengoreksi di menu **📚 Riwayat COA**."
                                 )
                                 if coa_sudah_ada:
                                     st.caption("📌 Pengiriman ini sudah punya COA: " + " · ".join(
@@ -1359,9 +1435,10 @@ if rows_for_coa:
                             lembar_coa.append({"hal": rc["hal"], "isi": [rc]})
                         else:
                             lembar_coa[-1]["isi"].append(rc)
-                    certs = [x["cert"] for x in rencana_coa]
+                    certs = [re.sub(r"\s+", "", x["cert"]).upper() for x in rencana_coa]
                     cert_kosong = (not riwayat_ok) and any(not c for c in certs)
-                    cert_dobel = (not riwayat_ok) and len(set(c for c in certs if c)) < len([c for c in certs if c])
+                    cert_dobel = len(set(c for c in certs if c)) < len([c for c in certs if c])
+                    cert_salah_format = [c for c in certs if c and riwayat_ok and urai_nomor_coa(c) is None]
                     btn_buat = False
                     if btn_kirim:
                         if riwayat_ok and not clean_str(nama_pembuat):
@@ -1377,8 +1454,30 @@ if rows_for_coa:
                             st.error("❌ Ada baris shift berisi qty tetapi Production Lot kosong.")
                         elif cert_dobel:
                             st.error("❌ Certificate No. tidak boleh sama antar COA.")
+                        elif cert_salah_format:
+                            st.error(
+                                "❌ Format Certificate No. salah: " + ", ".join(f"`{c}`" for c in cert_salah_format)
+                                + ". Contoh yang benar: `MJS/QC/27/01/012`."
+                            )
                         else:
-                            btn_buat = True
+                            # Nomor yang diketik harus belum pernah ada di riwayat (AKTIF / BATAL / DIKOREKSI)
+                            sudah_dipakai = []
+                            if riwayat_ok:
+                                for c in [c for c in certs if c]:
+                                    try:
+                                        d_c = cek_nomor_coa_dipakai(c)
+                                    except Exception:
+                                        d_c = None
+                                    if d_c:
+                                        th_c, bl_c, _u = urai_nomor_coa(c)
+                                        sudah_dipakai.append(
+                                            f"`{c}` sudah dipakai ({d_c.get('status')}, {d_c.get('customer_cetak') or d_c.get('customer') or '-'}) "
+                                            f"— nomor kosong berikutnya `{format_nomor_coa(th_c, bl_c, nomor_coa_berikutnya(th_c, bl_c))}`"
+                                        )
+                            if sudah_dipakai:
+                                st.error("❌ " + "  \n".join(sudah_dipakai))
+                            else:
+                                btn_buat = True
 
                     key_hasil = f"coa_hasil_{ks}"
                     if btn_buat:
@@ -1414,13 +1513,33 @@ if rows_for_coa:
                             """Return (nomor, jenis, rekaman_lama_cetak_ulang, nomor_baru?) untuk 1 COA."""
                             if not riwayat_ok:
                                 return rc_s["cert"], "manual", None, False
+                            # Delivery date, nama customer tercetak & note bukan isi sertifikat: tidak ikut sidik,
+                            # sehingga mengubahnya tetap memakai nomor yang sama.
+                            bersama_sidik = {k: v for k, v in data_bersama.items() if k not in KUNCI_DATA_KIRIM_COA}
                             sidik = sidik_coa({"kirim": ks, "file": sheet_pilih["file"], "sheet": sheet_pilih["sheet"],
-                                               "bersama": data_bersama, "coa": d_sisi})
+                                               "bersama": bersama_sidik, "coa": d_sisi})
                             ada = cari_coa_sidik(sidik)
                             if ada:
+                                try:
+                                    supabase.table(TBL_COA_RIWAYAT).update({
+                                        "delivery_date": tgl_kirim_val.isoformat(),
+                                        "customer_cetak": clean_str(cust_cetak),
+                                    }).eq("id", ada["id"]).execute()
+                                except Exception:
+                                    pass
                                 return ada["certificate_no"], "cetak_ulang", ada, False
                             lama = [r for r in aktif_lama if int(r.get("halaman_ke") or 1) == rc_s["idx"]]
                             lots_s = [l for sh in ce.SHIFT_ROMAWI for l in rc_s["tabel"].get(sh, {}).get("lots", [])]
+                            nomor_ketik = re.sub(r"\s+", "", rc_s.get("cert") or "").upper()
+                            if nomor_ketik:
+                                dipakai = cek_nomor_coa_dipakai(nomor_ketik)
+                                if dipakai:
+                                    th_k, bl_k, _u = urai_nomor_coa(nomor_ketik)
+                                    raise ValueError(
+                                        f"Nomor {nomor_ketik} sudah dipakai ({dipakai.get('status')}, "
+                                        f"{dipakai.get('customer_cetak') or dipakai.get('customer') or '-'}). "
+                                        f"Nomor kosong berikutnya: {format_nomor_coa(th_k, bl_k, nomor_coa_berikutnya(th_k, bl_k))}"
+                                    )
                             nomor = daftarkan_coa_baru({
                                 "dibuat_oleh": clean_str(nama_pembuat),
                                 "login_role": clean_str(st.session_state.get("rqc_role_label")),
@@ -1437,7 +1556,7 @@ if rows_for_coa:
                                        for k, v in d_sisi.items() if k != "tabel_shift"},
                                     "tabel": rc_s["tabel"],
                                 },
-                            })
+                            }, nomor_manual=nomor_ketik)
                             for r in lama:
                                 batalkan_coa(r["certificate_no"], "Revisi: isian COA diubah", nomor)
                             return nomor, ("revisi" if lama else "baru"), None, True
