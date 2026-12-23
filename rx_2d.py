@@ -9,6 +9,7 @@ import re
 import io
 import json
 import copy
+import koreksi_transaksi as kt
 import math
 import hmac
 import html
@@ -34,6 +35,8 @@ DEFAULT_SESSION_STATE = {
     'action_status': None,
     'log_loaded_records': [],
     'plot_authenticated': False,
+    'undo_meta': None,
+    '_log_ids_aksi': [],
 }
 for k_st, v_st in DEFAULT_SESSION_STATE.items():
     if k_st not in st.session_state:
@@ -1138,6 +1141,9 @@ def hitung_ulang_pcs_log(df_log, df_master):
 
 def tentukan_arus_log(jenis_transaksi):
     jt = clean_str(jenis_transaksi).upper()
+    # Reversal inbound = stok DITARIK keluar (dicek paling awal: teksnya juga mengandung kata "INBOUND")
+    if "REVERSAL INBOUND" in jt:
+        return "KELUAR"
     # Jadwal PPIC hanyalah rencana (belum ada barang bergerak). Jangan dicatat sebagai KELUAR,
     # karena laporan_pengiriman membaca semua arus KELUAR sebagai pengiriman yang sudah terjadi.
     if "JADWAL" in jt:
@@ -1191,9 +1197,74 @@ def catat_log_mutasi(
         "keterangan": ket_gabungan,
     }
     try:
-        supabase.table(TBL_LOG_MUTASI).insert(row_insert).execute()
+        res_ins = supabase.table(TBL_LOG_MUTASI).insert(row_insert).execute()
+        id_baru = (res_ins.data or [{}])[0].get('id') if isinstance(res_ins.data, list) else None
+        if id_baru is not None:
+            st.session_state.setdefault('_log_ids_aksi', []).append(id_baru)
     except Exception as e:
         st.toast(f"⚠️ Peringatan: Gagal mencatat log mutasi ({e})", icon="⚠️")
+
+
+# ==========================================================
+# UNDO PER LORONG + PENANDAAN LOG (lihat koreksi_transaksi.py)
+# ==========================================================
+def _tanda_undo_aksi():
+    snap = st.session_state.get('undo_dict') or {}
+    return (id(snap), clean_str(st.session_state.get('action_msg')), tuple(sorted((k, len(v)) for k, v in snap.items())))
+
+
+def _ikat_undo_aksi():
+    """Dipanggil sekali setelah aksi tersimpan: catat lorong yang diubah aksi ini + log yang ditulisnya."""
+    snap = st.session_state.get('undo_dict') or {}
+    sesudah = {}
+    for kol in snap:
+        try:
+            sesudah[kol] = load_kolom_from_supabase(kol)
+        except Exception:
+            sesudah[kol] = []
+    st.session_state['undo_meta'] = {
+        'tanda': _tanda_undo_aksi(),
+        'lorong': kt.hitung_lorong_berubah(snap, sesudah),
+        'log_ids': list(st.session_state.get('_log_ids_aksi') or []),
+        'extra': st.session_state.pop('undo_extra_pending', None) or {},
+    }
+    st.session_state['_log_ids_aksi'] = []
+
+
+def _jalankan_undo_aksi():
+    """Return (berhasil, pesan). Lorong dipulihkan hanya bila belum diubah transaksi lain sejak aksi disimpan."""
+    meta = st.session_state.get('undo_meta') or {}
+    lorong = meta.get('lorong') or {}
+    rencana, konflik = {}, []
+    for kol, info in lorong.items():
+        fresh = load_kolom_from_supabase(kol)
+        ver = st.session_state['kolom_versions'].get(kol)
+        baru, berubah = kt.susun_kolom_undo(fresh, info)
+        if berubah:
+            konflik.extend(f"{kol}-{b}" for b in berubah)
+        else:
+            rencana[kol] = (baru, ver)
+    if konflik:
+        return False, (
+            f"UNDO tidak dijalankan: lorong **{', '.join(konflik)}** sudah berubah oleh transaksi lain setelah aksi ini. "
+            "Tidak ada data yang diubah. Batalkan lewat **Reversal** (Laporan Mutasi) atau menu **Koreksi**."
+        )
+    for kol, (baru, ver) in rencana.items():
+        save_kolom_to_supabase(kol, baru, expected_version=ver)
+    extra = meta.get('extra') or {}
+    try:
+        if extra.get('lepas_tanda_reversal') is not None:
+            kt.lepas_tanda_direversal(supabase, TBL_LOG_MUTASI, extra['lepas_tanda_reversal'])
+        if extra.get('jadwal_snapshot'):
+            kt.pulihkan_jadwal(supabase, TBL_JADWAL_PENGIRIMAN, extra['jadwal_snapshot'])
+    except Exception as e_x:
+        st.toast(f"⚠️ Sebagian data pendukung gagal dipulihkan: {e_x}", icon="⚠️")
+    lorong_set = {f"{k}-{b}" for k, inf in lorong.items() for b in inf}
+    try:
+        kt.tandai_log_dibatalkan(supabase, TBL_LOG_MUTASI, meta.get('log_ids'), lorong_set)
+    except Exception as e_l:
+        st.toast(f"⚠️ Log transaksi gagal ditandai batal: {e_l}", icon="⚠️")
+    return True, ", ".join(sorted(lorong_set)) or "-"
 
 @st.cache_data(ttl=30, show_spinner=False)
 def daftar_hold_aktif_rx() -> list:
@@ -2281,53 +2352,66 @@ st.caption(f"Terhubung ke Supabase: {NAMA_TABEL} & {TBL_JADWAL_PENGIRIMAN} (Area
 if st.session_state['action_status'] in ['DONE', 'DONE_NO_UNDO']:
     st.toast(f"Berhasil: {st.session_state['action_msg']}", icon="✅")
 
-if st.session_state['action_status'] == 'DONE' and (st.session_state.get('undo_dict') or st.session_state.get('undo_jadwal_ops')):
+_ada_undo_rx = st.session_state['action_status'] == 'DONE' and (st.session_state.get('undo_dict') or st.session_state.get('undo_jadwal_ops'))
+if _ada_undo_rx:
+    meta_u = st.session_state.get('undo_meta')
+    if not meta_u or meta_u.get('tanda') != _tanda_undo_aksi():
+        _ikat_undo_aksi()
+else:
+    # Tidak ada aksi yang bisa di-UNDO: id log yang terkumpul tidak dipakai lagi
+    st.session_state['_log_ids_aksi'] = []
+
+if _ada_undo_rx:
     with st.container(border=True):
         st.success(f"✅ **Sukses:** {st.session_state['action_msg']}")
         c_u1, c_u2, c_u3 = st.columns([2, 1, 1])
         with c_u1:
-            st.caption("Jika terjadi kesalahan input, Anda bisa mengembalikan data ke kondisi persis sebelum aksi ini.")
+            st.caption("Jika terjadi kesalahan input, Anda bisa mengembalikan data yang diubah aksi ini ke kondisi sebelumnya.")
         with c_u2:
             if st.button("🔙 UNDO AKSI INI", type="primary", use_container_width=True):
                 with st.spinner("Memulihkan data ke kondisi semula..."):
-                    snapshot_restore = copy.deepcopy(st.session_state.get('undo_dict', {}))
                     jadwal_ops_restore = copy.deepcopy(st.session_state.get('undo_jadwal_ops', []))
                     pesan_batal = st.session_state['action_msg']
-                    kolom_terdampak = []
-                    for kol, dat in snapshot_restore.items():
-                        save_kolom_to_supabase(kol, dat)
-                        kolom_terdampak.append(kol)
+                    ok_undo, info_undo = _jalankan_undo_aksi()
+                    if not ok_undo:
+                        st.session_state['undo_gagal_msg'] = info_undo
+                    else:
+                        for j_op in jadwal_ops_restore:
+                            try:
+                                if j_op.get("action") == "INSERT" and j_op.get("id") is not None:
+                                    supabase.table(TBL_JADWAL_PENGIRIMAN).delete().eq("id", j_op["id"]).execute()
+                                elif j_op.get("action") == "UPDATE" and j_op.get("id") is not None and j_op.get("prev_row"):
+                                    prev_r = copy.deepcopy(j_op["prev_row"])
+                                    prev_r.pop("id", None)
+                                    supabase.table(TBL_JADWAL_PENGIRIMAN).update(prev_r).eq("id", j_op["id"]).execute()
+                            except Exception:
+                                pass
 
-                    for j_op in jadwal_ops_restore:
-                        try:
-                            if j_op.get("action") == "INSERT" and j_op.get("id") is not None:
-                                supabase.table(TBL_JADWAL_PENGIRIMAN).delete().eq("id", j_op["id"]).execute()
-                            elif j_op.get("action") == "UPDATE" and j_op.get("id") is not None and j_op.get("prev_row"):
-                                prev_r = copy.deepcopy(j_op["prev_row"])
-                                prev_r.pop("id", None)
-                                supabase.table(TBL_JADWAL_PENGIRIMAN).update(prev_r).eq("id", j_op["id"]).execute()
-                        except Exception:
-                            pass
-
-                    clear_all_rak_caches()
-                    st.session_state['undo_dict'] = {}
-                    st.session_state['undo_jadwal_ops'] = []
-                    st.session_state['action_status'] = 'UNDONE'
-                    lokasi_undo = ",".join(kolom_terdampak) if kolom_terdampak else "JADWAL"
-                    catat_log_mutasi(
-                        "PEMBATALAN (UNDO)", lokasi_undo, "ALL",
-                        "Koreksi Sistem", "-", "-", 0, 0, 0,
-                        keterangan=f"Membatalkan: {pesan_batal}",
-                        tujuan_kategori="UNDO TRANSAKSI",
-                        detail_sistem=f"Membatalkan: {pesan_batal}"
-                    )
+                        clear_all_rak_caches()
+                        st.session_state['undo_dict'] = {}
+                        st.session_state['undo_jadwal_ops'] = []
+                        st.session_state['undo_meta'] = None
+                        st.session_state['undo_gagal_msg'] = ""
+                        st.session_state['action_status'] = 'UNDONE'
+                        lokasi_undo = info_undo if info_undo != "-" else "JADWAL"
+                        catat_log_mutasi(
+                            "PEMBATALAN (UNDO)", lokasi_undo, "ALL",
+                            "Koreksi Sistem", "-", "-", 0, 0, 0,
+                            keterangan=f"Membatalkan: {pesan_batal}",
+                            tujuan_kategori="UNDO TRANSAKSI",
+                            detail_sistem=f"Membatalkan: {pesan_batal}"
+                        )
                     st.rerun()
         with c_u3:
             if st.button("Tutup & Lanjut", use_container_width=True):
                 st.session_state['undo_dict'] = {}
                 st.session_state['undo_jadwal_ops'] = []
+                st.session_state['undo_meta'] = None
+                st.session_state['undo_gagal_msg'] = ""
                 st.session_state['action_status'] = None
                 st.rerun()
+        if st.session_state.get('undo_gagal_msg'):
+            st.error(st.session_state['undo_gagal_msg'])
 
 elif st.session_state['action_status'] == 'UNDONE':
     with st.container(border=True):
@@ -3282,7 +3366,10 @@ if menu_rx == MENU_RX[2]:
             st.caption("Pilih transaksi `KELUAR` (Outbound/WIP) atau `MASUK` (Inbound) yang keliru.")
 
             kandidat_rev = []
+            kunci_direversal = kt.kunci_sudah_direversal(st.session_state['log_loaded_records'])
             for r_log in st.session_state['log_loaded_records']:
+                if not kt.bisa_direversal(r_log, kunci_direversal):
+                    continue
                 arus_r = clean_str(r_log.get('Arus')) or tentukan_arus_log(r_log.get('Jenis Transaksi'))
                 lok_r = clean_str(r_log.get('Lokasi Rak'))
                 pn_r = clean_str(r_log.get('Part Number')).upper()
@@ -3434,6 +3521,28 @@ if menu_rx == MENU_RX[2]:
                                     detail_sistem=det_jurnal_rev,
                                     total_pcs=rk_pcs_tot
                                 )
+                                # Log asli ditandai agar tidak bisa di-reversal dua kali; outbound jadwal (LTOut2)
+                                # ikut mengurangi realisasi jadwal pengiriman.
+                                snap_jdw_rev = []
+                                if rk_arus == "KELUAR":
+                                    jd_rev = kt.jadwal_dari_log(target_log)
+                                    if jd_rev:
+                                        try:
+                                            snap_jdw_rev = kt.kurangi_realisasi_jadwal(
+                                                supabase, TBL_JADWAL_PENGIRIMAN, jd_rev[0], jd_rev[1], rk_pn,
+                                                rk_pal, rk_pec, rk_pcs_tot,
+                                                unit_per_pallet=(isi_p_rev // pcs_s_rev) if (isi_p_rev > 0 and pcs_s_rev > 0) else 0,
+                                            )
+                                        except Exception as e_j:
+                                            st.toast(f"⚠️ Realisasi jadwal gagal dikoreksi: {e_j}", icon="⚠️")
+                                try:
+                                    kt.tandai_sudah_direversal(supabase, TBL_LOG_MUTASI, target_log.get('_doc_id'))
+                                except Exception:
+                                    pass
+                                st.session_state['undo_extra_pending'] = {
+                                    'lepas_tanda_reversal': target_log.get('_doc_id'),
+                                    'jadwal_snapshot': snap_jdw_rev,
+                                }
                                 clear_all_rak_caches()
                                 st.session_state['log_loaded_records'] = []
                                 st.session_state.update({
