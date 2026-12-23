@@ -608,6 +608,83 @@ def catat_log_mutasi(jenis, kolom, baris, produk, part_num, no_lot, pallet_utuh,
         pass
 
 
+def cari_inbound_serupa(operator_name: str, in_cart: list, menit: int = 15):
+    """
+    Pengaman INPUT ULANG (dicek ke database, bukan sesi): cari simpanan inbound operator ini dalam `menit`
+    terakhir yang ISINYA SAMA dengan keranjang sekarang (produk, lot, jumlah palet utuh, pecahan, palet campur).
+    Lokasi rak tidak ikut dibandingkan: setelah simpan pertama, rekomendasi rak bisa berubah.
+    Return {"waktu": "HH:MM:SS", "lokasi": "C-21", "palet": n} atau None.
+    """
+    op = clean_str(operator_name)
+    if not op or not in_cart:
+        return None
+
+    def _ringkas(it):
+        alok = [
+            x for x in (it.get("alokasi_terpilih") or [])
+            if int(x.get("qty_p") or 0) > 0 or int(x.get("qty_c") or 0) > 0 or x.get("palet_campur")
+        ]
+        return (
+            clean_str(it.get("pilih_part")).upper(),
+            clean_str(it.get("in_lot")) or "-",
+            sum(int(x.get("qty_p") or 0) for x in alok),
+            sum(int(x.get("qty_c") or 0) for x in alok),
+            sum(1 for x in alok if x.get("palet_campur")),
+        )
+
+    target = [_ringkas(it) for it in in_cart]
+    if not any(t[2] or t[3] or t[4] for t in target):
+        return None
+    sejak = (datetime.now(timezone.utc) - timedelta(minutes=int(menit))).isoformat()
+    try:
+        res = (
+            supabase.table(DB_LOG_MUTASI)
+            .select("waktu_transaksi,lokasi_rak,part_number,lot_number,mutasi_pallet,mutasi_pecahan")
+            .eq("operator", op).eq("arus", "MASUK")
+            .in_("part_number", sorted({t[0] for t in target}))
+            .gte("waktu_transaksi", sejak)
+            .order("waktu_transaksi").limit(500).execute()
+        )
+    except Exception:
+        return None
+    rows = res.data or []
+    if not rows:
+        return None
+
+    # Satu kali simpan menulis beberapa log dalam hitungan detik: kelompokkan per simpan (jeda <= 10 detik)
+    klaster, cur, t_prev = [], [], None
+    for r in rows:
+        t_r = pd.to_datetime(r.get("waktu_transaksi"), utc=True, errors="coerce")
+        if pd.isna(t_r):
+            continue
+        if t_prev is not None and (t_r - t_prev).total_seconds() > 10:
+            klaster.append(cur)
+            cur = []
+        cur.append(r)
+        t_prev = t_r
+    if cur:
+        klaster.append(cur)
+
+    for kl in reversed(klaster):
+        cocok = True
+        for pn, lot, tp, tc, tcmp in target:
+            lp = [r for r in kl if clean_str(r.get("part_number")).upper() == pn]
+            lot_sama = [r for r in lp if clean_str(r.get("lot_number")) == lot]
+            n_p = sum(_safe_int_val(r.get("mutasi_pallet"), 0) for r in lot_sama)
+            n_c = sum(_safe_int_val(r.get("mutasi_pecahan"), 0) for r in lot_sama)
+            n_cmp = sum(1 for r in lp if "+" in clean_str(r.get("lot_number")) and lot in clean_str(r.get("lot_number")))
+            if not lp or (n_p, n_c, n_cmp) != (tp, tc, tcmp):
+                cocok = False
+                break
+        if cocok:
+            t0 = pd.to_datetime(kl[0]["waktu_transaksi"], utc=True).tz_convert("Asia/Jakarta")
+            return {
+                "waktu": t0.strftime("%H:%M:%S"),
+                "lokasi": ", ".join(dict.fromkeys(clean_str(r.get("lokasi_rak")) for r in kl)),
+                "palet": sum(t[2] + t[4] for t in target),
+            }
+    return None
+
 def _rentang_shift_utc(tanggal_target, shift_num: str):
     wib_tz = timezone(timedelta(hours=7))
     s_clean = str(shift_num).strip()
