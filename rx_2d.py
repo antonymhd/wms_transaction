@@ -416,7 +416,7 @@ def upsert_jadwal_pengiriman_ppic(
             "skipped_lots": [],
             "status": status_awal_jadwal(qty_pallet, qty_pecahan, catatan),
             "catatan": clean_str(catatan),
-            "created_by": "Admin PPIC",
+            "created_by": "Admin",
             "updated_at": now_iso,
         }
         res_ins = supabase.table(TBL_JADWAL_PENGIRIMAN).insert(ins_payload).execute()
@@ -1193,7 +1193,7 @@ def catat_log_mutasi(
         "total_pcs": tot_pcs_int,
         "tujuan_kategori": tujuan_clean,
         "detail_sistem": detail_clean,
-        "operator": "Admin PPIC",
+        "operator": "Admin",
         "keterangan": ket_gabungan,
     }
     try:
@@ -1667,7 +1667,7 @@ def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
                                + (f"Area Botol (luar rak): {a['ball']} ball ({a['pcs']:,} pcs)" if a["luar"] else
                                   f"Target Rak: {a['p']}P" + (f"+{a['d']}{a['sat']}" if a["d"] else "") + f" ({a['tgt_pcs']:,} pcs)")
                                + " | Sumber: Jadwal CSD")
-                        catat_log_mutasi("JADWAL OUTBOUND (PPIC)", "JADWAL", "0", nm, a["pn"], "-",
+                        catat_log_mutasi("JADWAL OUTBOUND", "JADWAL", "0", nm, a["pn"], "-",
                                          0 if a["luar"] else a["p"], a["ball"] if a["luar"] else a["d"], 0,
                                          keterangan=det, tujuan_kategori=f"JADWAL: {a['cust']} ({tgl_str})",
                                          detail_sistem=det, total_pcs=a["pcs"] if a["luar"] else a["tgt_pcs"])
@@ -2825,7 +2825,7 @@ MENU_RX = [
     "🖨️ Cetak Kartu Racking",
     "📊 Log Mutasi",
     "📅 Jadwal Outbound",
-    "🛑 Hold Lot · PPIC",
+    "🛑 Hold Lot",
 ]
 if st.session_state.get("menu_rx") not in MENU_RX:
     st.session_state["menu_rx"] = MENU_RX[0]
@@ -3618,7 +3618,7 @@ if menu_rx == MENU_RX[3]:
             except Exception:
                 pwd_ppic = ""
             if not pwd_ppic:
-                st.error("❌ Password PPIC belum diatur di Secrets (ppic_password). Hubungi admin.")
+                st.error("❌ Password akses belum diatur di Secrets. Hubungi admin.")
             elif hmac.compare_digest(str(pwd_plot_input or "").strip(), pwd_ppic):
                 st.session_state['plot_authenticated'] = True
                 st.rerun()
@@ -3714,7 +3714,7 @@ if menu_rx == MENU_RX[3]:
             # koreksi "Fisik tidak sesuai" di LTOut2, dan Sisipan Hasil Produksi (target = order sebenarnya).
             pakai_buffer_1 = False
             catatan_ppic_input = st.text_input(
-                "📝 Catatan PPIC (Opsional):",
+                "📝 Catatan (Opsional):",
                 placeholder="Cth: Muat jam 08.00 WIB / Ekspedisi ...",
                 key="plot_catatan_ppic"
             )
@@ -4102,7 +4102,7 @@ if menu_rx == MENU_RX[3]:
                                     + f" ({c_tgt_pcs:,} pcs)" + luar_log
                                 )
                                 catat_log_mutasi(
-                                    "JADWAL OUTBOUND (PPIC)", "JADWAL", "0",
+                                    "JADWAL OUTBOUND", "JADWAL", "0",
                                     pilih_item_plot, part_plot_clean, "-",
                                     c_tgt_p, c_tgt_d, 0,
                                     keterangan=det_log,
@@ -4283,7 +4283,7 @@ if menu_rx == MENU_RX[3]:
                                     )
 
                                 catat_log_mutasi(
-                                    "BATAL JADWAL OUTBOUND (PPIC)", "JADWAL", "0",
+                                    "BATAL JADWAL OUTBOUND", "JADWAL", "0",
                                     "Pembatalan Jadwal Pengiriman", "-", "-", 0, 0, 0,
                                     keterangan=f"Membatalkan {len(rows_cancel)} jadwal pengiriman",
                                     tujuan_kategori="BATAL JADWAL",
@@ -4307,12 +4307,12 @@ if menu_rx == MENU_RX[3]:
 if menu_rx == MENU_RX[4]:
     st.markdown("### 🛑 Hold Lot di Rak")
     if not st.session_state.get('plot_authenticated', False):
-        st.info("🔒 Buka akses dulu dengan password PPIC di tab **📅 Jadwal Outbound**.")
+        st.info("🔒 Buka akses dulu dengan password di tab **📅 Jadwal Outbound**.")
     else:
         def _hold_selalu_boleh(_pn, _nm):
             return True
         _hold.render_menu_hold(
-            supabase, aktor="PPIC", peran="PPIC",
+            supabase, aktor="Admin", peran="Admin",
             boleh_hold=_hold_selalu_boleh, boleh_lepas=_hold_selalu_boleh, key_prefix="hold_rx",
         )
         if st.button("🔄 Muat ulang status hold", key="hold_rx_refresh"):
