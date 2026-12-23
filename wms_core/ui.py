@@ -1948,6 +1948,11 @@ def render_alur_inbound_terpadu(
                                 opsi_label.append(f"{loc_opt} | 👻 Palet Bayangan (Lorong Terisi Penuh di DB)")
                                 opsi_meta.append((k_opt, b_opt, "👻 Palet Bayangan"))
 
+                    # Pilihan terakhir: rak lain yang dipilih manual (palet terlanjur di rak di luar rekomendasi)
+                    LBL_RAK_MANUAL = "✍️ Rak lain (pilih manual)"
+                    opsi_label.append(LBL_RAK_MANUAL)
+                    opsi_meta.append(None)
+
                     if opsi_label:
                         c_add1, c_add2 = st.columns([2.6, 1.4])
                         with c_add1:
@@ -1957,9 +1962,71 @@ def render_alur_inbound_terpadu(
                                 label_visibility="collapsed",
                                 key=f"sel_add_rak_{prefix_app}_{idx_it}_{len(alokasi_aktual)}",
                             )
+                        if pilih_rak_tambahan == LBL_RAK_MANUAL:
+                            with st.container(border=True):
+                                st.caption("Untuk palet yang sudah ditaruh di rak selain rekomendasi. Tercatat **OVERRIDE** di log & Telegram.")
+                                c_mb, c_mk = st.columns(2)
+                                with c_mb:
+                                    tb_baris = st.selectbox(
+                                        "Baris (1–28)", options=BARIS_RAK_UTAMA,
+                                        key=f"tb_man_b_{prefix_app}_{idx_it}_{len(alokasi_aktual)}",
+                                    )
+                                with c_mk:
+                                    tb_kol_valid = [
+                                        k for k in get_kolom_valid_baris(int(tb_baris))
+                                        if is_rak_valid_untuk_produk(k, int(tb_baris), part_aktif)
+                                        and f"{k}-{int(tb_baris)}" not in rak_sudah_dipakai
+                                    ]
+                                    tb_kolom = st.selectbox(
+                                        "Kolom", options=tb_kol_valid or ["-"],
+                                        key=f"tb_man_k_{prefix_app}_{idx_it}_{len(alokasi_aktual)}_{tb_baris}",
+                                    )
+                                if tb_kolom == "-":
+                                    st.warning("Tidak ada kolom yang bisa dipakai di baris ini (sudah dipakai di daftar atas / tidak sesuai produk).")
+                                else:
+                                    isi_tb = sorted(
+                                        [d for d in semua_data_cek
+                                         if clean_str(d.get("Kolom")).upper() == tb_kolom
+                                         and int(float(d.get("Baris", 0) or 0)) == int(tb_baris)
+                                         and clean_str(d.get("Part Number"))],
+                                        key=lambda d: float(d.get("Pallet Ke", 0) or 0),
+                                    )
+                                    jenis_tb = {}
+                                    for d_t in isi_tb:
+                                        kel_t = _ak.kode_keluarga(d_t.get("Part Number"))
+                                        jenis_tb.setdefault(kel_t, clean_str(d_t.get("Nama Produk")) or kel_t)
+                                    jenis_lain_tb = {k: v for k, v in jenis_tb.items() if k != _ak.kode_keluarga(part_aktif)}
+                                    info_lorong_tb = (
+                                        f"{len(isi_tb)} palet, {len(jenis_tb)} jenis item"
+                                        + (f" ({', '.join(list(jenis_lain_tb.values())[:3])} dll)" if jenis_lain_tb else "")
+                                    ) if isi_tb else "kosong"
+                                    st.caption(f"📦 Isi Rak {tb_kolom}-{tb_baris} saat ini: {info_lorong_tb}")
+                                    yakin_tb = st.checkbox(
+                                        "Saya paham ini di luar rekomendasi sistem",
+                                        key=f"tb_man_chk_{prefix_app}_{idx_it}_{tb_kolom}_{tb_baris}",
+                                    )
+                                    if st.button(
+                                        f"➕ Tambah Rak {tb_kolom}-{tb_baris}", use_container_width=True, disabled=not yakin_tb,
+                                        key=f"tb_man_btn_{prefix_app}_{idx_it}_{len(alokasi_aktual)}",
+                                    ):
+                                        alokasi_aktual.append(
+                                            {
+                                                "Kolom": tb_kolom,
+                                                "Baris": int(tb_baris),
+                                                "qty_p": max(0, sisa_p_belum),
+                                                "qty_c": max(0, sisa_c_belum),
+                                                "Status": "✍️ Manual (Rak Aktual Lain)",
+                                                "override": True,
+                                                "info_lorong": info_lorong_tb,
+                                            }
+                                        )
+                                        it_data["alokasi_terpilih"] = alokasi_aktual
+                                        st.rerun()
                         with c_add2:
                             st.markdown('<div class="btn-compact">', unsafe_allow_html=True)
-                            if st.button("➕ Tambah Rak", use_container_width=True, key=f"btn_add_rak_{prefix_app}_{idx_it}"):
+                            if pilih_rak_tambahan != LBL_RAK_MANUAL and st.button(
+                                "➕ Tambah Rak", use_container_width=True, key=f"btn_add_rak_{prefix_app}_{idx_it}"
+                            ):
                                 k_t, b_t, st_t = opsi_meta[opsi_label.index(pilih_rak_tambahan)]
                                 alokasi_aktual.append(
                                     {
