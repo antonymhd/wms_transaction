@@ -1382,6 +1382,15 @@ if rows_for_coa:
                             saran_nomor = [format_nomor_coa(_skr.year, _skr.month, _berikut + i) for i in range(12)]
                         except Exception:
                             saran_nomor = []
+                    # Lembar tambahan (kosong) untuk revisi cepat: mis. lot Area Sortir dari tanggal produksi lain.
+                    # Di luar form agar jumlah kartu langsung bertambah saat angka diubah.
+                    n_tambah = st.number_input(
+                        "➕ Tambah lembar COA", min_value=0, max_value=10, value=0, step=1,
+                        key=f"coa_tambah_{ks}",
+                        help="Lembar kosong untuk tanggal produksi lain. Isi lot & qty-nya, lalu kurangi qty yang sama "
+                             "dari lembar asal, agar total COA tetap sama dengan total terkirim.",
+                    )
+                    grup_tanggal = list(grup_tanggal) + [("TAMBAHAN", [])] * int(n_tambah)
                     with st.form(key=f"form_coa_{ks}_{sheet_pilih['sheet']}", border=False):
                         # ---------- Isian bersama (berlaku untuk semua COA pengiriman ini) ----------
                         tgl_kirim_opsi = sorted({clean_str(x.get('Tanggal Kirim')) for x in rows_for_coa if clean_str(x.get('Tanggal Kirim'))}, reverse=True)
@@ -1480,7 +1489,11 @@ if rows_for_coa:
                             ]
                             cert_g = ""
                             with st.container(border=True):
-                                if tgl_g is not None:
+                                if tgl_g == "TAMBAHAN":
+                                    st.markdown(f"**{ket_lembar}** — ➕ Lembar tambahan")
+                                    tgl_prod_g = st.date_input("Production Date lembar ini:", value=tgl_kirim_val,
+                                                               format="DD/MM/YYYY", key=f"coa_prod_tambah_{ks}_{i_g}")
+                                elif tgl_g is not None:
                                     st.markdown(f"**{ket_lembar}** — Production Date **{tgl_g.strftime('%d-%m-%Y')}**  |  {total_g:,} pcs")
                                     tgl_prod_g = tgl_g
                                 else:
@@ -1500,7 +1513,7 @@ if rows_for_coa:
                                     else:
                                         cert_g = st.text_input(
                                             "Certificate No. *", placeholder="Diketik QC",
-                                            key=f"coa_cert_{ks}_{tgl_g.isoformat() if tgl_g else 'x'}",
+                                            key=f"coa_cert_{ks}_{tgl_g.isoformat() if hasattr(tgl_g, 'isoformat') else i_g}",
                                         )
                                     # Isian per COA (mis. data bahan baku) — bisa beda tiap tanggal produksi
                                     isian_coa_nilai = {}
@@ -1614,6 +1627,12 @@ if rows_for_coa:
                             st.error(
                                 f"❌ Total di tabel COA {total_semua:,} pcs belum sama dengan total terkirim {total_kirim:,} pcs. "
                                 "Lengkapi / koreksi qty di tabel shift."
+                            )
+                        elif any(rc["total"] <= 0 for rc in rencana_coa):
+                            st.error(
+                                "❌ Ada lembar COA yang masih kosong (0 pcs): "
+                                + ", ".join(f"Lembar {rc['hal']}" + (f" ({rc['sisi']})" if salinan == 2 else "") for rc in rencana_coa if rc["total"] <= 0)
+                                + ". Isi tabelnya atau kurangi angka **➕ Tambah lembar COA**."
                             )
                         elif any(v["qty"] > 0 and not v["lots"] for rc in rencana_coa for v in rc["tabel"].values()):
                             st.error("❌ Ada baris shift berisi qty tetapi Production Lot kosong.")
