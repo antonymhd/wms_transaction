@@ -1470,8 +1470,8 @@ def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
         st.caption(
             "Di sheet harian CSD, blok baris jadwal (minimal kolom **Pelanggan** s/d **Quantity**; lebih lebar juga boleh), "
             "Ctrl+C, lalu tempel di bawah. Botol (🍶) dijadwalkan dari Area Botol luar rak; "
-            "barang yang tidak ada di Master_Produk tidak dicentang. Sisipan Oke Sortir / treatment: isi kolom "
-            "**Luar Rak** di barisnya (tarikan rak otomatis berkurang)."
+            "barang yang tidak ada di Master_Produk tidak dicentang. Sisipan Area Oke Sortir: pilih itemnya di bawah tabel "
+            "(tarikan rak otomatis berkurang)."
         )
         c_t1, c_t2 = st.columns([1, 3])
         with c_t1:
@@ -1528,8 +1528,6 @@ def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
                 "Dari CSD": f"{b['produk']} | {b['ml']} | {b['gr']}".replace("|  |", "|"),
                 "Produk WMS": tampil(pn),
                 "Qty (pcs)": int(b["pcs"]),
-                "Luar Rak": 0,
-                "Lot Luar Rak": "",
                 "Catatan": b["catatan"],
                 "Status": status,
                 "_kunci": kunci,
@@ -1544,26 +1542,52 @@ def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
                 "Dari CSD": st.column_config.TextColumn("Dari sheet CSD", width="medium"),
                 "Produk WMS": st.column_config.SelectboxColumn("Produk WMS (PN — Nama)", options=opsi_tampil, width="medium"),
                 "Qty (pcs)": st.column_config.NumberColumn("Qty (pcs)", min_value=0, step=100, format="%d",
-                                                           help="Total kebutuhan customer, termasuk yang dari luar rak."),
-                "Luar Rak": st.column_config.NumberColumn(
-                    "Luar Rak (dus/sak)", min_value=0, step=1, format="%d", width=110,
-                    help="Jumlah dus/sak dari Area Oke Sortir / treatment. Mengurangi tarikan dari rak.",
-                ),
-                "Lot Luar Rak": st.column_config.TextColumn(
-                    "Lot Luar Rak (opsional)", max_chars=12, width=120,
-                    help="Isi bila tahu (format baku, mis. 1A1201226). Kosong = diisi operator di LTOut2 sesuai label.",
-                ),
+                                                           help="Total kebutuhan customer, termasuk yang dari Area Oke Sortir."),
                 "Catatan": st.column_config.TextColumn("Catatan", width="medium"),
                 "Status": st.column_config.TextColumn("Status cocok", width="medium"),
                 "_kunci": None,
             },
-            column_order=["Ikut", "Customer", "Qty (pcs)", "Luar Rak", "Lot Luar Rak", "Produk WMS", "Dari CSD",
-                          "Status", "Catatan"],
+            column_order=["Ikut", "Customer", "Qty (pcs)", "Produk WMS", "Dari CSD", "Status", "Catatan"],
             disabled=["Dari CSD", "Status"],
             hide_index=True,
             use_container_width=True,
             key=f"csd_editor_{abs(hash(teks_csd)) % 10**8}",
         )
+
+        # ---------- Sisipan Area Oke Sortir: kotak per item (bukan kolom tabel) ----------
+        k_editor = abs(hash(teks_csd)) % 10**8
+        opsi_sisip = {}
+        for i_r, r_s in df_ed.iterrows():
+            pn_s = clean_str(r_s.get("Produk WMS")).split(" — ")[0].upper()
+            if bool(r_s.get("Ikut")) and pn_s and not _ak.is_luar_rak(pn_s) and safe_int(r_s.get("Qty (pcs)"), 0) > 0:
+                opsi_sisip[f"{clean_str(r_s.get('Customer'))} · {nama_pn.get(pn_s, pn_s)}"] = i_r
+        sisip_map = {}
+        if opsi_sisip:
+            pilih_sisip = st.multiselect(
+                "📦 Ada sisipan dari Area Oke Sortir? Pilih itemnya:",
+                list(opsi_sisip.keys()), key=f"csd_sisip_pilih_{k_editor}",
+                placeholder="Kosongkan bila semua dari rak",
+            )
+            if pilih_sisip:
+                kol_s = st.columns(2)
+                for j_s, lbl_s in enumerate(pilih_sisip):
+                    i_r = opsi_sisip[lbl_s]
+                    r_s = df_ed.loc[i_r]
+                    pn_s = clean_str(r_s.get("Produk WMS")).split(" — ")[0].upper()
+                    ip_s, ps_s = get_master_konversi(df_m, pn_s)
+                    sat_s = get_satuan_kemasan(pn_s).lower()
+                    pcs_s = safe_int(r_s.get("Qty (pcs)"), 0)
+                    with kol_s[j_s % 2]:
+                        with st.container(border=True):
+                            st.markdown(f"**📦 {lbl_s}**")
+                            st.caption(
+                                f"Kebutuhan {pcs_s:,} pcs"
+                                + (f" = {pcs_s // ps_s:,} {sat_s} · 1 {sat_s} = {ps_s:,} pcs" if ps_s > 0 else "")
+                            )
+                            sisip_map[i_r] = st.number_input(
+                                f"Dari Area Oke Sortir ({sat_s})", min_value=0, step=1, value=0,
+                                key=f"csd_sisip_{k_editor}_{i_r}",
+                            )
 
         # ---------- Ringkasan per customer × item + cek stok + cek jadwal yang sudah ada ----------
         tgl_str = tgl_csd.strftime("%d-%m-%Y")
@@ -1581,7 +1605,7 @@ def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
                 inf_a["luar"] += sum(e["qty"] for e in extract_tag_luar_rak(r_a.get('Catatan', '')))
 
         agg, err = {}, []
-        for _, r in df_ed.iterrows():
+        for i_row, r in df_ed.iterrows():
             if not bool(r.get("Ikut")):
                 continue
             pn = clean_str(r.get("Produk WMS")).split(" — ")[0].upper()
@@ -1590,17 +1614,9 @@ def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
             if not pn or not cust or pcs <= 0:
                 err.append(f"Baris '{clean_str(r.get('Dari CSD'))}' belum lengkap (produk/customer/qty).")
                 continue
-            q_luar = safe_int(r.get("Luar Rak"), 0) if not _ak.is_luar_rak(pn) else 0
-            lot_luar = clean_str(r.get("Lot Luar Rak")).upper()
-            if q_luar > 0:
-                if not lot_luar or lot_luar == "-":
-                    lot_luar = "-"
-                else:
-                    cek_lot = validasi_format_lot(lot_luar)
-                    if not cek_lot["valid"]:
-                        err.append(f"Baris '{clean_str(r.get('Dari CSD'))}' tidak disimpan: lot luar rak — {cek_lot['pesan']}")
-                        continue
-                    lot_luar = cek_lot["lot"]
+            # Lot barang Area Oke Sortir tidak diisi Admin: dilengkapi QC saat membuat COA
+            q_luar = safe_int(sisip_map.get(i_row), 0) if not _ak.is_luar_rak(pn) else 0
+            lot_luar = "-"
             k = (pn, cust.upper())
             if k not in agg:
                 agg[k] = {"pn": pn, "cust": cust, "pcs": 0, "cat": [], "kunci": [], "luar_items": []}
