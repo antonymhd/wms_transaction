@@ -791,12 +791,25 @@ def render_lot_area_sortir(rows_coa: list, lot_qty: list, df_master: pd.DataFram
     pcs_sortir = sum(safe_int(r.get("Total Pcs"), 0) for r in rows_s)
     n_sat = (pcs_sortir // pcs_sat) if pcs_sat > 0 else 0
     k_s = f"coa_sortir_{ks}"
+    if f"{k_s}_lot" not in st.session_state:
+        # Cetak ulang / revisi: lot yang pernah diisi QC diambil dari COA aktif pengiriman ini
+        lot_lama = []
+        try:
+            res_l = (supabase.table(TBL_COA_RIWAYAT).select("data_json")
+                     .eq("kunci_kirim", ks).eq("status", "AKTIF").execute())
+            for r_l in (res_l.data or []):
+                lot_lama = [(clean_str(x[0]).upper(), safe_int(x[1], 0)) for x in ((r_l.get("data_json") or {}).get("lot_luar_rak") or [])]
+                if lot_lama:
+                    break
+        except Exception:
+            lot_lama = []
+        st.session_state[f"{k_s}_lot"] = lot_lama
     tersimpan = st.session_state.get(f"{k_s}_lot") or []
 
     with st.container(border=True):
         st.markdown(
-            f"**📦 Dari Area Oke Sortir — {n_sat:,} {sat_s}** ({pcs_sortir:,} pcs) · lot diisi QC"
-            if pcs_sat > 0 else f"**📦 Dari Area Oke Sortir — {pcs_sortir:,} pcs** · lot diisi QC"
+            f"**📦 Dari Luar Rak (Area Oke Sortir / Botol) — {n_sat:,} {sat_s}** ({pcs_sortir:,} pcs) · lot diisi QC"
+            if pcs_sat > 0 else f"**📦 Dari Luar Rak (Area Oke Sortir / Botol) — {pcs_sortir:,} pcs** · lot diisi QC"
         )
         st.caption("Isi lot sesuai **Lembar Pengajuan COA**. 1 kotak = 1 lot. Lembar COA per tanggal produksi terbentuk otomatis.")
         n_kotak = st.number_input("Jumlah lot", min_value=1, max_value=40, step=1,
@@ -815,7 +828,7 @@ def render_lot_area_sortir(rows_coa: list, lot_qty: list, df_master: pd.DataFram
                         q_i = c2.number_input(sat_s.title(), min_value=0, step=1, value=int(awal[1]), key=f"{k_s}_q{i}",
                                               label_visibility="collapsed")
                         isian.append((re.sub(r"\s+", "", clean_str(lot_i)).upper(), int(q_i)))
-            terapkan = st.form_submit_button("✔ Terapkan lot Area Oke Sortir", use_container_width=True)
+            terapkan = st.form_submit_button("✔ Terapkan lot", use_container_width=True)
         if terapkan:
             st.session_state[f"{k_s}_lot"] = [(l, q) for l, q in isian if l or q]
             st.rerun()
@@ -910,13 +923,21 @@ def periksa_coa_vs_pengiriman(gap_menit: int) -> dict:
     if not df_cek.empty:
         for (tgl_c, cust_c, rit_c, pn_c), grp_c in df_cek.groupby(['Tanggal Kirim', 'Customer', 'Rit', 'Part Number'], sort=False):
             br = generate_coa_breakdown(grp_c.to_dict('records'), df_master_cek)
-            lots_c = ({clean_str(x) for x in br['Production Lot']} - {"", "-"}) if not br.empty else set()
+            lots_mentah = {clean_str(x) for x in br['Production Lot']} if not br.empty else set()
+            lots_c = lots_mentah - {"", "-"}
             qty_c = int(br['Delivery Quantity (Pcs)'].sum()) if not br.empty else 0
-            isi_kirim[f"{tgl_c}_{cust_c}_{rit_c}_{pn_c}"] = (lots_c, qty_c)
+            # Barang luar rak tanpa lot (lot dilengkapi QC di COA): tandai agar lot COA tidak dianggap berubah
+            isi_kirim[f"{tgl_c}_{cust_c}_{rit_c}_{pn_c}"] = (lots_c, qty_c, bool(lots_mentah & {"", "-"}))
 
     per_kunci = {}
     for c in coas:
         per_kunci.setdefault(c["kunci_kirim"], []).append(c)
+
+    def _cocok(kirim, lots_coa, qty_coa) -> bool:
+        lots_k, qty_k, ada_tanpa_lot = kirim
+        if ada_tanpa_lot:
+            return qty_k == qty_coa and lots_k <= lots_coa
+        return (lots_k, qty_k) == (lots_coa, qty_coa)
 
     hilang, berubah = [], {}
     for ks, rows in per_kunci.items():
@@ -930,15 +951,15 @@ def periksa_coa_vs_pengiriman(gap_menit: int) -> dict:
         if not alt:
             hilang.extend(rows)
             continue
-        gabungan = (set().union(*[a[0] for a in alt]), sum(a[1] for a in alt))
+        gabungan = (set().union(*[a[0] for a in alt]), sum(a[1] for a in alt), any(a[2] for a in alt))
         kandidat = ([isi_kirim[ks]] if ks in isi_kirim else []) + alt + [gabungan]
-        if any(a == (lots_coa, qty_coa) for a in kandidat):
+        if any(_cocok(a, lots_coa, qty_coa) for a in kandidat):
             continue
         skrg = isi_kirim.get(ks) or max(alt, key=lambda a: len(a[0] & lots_coa))
-        if skrg != (lots_coa, qty_coa):
+        if not _cocok(skrg, lots_coa, qty_coa):
             berubah[ks] = {
                 "rows": sorted(rows, key=lambda r: safe_int(r.get("halaman_ke"), 1)),
-                "lot_hilang": sorted(lots_coa - skrg[0]),
+                "lot_hilang": sorted(lots_coa - skrg[0]) if not skrg[2] else [],
                 "lot_baru": sorted(skrg[0] - lots_coa),
                 "qty_coa": qty_coa,
                 "qty_kirim": skrg[1],
@@ -1662,7 +1683,7 @@ if rows_for_coa:
                                         + ", ".join(f"`{l}` → Shift {sh}" for l, sh in tak_baku_g)
                                     )
                                 if tanpa_shift_g and not sortir_lengkap:
-                                    st.info("📦 Barang **Area Oke Sortir**: isi lot-nya di kotak 📦 di atas (bukan di tabel ini), lalu tekan ✔ Terapkan.")
+                                    st.info("📦 Barang **luar rak**: isi lot-nya di kotak 📦 di atas (bukan di tabel ini), lalu tekan ✔ Terapkan.")
                                 elif tanpa_shift_g:
                                     st.warning(
                                         "✍️ Lot/shift tidak terbaca otomatis (mis. barang Bongkaran): "
@@ -1831,6 +1852,8 @@ if rows_for_coa:
                                     **{k: (v.isoformat() if isinstance(v, (date, datetime)) else v)
                                        for k, v in d_sisi.items() if k != "tabel_shift"},
                                     "tabel": rc_s["tabel"],
+                                    # Lot barang luar rak yang diisi QC (tidak ikut sidik): dipakai lagi saat cetak ulang
+                                    "lot_luar_rak": [list(x) for x in (st.session_state.get(f"coa_sortir_{ks}_lot") or [])],
                                 },
                             }, nomor_manual=nomor_ketik)
                             for r in lama:
