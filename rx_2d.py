@@ -1569,9 +1569,16 @@ def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
         tgl_str = tgl_csd.strftime("%d-%m-%Y")
         df_j = load_jadwal_pengiriman_from_supabase()
         sudah_ada = set()
+        isi_sudah_ada = {}  # (pn, CUST) -> qty jadwal yang sudah tersimpan di tanggal ini
         if not df_j.empty and 'Jadwal Kirim' in df_j.columns:
             aktif = df_j[(df_j['Jadwal Kirim'] == tgl_str) & (~df_j['Status'].str.upper().isin(["CANCELLED", "BATAL"]))]
             sudah_ada = {(r['Part Number'], clean_str(r['Target Penerima']).upper()) for _, r in aktif.iterrows()}
+            for _, r_a in aktif.iterrows():
+                k_a = (r_a['Part Number'], clean_str(r_a['Target Penerima']).upper())
+                inf_a = isi_sudah_ada.setdefault(k_a, {"p": 0, "d": 0, "luar": 0})
+                inf_a["p"] += safe_int(r_a.get('Qty_Pallet'), 0)
+                inf_a["d"] += safe_int(r_a.get('Qty_Pecahan'), 0)
+                inf_a["luar"] += sum(e["qty"] for e in extract_tag_luar_rak(r_a.get('Catatan', '')))
 
         agg, err = {}, []
         for _, r in df_ed.iterrows():
@@ -1664,13 +1671,26 @@ def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
             kurang = (tarik_per_pn[a["pn"]] - stok_pn[a["pn"]]) if ada_rak else 0
             luar_lbl = (f" + 📦 {a['luar_unit']} {a['sat'].lower()} ({a['luar_pcs']:,} pcs) luar rak"
                         if a["luar_unit"] else "")
+
+            def _teks_qty(p_q, d_q, l_q, sat_q=a['sat'].lower()):
+                bag = []
+                if p_q or d_q or not l_q:
+                    bag.append(f"{p_q}P" + (f" + {d_q} {sat_q}" if d_q else "") + " rak")
+                if l_q:
+                    bag.append(f"{l_q} {sat_q} luar rak")
+                return " + ".join(bag)
+
+            if a["ada"]:
+                lama = isi_sudah_ada.get((a["pn"], a["cust"].upper()), {"p": 0, "d": 0, "luar": 0})
+                teks_ada = (f"⚠️ Sudah ada jadwal: {_teks_qty(lama['p'], lama['d'], lama['luar'])}. "
+                            f"Bila ditambahkan → {_teks_qty(lama['p'] + a['p'], lama['d'] + a['d'], lama['luar'] + a['luar_unit'])}")
             tabel.append({
                 "Customer": a["cust"],
                 "Produk": f"{a['pn']} — {nama_pn.get(a['pn'], '')}",
                 "Qty (pcs)": f"{a['pcs']:,}",
                 "Tarikan rak": (f"{a['p']}P" + (f" + {a['d']} {a['sat']}" if a["d"] else "") if ada_rak else "0") + luar_lbl,
                 "Stok rak (item ini)": f"{stok_pn[a['pn']]}P" if ada_rak else "-",
-                "Cek": ("⚠️ Sudah terjadwal di tanggal ini" if a["ada"] else
+                "Cek": (teks_ada if a["ada"] else
                         ("📦 100% dari luar rak" if not ada_rak else
                          (f"🏭 Item ini kurang ±{kurang}P (total semua customer) → muat fresh dari produksi" if kurang > 0 else "✅"))),
             })
@@ -1679,9 +1699,13 @@ def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
         n_ada = sum(1 for a in rencana if a["ada"])
         tambah_ada = False
         if n_ada:
-            tambah_ada = st.checkbox(
-                f"Tambahkan juga {n_ada} baris yang SUDAH terjadwal (qty akan dijumlahkan). "
-                "Biarkan kosong bila hanya menempel ulang sheet yang sama.", key="csd_tambah_ada")
+            pilih_ada = st.radio(
+                f"**{n_ada} baris di atas sudah ada jadwalnya** (⚠️ di kolom Cek). Baris ini mau diapakan?",
+                ["Lewati — saya hanya menempel ulang sheet yang sama",
+                 "Tambahkan — ini order tambahan, qty dijumlahkan ke jadwal yang sudah ada"],
+                index=0, key="csd_tambah_ada",
+            )
+            tambah_ada = pilih_ada.startswith("Tambahkan")
         disimpan = [a for a in rencana if tambah_ada or not a["ada"]]
 
         tanda = json.dumps([tgl_str] + [[a["pn"], a["cust"], a["pcs"], a.get("luar_unit", 0)] for a in disimpan], sort_keys=True)
