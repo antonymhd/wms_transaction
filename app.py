@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 # ==========================================================
 # 1. KONFIGURASI WEB, STATE & SISTEM LOGIN
 # ==========================================================
-st.set_page_config(page_title="RMS HDI MJS · Admin", page_icon="📝", layout="wide")
+st.set_page_config(page_title="Admin", page_icon="📝", layout="wide")
 
 DEFAULT_SESSION_STATE = {
     'logged_in': False,
