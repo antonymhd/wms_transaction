@@ -1,7 +1,7 @@
 import streamlit as st
 import wms_core as core
 
-st.set_page_config(page_title="RMS HDI MJS · Inbound & WIP", layout="wide", initial_sidebar_state="collapsed")
+st.set_page_config(page_title="Inbound & WIP", layout="wide", initial_sidebar_state="collapsed")
 core.inject_custom_css(accent_color="#10B981", accent_border="#059669", accent_bg_rgba="rgba(16, 185, 129, 0.1)")
 
 PREFIX_APP = "IN"
