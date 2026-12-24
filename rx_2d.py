@@ -21,7 +21,7 @@ import plotly.express as px
 # 1. KONFIGURASI HALAMAN & SESSION STATE
 # ==========================================================
 st.set_page_config(
-    page_title="RMS HDI MJS · Peta Rak",
+    page_title="Peta Rak",
     page_icon="📦",
     layout="wide",
     initial_sidebar_state="expanded"
