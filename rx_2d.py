@@ -1659,7 +1659,8 @@ def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
                 # Area luar rak: target rak 0, muatan dicatat sebagai jumlah ball (dibaca LTOut2 & laporan)
                 a["ball"] = int(math.ceil(a["pcs"] / ps)) if ps > 0 else 0
             elif a["p"] or a["d"]:
-                tarik_per_pn[a["pn"]] = tarik_per_pn.get(a["pn"], 0) + hk["palet_utuh"] + (1 if hk["dus_sak"] else 0)
+                # Tarikan rak dihitung dalam pcs (palet pecahan di rak ikut terhitung sebagai stok)
+                tarik_per_pn[a["pn"]] = tarik_per_pn.get(a["pn"], 0) + a["tgt_pcs"]
             rencana.append(a)
 
         if err:
@@ -1670,7 +1671,7 @@ def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
         stok_pn = {}
         for pn in {a["pn"] for a in rencana if not a["luar"]}:
             ip, ps = get_master_konversi(df_m, pn)
-            stok_pn[pn] = hitung_ringkasan_stok_bebas_item(df_rak, pn, ip, ps)["bebas_p"]
+            stok_pn[pn] = hitung_ringkasan_stok_bebas_item(df_rak, pn, ip, ps)
         tabel = []
         for a in rencana:
             if a["luar"]:
@@ -1684,7 +1685,16 @@ def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
                 })
                 continue
             ada_rak = bool(a["p"] or a["d"])
-            kurang = (tarik_per_pn[a["pn"]] - stok_pn[a["pn"]]) if ada_rak else 0
+            stk = stok_pn[a["pn"]]
+            kurang_pcs = max(0, tarik_per_pn[a["pn"]] - stk["bebas_pcs"]) if ada_rak else 0
+            if kurang_pcs > 0:
+                ip_k, ps_k = get_master_konversi(df_m, a["pn"])
+                hk_k = hitung_kebutuhan_palet_dus(kurang_pcs, ip_k, ps_k)
+                kurang = (f"{hk_k['palet_utuh']}P" if hk_k["palet_utuh"] else "") + (
+                    (" + " if hk_k["palet_utuh"] and hk_k["dus_sak"] else "")
+                    + (f"{hk_k['dus_sak']} {a['sat'].lower()}" if hk_k["dus_sak"] else ""))
+            else:
+                kurang = ""
             luar_lbl = (f" + 📦 {a['luar_unit']} {a['sat'].lower()} ({a['luar_pcs']:,} pcs) luar rak"
                         if a["luar_unit"] else "")
 
@@ -1705,10 +1715,11 @@ def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
                 "Produk": f"{a['pn']} — {nama_pn.get(a['pn'], '')}",
                 "Qty (pcs)": f"{a['pcs']:,}",
                 "Tarikan rak": (f"{a['p']}P" + (f" + {a['d']} {a['sat']}" if a["d"] else "") if ada_rak else "0") + luar_lbl,
-                "Stok rak (item ini)": f"{stok_pn[a['pn']]}P" if ada_rak else "-",
+                "Stok rak (item ini)": (f"{stk['bebas_p']}P" + (f" + {stk['bebas_d']} {a['sat'].lower()}" if stk['bebas_d'] else "")
+                                        if ada_rak else "-"),
                 "Cek": (teks_ada if a["ada"] else
                         ("📦 100% dari luar rak" if not ada_rak else
-                         (f"🏭 Item ini kurang ±{kurang}P (total semua customer) → muat fresh dari produksi" if kurang > 0 else "✅"))),
+                         (f"🏭 Item ini kurang ±{kurang} (total semua customer) → muat fresh dari produksi" if kurang else "✅"))),
             })
         st.dataframe(pd.DataFrame(tabel), hide_index=True, use_container_width=True)
 
