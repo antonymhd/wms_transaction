@@ -2613,8 +2613,20 @@ elif st.session_state.slide == 2:
                 oke_sortir_final.append(it_os)
 
     kurang_produksi_list = []
+    # Item yang masih punya palet di Rak A-G (apa pun status QC-nya) -> kekurangan = tunggu QC; selain itu stok rak habis
+    pn_ada_di_rak = {
+        core.clean_str(d.get("Part Number")).upper()
+        for d in semua_data
+        if core.clean_str(d.get("Kolom")).upper() in KOLOM_RACKING_AG and core.clean_str(d.get("Part Number"))
+    }
+    semua_jadwal_selesai = (
+        not df_j_detail.empty
+        and df_j_detail.get("Status", pd.Series("", index=df_j_detail.index)).astype(str).str.upper()
+        .isin(["COMPLETED", "SELESAI"]).all()
+    )
     if not df_j_detail.empty:
         belum_qc_list = []
+        stok_habis_list = []
         with st.expander("📋 Rincian Target Jadwal & Status QC", expanded=(df_approved.empty and not oke_sortir_customer)):
             for _, rjd in df_j_detail.iterrows():
                 nm_j = core.clean_str(rjd.get("Nama Produk", "-"))
@@ -2659,7 +2671,10 @@ elif st.session_state.slide == 2:
                     f"Sudah Keluar: **{rp_j}P{pec_r}**{sortir_note_md} — Status: `{st_j}`"
                 )
                 if is_qc_short:
-                    belum_qc_list.append(f"{nm_j} (`{pn_j}`) — Status `{st_j}`")
+                    if pn_j in pn_ada_di_rak:
+                        belum_qc_list.append(f"{nm_j} (`{pn_j}`) — Status `{st_j}`")
+                    else:
+                        stok_habis_list.append(f"{nm_j} (`{pn_j}`)")
                     if u_per_p_j > 0 and (rem_u_j - avail_u_j) > 0:
                         kurang_produksi_list.append({
                             "pn": pn_j,
@@ -2674,6 +2689,11 @@ elif st.session_state.slide == 2:
             st.warning(
                 "⏳ **Item berikut belum penuh di-Approve oleh QC (tunggu rilis QC sebelum dikeluarkan):**\n\n"
                 + "\n".join(f"- {b_it}" for b_it in belum_qc_list)
+            )
+        if stok_habis_list:
+            st.warning(
+                "📭 **Stok rak item berikut sudah habis.** Tutup kekurangannya dari produksi fresh (③ di bawah):\n\n"
+                + "\n".join(f"- {b_it}" for b_it in stok_habis_list)
             )
 
     # Langkah 5: dipanggil SETELAH semua kartu lorong (stok rak kurang -> ambil dari produksi fresh)
@@ -2828,7 +2848,14 @@ elif st.session_state.slide == 2:
                             except Exception as e_sp:
                                 st.error(f"❌ Gagal mencatat sisipan produksi: {e_sp}")
 
-    if df_approved.empty:
+    if df_approved.empty and semua_jadwal_selesai:
+        st.success(f"✅ Semua jadwal **{cust_aktif}** ({jk_aktif}) sudah terpenuhi. Tidak ada lagi yang perlu diambil.")
+        if st.button("🏠 KEMBALI KE DAFTAR JADWAL PENGIRIMAN", type="primary", use_container_width=True,
+                     key="btn_kembali_jadwal_selesai"):
+            lepas_reservasi_picking(jk_aktif, cust_aktif)
+            pindah_slide(1)
+            st.rerun()
+    elif df_approved.empty:
         render_sisipan_produksi()
         if oke_sortir_customer:
             st.success(
@@ -2888,6 +2915,8 @@ elif st.session_state.slide == 2:
                         st.rerun()
                     except Exception as e_os:
                         st.error(f"❌ Gagal menyelesaikan jadwal Luar Rak: {e_os}")
+        elif kurang_produksi_list:
+            pass  # stok rak habis / belum di-approve: keterangan sudah tampil di atas, kekurangan lewat ③
         else:
             st.error("🚫 Belum ada palet berstatus **APPROVED QC** yang siap dikeluarkan untuk customer ini.")
     else:
