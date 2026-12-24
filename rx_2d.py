@@ -1540,23 +1540,25 @@ def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
             df_awal,
             column_config={
                 "Ikut": st.column_config.CheckboxColumn("Ikut", width="small"),
-                "Customer": st.column_config.TextColumn("Customer", width="medium"),
-                "Dari CSD": st.column_config.TextColumn("Dari sheet CSD", width="large"),
-                "Produk WMS": st.column_config.SelectboxColumn("Produk WMS (PN — Nama)", options=opsi_tampil, width="large"),
+                "Customer": st.column_config.TextColumn("Customer", width=140),
+                "Dari CSD": st.column_config.TextColumn("Dari sheet CSD", width="medium"),
+                "Produk WMS": st.column_config.SelectboxColumn("Produk WMS (PN — Nama)", options=opsi_tampil, width="medium"),
                 "Qty (pcs)": st.column_config.NumberColumn("Qty (pcs)", min_value=0, step=100, format="%d",
                                                            help="Total kebutuhan customer, termasuk yang dari luar rak."),
                 "Luar Rak": st.column_config.NumberColumn(
-                    "Luar Rak (dus/sak)", min_value=0, step=1, format="%d",
+                    "Luar Rak (dus/sak)", min_value=0, step=1, format="%d", width=110,
                     help="Jumlah dus/sak dari Area Oke Sortir / treatment. Mengurangi tarikan dari rak.",
                 ),
                 "Lot Luar Rak": st.column_config.TextColumn(
-                    "Lot Luar Rak (opsional)", max_chars=12,
+                    "Lot Luar Rak (opsional)", max_chars=12, width=120,
                     help="Isi bila tahu (format baku, mis. 1A1201226). Kosong = diisi operator di LTOut2 sesuai label.",
                 ),
                 "Catatan": st.column_config.TextColumn("Catatan", width="medium"),
                 "Status": st.column_config.TextColumn("Status cocok", width="medium"),
                 "_kunci": None,
             },
+            column_order=["Ikut", "Customer", "Qty (pcs)", "Luar Rak", "Lot Luar Rak", "Produk WMS", "Dari CSD",
+                          "Status", "Catatan"],
             disabled=["Dari CSD", "Status"],
             hide_index=True,
             use_container_width=True,
@@ -1621,7 +1623,8 @@ def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
                 continue
             if luar_pcs > a["pcs"]:
                 err.append(f"{a['cust']} · {a['pn']}: luar rak {luar_unit} {sat.lower()} ({luar_pcs:,} pcs) "
-                           f"melebihi kebutuhan ({a['pcs']:,} pcs).")
+                           f"melebihi kebutuhan ({a['pcs']:,} pcs). Kolom Luar Rak diisi dalam {sat.lower()}: "
+                           f"1 {sat.lower()} = {ps:,} pcs, maksimal {a['pcs'] // ps} {sat.lower()}.")
                 continue
             hk = hitung_kebutuhan_palet_dus(a["pcs"] - luar_pcs, ip, ps) if a["pcs"] > luar_pcs else {"palet_utuh": 0, "dus_sak": 0}
             a.update({"p": hk["palet_utuh"], "d": hk["dus_sak"], "sat": sat,
@@ -1659,7 +1662,8 @@ def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
                 continue
             ada_rak = bool(a["p"] or a["d"])
             kurang = (tarik_per_pn[a["pn"]] - stok_pn[a["pn"]]) if ada_rak else 0
-            luar_lbl = f" + 📦 {a['luar_unit']} {a['sat'].lower()} luar rak" if a["luar_unit"] else ""
+            luar_lbl = (f" + 📦 {a['luar_unit']} {a['sat'].lower()} ({a['luar_pcs']:,} pcs) luar rak"
+                        if a["luar_unit"] else "")
             tabel.append({
                 "Customer": a["cust"],
                 "Produk": f"{a['pn']} — {nama_pn.get(a['pn'], '')}",
