@@ -698,7 +698,10 @@ def assign_rit_pengiriman(df_logs: pd.DataFrame, gap_menit: int = 30) -> pd.Data
         prev_ts = None
         for idx, row in grp_sorted.iterrows():
             cur_ts = float(row['ts_epoch'])
-            if prev_ts is not None and (cur_ts - prev_ts) > (gap_menit * 60):
+            # Sisipan hasil produksi menutup kekurangan truk yang sedang dimuat -> selalu ikut rit sebelumnya
+            # (produksi bisa datang > jeda rit setelah muat rak; tetap 1 truk = 1 rit = 1 set COA)
+            sisipan_prod = "PRODUKSI LANGSUNG" in clean_str(row.get('Jenis Transaksi')).upper()
+            if prev_ts is not None and (cur_ts - prev_ts) > (gap_menit * 60) and not sisipan_prod:
                 rit_no += 1
             rit_labels[idx] = f"Rit #{rit_no}"
             prev_ts = cur_ts
