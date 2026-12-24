@@ -2615,7 +2615,7 @@ elif st.session_state.slide == 2:
                     "Isi **lot sesuai label fisik** barang ini (untuk COA). Bisa lebih dari 1 lot."
                     + (f" Jumlah per lot diisi **Palet + {sat_os.title()}** (1 palet = {upp_os} {sat_os})." if upp_os > 0 else "")
                 )
-                n_lot_os = st.number_input("Jumlah lot", min_value=1, max_value=4, value=1, step=1, key=f"{k_os}_n")
+                n_lot_os = st.number_input("Jumlah lot", min_value=1, max_value=20, value=1, step=1, key=f"{k_os}_n")
                 rincian_os = []
                 for i_l in range(int(n_lot_os)):
                     if upp_os > 0:
