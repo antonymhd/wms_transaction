@@ -772,6 +772,93 @@ def generate_coa_breakdown(rows_selected: list, df_master: pd.DataFrame) -> pd.D
 
 
 
+def render_lot_area_sortir(rows_coa: list, lot_qty: list, df_master: pd.DataFrame, ks: str) -> tuple:
+    """
+    Barang dari Area Oke Sortir dimuat tanpa lot (operator hanya konfirmasi jumlah). QC mengisi lot-nya di sini
+    dari Lembar Pengajuan COA: 1 kotak = 1 lot (No. Lot + jumlah dus/sak). Lot yang diterapkan menggantikan
+    bagian "-" di data COA, lalu otomatis terbagi ke lembar per tanggal produksi.
+    Return (lot_qty_baru, lengkap).
+    """
+    rows_s = [
+        r for r in rows_coa
+        if clean_str(r.get("Sumber")) == "Luar Rak" and clean_str(r.get("Lot Number")) in ("", "-")
+    ]
+    if not rows_s:
+        return lot_qty, True
+    pn_s = clean_str(rows_s[0].get("Part Number Asli") or rows_s[0].get("Part Number")).upper()
+    sat_s = get_satuan_kemasan(pn_s)
+    _, pcs_sat = get_master_konversi(df_master, pn_s)
+    pcs_sortir = sum(safe_int(r.get("Total Pcs"), 0) for r in rows_s)
+    n_sat = (pcs_sortir // pcs_sat) if pcs_sat > 0 else 0
+    k_s = f"coa_sortir_{ks}"
+    tersimpan = st.session_state.get(f"{k_s}_lot") or []
+
+    with st.container(border=True):
+        st.markdown(
+            f"**📦 Dari Area Oke Sortir — {n_sat:,} {sat_s}** ({pcs_sortir:,} pcs) · lot diisi QC"
+            if pcs_sat > 0 else f"**📦 Dari Area Oke Sortir — {pcs_sortir:,} pcs** · lot diisi QC"
+        )
+        st.caption("Isi lot sesuai **Lembar Pengajuan COA**. 1 kotak = 1 lot. Lembar COA per tanggal produksi terbentuk otomatis.")
+        n_kotak = st.number_input("Jumlah lot", min_value=1, max_value=40, step=1,
+                                  value=max(1, len(tersimpan)), key=f"{k_s}_n")
+        with st.form(key=f"{k_s}_form", border=False):
+            isian = []
+            kol = st.columns(2)
+            for i in range(int(n_kotak)):
+                awal = tersimpan[i] if i < len(tersimpan) else ("", 0)
+                with kol[i % 2]:
+                    with st.container(border=True):
+                        st.markdown(f"**Lot {i + 1}**")
+                        c1, c2 = st.columns([1.6, 1])
+                        lot_i = c1.text_input("No. Lot", value=awal[0], key=f"{k_s}_l{i}", placeholder="mis. 3B3231226",
+                                              label_visibility="collapsed")
+                        q_i = c2.number_input(sat_s.title(), min_value=0, step=1, value=int(awal[1]), key=f"{k_s}_q{i}",
+                                              label_visibility="collapsed")
+                        isian.append((re.sub(r"\s+", "", clean_str(lot_i)).upper(), int(q_i)))
+            terapkan = st.form_submit_button("✔ Terapkan lot Area Oke Sortir", use_container_width=True)
+        if terapkan:
+            st.session_state[f"{k_s}_lot"] = [(l, q) for l, q in isian if l or q]
+            st.rerun()
+
+        tersimpan = st.session_state.get(f"{k_s}_lot") or []
+        salah = [l for l, q in tersimpan if q > 0 and (not l or not ce.POLA_LOT.match(l))]
+        tot_isi = sum(q for _, q in tersimpan)
+        if salah:
+            st.error("❌ No. Lot kosong / tidak sesuai format baku (mis. 3B3231226): "
+                     + ", ".join(f"`{l or '(kosong)'}`" for l in salah))
+        if tersimpan and pcs_sat > 0:
+            if tot_isi == n_sat and not salah:
+                st.success(f"✅ Lot lengkap: {tot_isi:,} dari {n_sat:,} {sat_s} — sudah dibagi ke lembar COA di bawah.")
+            else:
+                st.warning(f"⏳ Terisi {tot_isi:,} dari {n_sat:,} {sat_s}. COA bisa dibuat setelah jumlahnya sama.")
+        elif not tersimpan:
+            st.info("Isi kotak lot lalu tekan **✔ Terapkan**.")
+
+    lengkap = bool(tersimpan) and pcs_sat > 0 and tot_isi == n_sat and not salah
+    if not lengkap:
+        return lot_qty, False
+    # Ganti porsi "-" milik Area Oke Sortir dengan lot yang diisi QC
+    baru, sisa_kurang = [], pcs_sortir
+    for lot_k, q_k in lot_qty:
+        if lot_k in ("", "-") and sisa_kurang > 0:
+            pakai = min(q_k, sisa_kurang)
+            sisa_kurang -= pakai
+            if q_k - pakai > 0:
+                baru.append((lot_k, q_k - pakai))
+        else:
+            baru.append((lot_k, q_k))
+    gabung = {}
+    for lot_i, q_i in tersimpan:
+        if q_i > 0:
+            gabung[lot_i] = gabung.get(lot_i, 0) + q_i * pcs_sat
+    for lot_b, pcs_b in gabung.items():
+        ada = next((i for i, (lk, _) in enumerate(baru) if lk == lot_b), None)
+        if ada is None:
+            baru.append((lot_b, pcs_b))
+        else:
+            baru[ada] = (lot_b, baru[ada][1] + pcs_b)
+    return baru, True
+
 # ==========================================================
 # 2b. PERINGATAN COA: PENGIRIMAN BERUBAH / DIBATALKAN SETELAH COA DIBUAT
 # ==========================================================
@@ -1359,9 +1446,12 @@ if rows_for_coa:
                         (r_c['Production Lot'], int(r_c['Delivery Quantity (Pcs)']))
                         for _, r_c in df_coa.iterrows()
                     ]
-                    grup_tanggal = ce.kelompokkan_per_tanggal_produksi(lot_qty_coa)
                     total_kirim = int(df_coa['Delivery Quantity (Pcs)'].sum()) if not df_coa.empty else 0
                     ks = coa_header_info['KeySuffix']
+
+                    # ---------- Barang Area Oke Sortir (luar rak, lot belum tercatat): lot diisi QC ----------
+                    lot_qty_coa, sortir_lengkap = render_lot_area_sortir(rows_for_coa, lot_qty_coa, df_master_coa, ks)
+                    grup_tanggal = ce.kelompokkan_per_tanggal_produksi(lot_qty_coa)
 
                     riwayat_ok, riwayat_err = riwayat_coa_siap()
                     if not riwayat_ok:
@@ -1571,7 +1661,9 @@ if rows_for_coa:
                                         "kemungkinan salah ketik saat inbound — cek label fisik: "
                                         + ", ".join(f"`{l}` → Shift {sh}" for l, sh in tak_baku_g)
                                     )
-                                if tanpa_shift_g:
+                                if tanpa_shift_g and not sortir_lengkap:
+                                    st.info("📦 Barang **Area Oke Sortir**: isi lot-nya di kotak 📦 di atas (bukan di tabel ini), lalu tekan ✔ Terapkan.")
+                                elif tanpa_shift_g:
                                     st.warning(
                                         "✍️ Lot/shift tidak terbaca otomatis (mis. barang Bongkaran): "
                                         + ", ".join(f"`{l}` ({q:,} pcs)" for l, q in tanpa_shift_g)
