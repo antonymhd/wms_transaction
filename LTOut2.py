@@ -2584,9 +2584,22 @@ elif st.session_state.slide == 2:
             for i_os, os_it in enumerate(oke_sortir_customer):
                 sudah_os = os_it.get("Ref") in ref_luar_sudah
                 status_os = "✅ sudah tercatat dimuat" if sudah_os else "⏳ belum dimuat"
+                # Konversi palet (1 palet = N dus/sak) agar operator cukup mengisi Palet + Dus/Sak per lot
+                upp_os = 0 if _ak.is_luar_rak(os_it["Part Number"]) else get_konversi_palet_item(
+                    os_it["Part Number"], os_it.get("Nama Produk", ""))[0]
+                sat_os = core.clean_str(os_it["Satuan"]).lower()
+
+                def _fmt_pd_os(q_unit: int) -> str:
+                    if upp_os <= 0:
+                        return f"{q_unit} {sat_os}"
+                    p_q, d_q = divmod(int(q_unit), upp_os)
+                    return (f"{p_q}P" if p_q else "") + (" + " if p_q and d_q else "") + (f"{d_q} {sat_os}" if d_q or not p_q else "")
+
                 st.markdown(
                     f"- **{os_it['Nama Produk']}** (`{os_it['Part Number']}`): "
-                    f"**{os_it['Qty']} {os_it['Satuan'].title()}** — Lot di jadwal: `{os_it['Lot Number']}` — *{status_os}*"
+                    f"**{os_it['Qty']} {os_it['Satuan'].title()}**"
+                    + (f" (= {_fmt_pd_os(safe_int(os_it.get('Qty'), 0))})" if upp_os > 0 else "")
+                    + f" — Lot di jadwal: `{os_it['Lot Number']}` — *{status_os}*"
                 )
                 # Botol (area botol) & yang sudah tercatat tidak perlu isian lot
                 if sudah_os or _ak.is_luar_rak(os_it["Part Number"]) or safe_int(os_it.get("Qty"), 0) <= 0:
@@ -2598,11 +2611,17 @@ elif st.session_state.slide == 2:
                     l for l in lot_riwayat_hold_item(os_it["Part Number"]) if l != lot_jadwal
                 ]
                 OPSI_KETIK = "✍️ Ketik lot lain"
-                st.caption("Isi **lot sesuai label fisik** barang ini (untuk COA). Bisa lebih dari 1 lot.")
+                st.caption(
+                    "Isi **lot sesuai label fisik** barang ini (untuk COA). Bisa lebih dari 1 lot."
+                    + (f" Jumlah per lot diisi **Palet + {sat_os.title()}** (1 palet = {upp_os} {sat_os})." if upp_os > 0 else "")
+                )
                 n_lot_os = st.number_input("Jumlah lot", min_value=1, max_value=4, value=1, step=1, key=f"{k_os}_n")
                 rincian_os = []
                 for i_l in range(int(n_lot_os)):
-                    c_l1, c_l2 = st.columns([2, 1])
+                    if upp_os > 0:
+                        c_l1, c_lp, c_l2 = st.columns([2, 1, 1])
+                    else:
+                        c_l1, c_l2 = st.columns([2, 1])
                     with c_l1:
                         if saran_os:
                             pilih_l = st.selectbox(
@@ -2615,11 +2634,19 @@ elif st.session_state.slide == 2:
                             lot_l = st.text_input(f"Lot #{i_l + 1} (ketik)", key=f"{k_os}_tl{i_l}", placeholder="mis. 1A2151226")
                         else:
                             lot_l = pilih_l
-                    with c_l2:
-                        qty_l = st.number_input(
-                            f"Jumlah ({os_it['Satuan']})", min_value=0, step=1,
-                            value=safe_int(os_it.get("Qty"), 0) if i_l == 0 else 0, key=f"{k_os}_q{i_l}",
-                        )
+                    if upp_os > 0:
+                        awal_p, awal_d = divmod(safe_int(os_it.get("Qty"), 0), upp_os) if i_l == 0 else (0, 0)
+                        with c_lp:
+                            p_l = st.number_input("Palet", min_value=0, step=1, value=int(awal_p), key=f"{k_os}_p{i_l}")
+                        with c_l2:
+                            d_l = st.number_input(f"{sat_os.title()}", min_value=0, step=1, value=int(awal_d), key=f"{k_os}_d{i_l}")
+                        qty_l = int(p_l) * upp_os + int(d_l)
+                    else:
+                        with c_l2:
+                            qty_l = st.number_input(
+                                f"Jumlah ({os_it['Satuan']})", min_value=0, step=1,
+                                value=safe_int(os_it.get("Qty"), 0) if i_l == 0 else 0, key=f"{k_os}_q{i_l}",
+                            )
                     lot_l = re.sub(r"\s+", "", core.clean_str(lot_l)).upper()
                     if qty_l > 0:
                         rincian_os.append((lot_l, int(qty_l)))
@@ -2630,8 +2657,8 @@ elif st.session_state.slide == 2:
                     err_luar_rak.append(f"Oke Sortir {os_it['Nama Produk']}: isi lot setiap baris sesuai label fisik.")
                 if tot_os != safe_int(os_it.get("Qty"), 0):
                     err_luar_rak.append(
-                        f"Oke Sortir {os_it['Nama Produk']}: total lot {tot_os} {os_it['Satuan']} harus sama dengan "
-                        f"sisipan {os_it['Qty']} {os_it['Satuan']}."
+                        f"Oke Sortir {os_it['Nama Produk']}: total lot {_fmt_pd_os(tot_os)} ({tot_os} {sat_os}) harus sama dengan "
+                        f"sisipan {_fmt_pd_os(safe_int(os_it.get('Qty'), 0))} ({os_it['Qty']} {sat_os})."
                     )
                 for lot_l, qty_l in rincian_os:
                     it_os = dict(os_it)
@@ -4254,7 +4281,24 @@ elif st.session_state.slide == 3:
                         st.error(f"❌ Gagal mencatat batal muat: {e_bt}")
 
     st.write("")
+    # Tombol "lanjut ambil rak" hanya bila jadwal customer ini masih punya sisa tarikan.
+    # Jadwal yang sudah terpenuhi (mis. 100% dari luar rak) langsung selesai.
+    masih_ada_sisa = False
     if jk_done not in ("", "-") and cust_done not in ("", "-"):
+        try:
+            res_sisa = (
+                supabase.table(TBL_JADWAL_PENGIRIMAN).select("status")
+                .eq("jadwal_kirim", jk_done).eq("target_penerima", cust_done).execute()
+            )
+            masih_ada_sisa = any(
+                core.clean_str(r.get("status")).upper() not in ("COMPLETED", "CANCELLED", "BATAL")
+                for r in (res_sisa.data or [])
+            )
+        except Exception:
+            masih_ada_sisa = True  # gagal membaca -> tetap tawarkan lanjut
+        if not masih_ada_sisa:
+            st.success(f"✅ Semua jadwal **{cust_done}** ({jk_done}) sudah terpenuhi. Tidak ada lagi yang perlu diambil dari rak.")
+    if masih_ada_sisa:
         if st.button(f"➡️ LANJUT AMBIL RAK BERIKUTNYA ({cust_done})", type="primary", use_container_width=True,
                      key="btn_lanjut_rak_berikutnya"):
             # Langsung kembali ke picking list customer yang sama, dengan data rak terbaru
@@ -4266,7 +4310,8 @@ elif st.session_state.slide == 3:
                 core.get_all_racking_data.clear()
             pindah_slide(2)
             st.rerun()
-    if st.button("🏠 KEMBALI KE DAFTAR JADWAL PENGIRIMAN", use_container_width=True):
+    if st.button("🏠 KEMBALI KE DAFTAR JADWAL PENGIRIMAN", use_container_width=True,
+                 type="secondary" if masih_ada_sisa else "primary"):
         st.session_state.out_last_summary = None
         pindah_slide(1)
         st.rerun()
