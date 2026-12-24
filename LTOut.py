@@ -14,7 +14,7 @@ from wms_core.db_store import hapus_draft_inbound, muat_draft_inbound
 from wms_core.ui import render_alur_inbound_terpadu, render_pemilihan_produk
 
 st.set_page_config(
-    page_title="RMS HDI MJS · Outbound",
+    page_title="Outbound",
     layout="wide",
     initial_sidebar_state="collapsed"
 )
