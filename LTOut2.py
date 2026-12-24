@@ -2573,13 +2573,13 @@ elif st.session_state.slide == 2:
         with st.container(border=True):
             st.markdown(
                 "<div style='font-size:16px;font-weight:bold;color:#0284C7;margin-bottom:4px;'>"
-                "📦 WAJIB MUAT BARANG LUAR RAK (SAMPEL QC / AREA BOTOL / TREATMENT / SORTIR)"
+                "① MUAT DARI LUAR RAK (AREA OKE SORTIR / AREA BOTOL)"
                 "</div>",
                 unsafe_allow_html=True,
             )
             st.caption(
-                "Barang berikut berada di luar racking dan sudah memotong tarikan dari rak utama. "
-                "Item yang belum dimuat otomatis tercatat KELUAR saat Anda konfirmasi muat truk ini."
+                "Muat sesuai jumlah berikut. Tidak perlu mengisi lot: lot barang Area Oke Sortir dilengkapi QC saat membuat COA. "
+                "Tercatat KELUAR saat Anda konfirmasi muat truk ini."
             )
             for i_os, os_it in enumerate(oke_sortir_customer):
                 sudah_os = os_it.get("Ref") in ref_luar_sudah
@@ -2605,67 +2605,12 @@ elif st.session_state.slide == 2:
                 if sudah_os or _ak.is_luar_rak(os_it["Part Number"]) or safe_int(os_it.get("Qty"), 0) <= 0:
                     oke_sortir_final.append(os_it)
                     continue
-                k_os = f"os_{jk_aktif}_{cust_aktif}_{os_it.get('Ref') or i_os}"
+                # Area Oke Sortir: operator cukup memuat sesuai jumlah di atas (tanpa isian lot di HP).
+                # Lot dilengkapi QC saat membuat COA, dari Lembar Pengajuan COA.
                 lot_jadwal = re.sub(r"\s+", "", core.clean_str(os_it.get("Lot Number"))).upper()
-                saran_os = ([lot_jadwal] if lot_jadwal and lot_jadwal != "-" else []) + [
-                    l for l in lot_riwayat_hold_item(os_it["Part Number"]) if l != lot_jadwal
-                ]
-                OPSI_KETIK = "✍️ Ketik lot lain"
-                st.caption(
-                    "Isi **lot sesuai label fisik** barang ini (untuk COA). Bisa lebih dari 1 lot."
-                    + (f" Jumlah per lot diisi **Palet + {sat_os.title()}** (1 palet = {upp_os} {sat_os})." if upp_os > 0 else "")
-                )
-                n_lot_os = st.number_input("Jumlah lot", min_value=1, max_value=20, value=1, step=1, key=f"{k_os}_n")
-                rincian_os = []
-                for i_l in range(int(n_lot_os)):
-                    if upp_os > 0:
-                        c_l1, c_lp, c_l2 = st.columns([2, 1, 1])
-                    else:
-                        c_l1, c_l2 = st.columns([2, 1])
-                    with c_l1:
-                        if saran_os:
-                            pilih_l = st.selectbox(
-                                f"Lot #{i_l + 1}", saran_os + [OPSI_KETIK], key=f"{k_os}_pl{i_l}",
-                                help="Pilihan dari lot di jadwal dan riwayat HOLD QC item ini.",
-                            )
-                        else:
-                            pilih_l = OPSI_KETIK
-                        if pilih_l == OPSI_KETIK:
-                            lot_l = st.text_input(f"Lot #{i_l + 1} (ketik)", key=f"{k_os}_tl{i_l}", placeholder="mis. 1A2151226")
-                        else:
-                            lot_l = pilih_l
-                    if upp_os > 0:
-                        awal_p, awal_d = divmod(safe_int(os_it.get("Qty"), 0), upp_os) if i_l == 0 else (0, 0)
-                        with c_lp:
-                            p_l = st.number_input("Palet", min_value=0, step=1, value=int(awal_p), key=f"{k_os}_p{i_l}")
-                        with c_l2:
-                            d_l = st.number_input(f"{sat_os.title()}", min_value=0, step=1, value=int(awal_d), key=f"{k_os}_d{i_l}")
-                        qty_l = int(p_l) * upp_os + int(d_l)
-                    else:
-                        with c_l2:
-                            qty_l = st.number_input(
-                                f"Jumlah ({os_it['Satuan']})", min_value=0, step=1,
-                                value=safe_int(os_it.get("Qty"), 0) if i_l == 0 else 0, key=f"{k_os}_q{i_l}",
-                            )
-                    lot_l = re.sub(r"\s+", "", core.clean_str(lot_l)).upper()
-                    if qty_l > 0:
-                        rincian_os.append((lot_l, int(qty_l)))
-                        if lot_l and not POLA_LOT_BAKU.match(lot_l):
-                            st.caption(f"⚠️ `{lot_l}` tidak sesuai format baku 9 karakter — cek label lagi.")
-                tot_os = sum(q for _, q in rincian_os)
-                if any(not l for l, _ in rincian_os) or not rincian_os:
-                    err_luar_rak.append(f"Oke Sortir {os_it['Nama Produk']}: isi lot setiap baris sesuai label fisik.")
-                if tot_os != safe_int(os_it.get("Qty"), 0):
-                    err_luar_rak.append(
-                        f"Oke Sortir {os_it['Nama Produk']}: total lot {_fmt_pd_os(tot_os)} ({tot_os} {sat_os}) harus sama dengan "
-                        f"sisipan {_fmt_pd_os(safe_int(os_it.get('Qty'), 0))} ({os_it['Qty']} {sat_os})."
-                    )
-                for lot_l, qty_l in rincian_os:
-                    it_os = dict(os_it)
-                    it_os["Lot Number"] = lot_l or "-"
-                    it_os["Qty"] = qty_l
-                    it_os["Label"] = f"{qty_l} {os_it['Satuan'].title()} (Lot: {lot_l or '-'})"
-                    oke_sortir_final.append(it_os)
+                it_os = dict(os_it)
+                it_os["Lot Number"] = lot_jadwal if lot_jadwal and lot_jadwal != "-" else "-"
+                oke_sortir_final.append(it_os)
 
     kurang_produksi_list = []
     if not df_j_detail.empty:
@@ -2739,7 +2684,7 @@ elif st.session_state.slide == 2:
         if kurang_produksi_list:
             with st.container(border=True):
                 st.markdown(
-                    f"<div style='font-size:16px;font-weight:bold;'>🏭 Stok rak kurang? Ambil dari produksi fresh</div>",
+                    f"<div style='font-size:16px;font-weight:bold;'>③ Stok rak kurang? Ambil dari produksi fresh 🏭</div>",
                     unsafe_allow_html=True,
                 )
                 for k_info in kurang_produksi_list:
@@ -2946,6 +2891,7 @@ elif st.session_state.slide == 2:
         else:
             st.error("🚫 Belum ada palet berstatus **APPROVED QC** yang siap dikeluarkan untuk customer ini.")
     else:
+        st.markdown("#### ② Ambil dari Rak")
         st.caption(
             "📋 *Ambil per lorong sesuai urutan dan instruksi bongkar. Lorong yang diambil sebagian **wajib** dihitung "
             "sisanya. Jika jumlah fisik beda dengan sistem, lepas centang **Sesuai sistem** pada lot itu lalu isi "
