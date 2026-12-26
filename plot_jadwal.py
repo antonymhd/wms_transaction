@@ -86,6 +86,14 @@ POLA_TAG_LUAR_RAK = re.compile(
 AREA_LUAR_RAK = ["Area Oke Sortir", "Depan Lab QC", "Area Hold", "Area Botol"]
 
 
+def is_tag_botol(tag: dict) -> bool:
+    return "BOTOL" in str(tag.get("area") or "").upper() or str(tag.get("satuan") or "").lower() == "ball"
+
+
+def label_sumber_luar(tag: dict) -> str:
+    return "BOTOL" if is_tag_botol(tag) else "OKE SORTIR"
+
+
 def buat_tag_luar_rak(qty_unit, satuan, lot="-", area="", qc="") -> str:
     teks = f"[OKE SORTIR: {int(qty_unit or 0)} {str(satuan or 'dus').strip().lower() or 'dus'} | Lot: {str(lot or '').strip() or '-'}"
     area_c = re.sub(r"[\[\]|]", " ", str(area or "")).strip()
