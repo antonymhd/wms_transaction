@@ -1,0 +1,344 @@
+"""
+PLOT JADWAL PENGIRIMAN (dipakai bersama: rx_2d = plot RENCANA admin, RQC = plot APPROVED QC, LTOut2 = label lokasi)
+=====================================================================================================================
+* Lokasi format lapangan: kolom G baris 20 -> "20G"; diambil dari sisi belakang -> "20G BL".
+* Barang Cikarang (CK) dikenali dari lot "Bongkaran Cikarang ...", catatan "Bongkaran Cikarang", atau nama "(CK)".
+* Tag luar rak di catatan jadwal: [OKE SORTIR: 11 sak | Lot: - | Area: Depan Lab QC | QC: Nama 26/12 11:05]
+  (Lot / Area / QC opsional, format lama `[OKE SORTIR: 11 sak | Lot: -]` tetap terbaca).
+* Gambar PNG blok per customer x produk, mirip plot Excel yang dibagikan di grup.
+"""
+import io
+import re
+
+import aturan_ambil as _ambil
+
+KOLOM_RAK = ("A", "B", "C", "D", "E", "F", "G")
+
+# ----------------------------------------------------------------------------------------------
+# LOKASI, CK, QTY
+# ----------------------------------------------------------------------------------------------
+def lokasi_lapangan(kolom, baris, sisi: str = "") -> str:
+    """('G', 20) -> '20G'; sisi BELAKANG -> '20G BL'."""
+    k = str(kolom or "").strip().upper()
+    try:
+        b = int(float(baris))
+    except (TypeError, ValueError):
+        b = str(baris or "").strip()
+    teks = f"{b}{k}"
+    return f"{teks} BL" if str(sisi or "").upper().startswith("BELAKANG") else teks
+
+
+def lokasi_lapangan_dari_teks(lokasi: str, sisi: str = "") -> str:
+    """'G-20' -> '20G' (teks lain dikembalikan apa adanya)."""
+    m = re.match(r"^\s*([A-Za-z])\s*-\s*(\d+)\s*$", str(lokasi or ""))
+    if not m:
+        return str(lokasi or "")
+    return lokasi_lapangan(m.group(1), m.group(2), sisi)
+
+
+def is_produk_ck(lot="", catatan="", nama="") -> bool:
+    lot_u = str(lot or "").upper()
+    if "CIKARANG" in lot_u or lot_u.startswith("BONGKARAN"):
+        return True
+    if "CIKARANG" in str(catatan or "").upper():
+        return True
+    return "(CK)" in str(nama or "").upper()
+
+
+def label_lot(lot, catatan="", nama="") -> str:
+    return "Produk CK" if is_produk_ck(lot, catatan, nama) else (str(lot or "").strip() or "-")
+
+
+def fmt_pcs(n) -> str:
+    try:
+        return f"{int(round(float(n))):,}".replace(",", ".")
+    except (TypeError, ValueError):
+        return "0"
+
+
+def satuan_label(satuan: str = "") -> str:
+    """Satuan pecahan seperti tulisan lapangan: Dus/Box -> 'box', lainnya huruf kecil (sak, ball, ...)."""
+    sat = str(satuan or "").strip().lower()
+    return "box" if sat in ("dus", "box", "") else sat
+
+
+def fmt_qty(palet: int, pecahan: int, satuan: str = "") -> str:
+    """7, 20 -> '7P + 20 box'; 6, 0 -> '6P'; 0, 1 -> '1 box'."""
+    p, d = int(palet or 0), int(pecahan or 0)
+    sat = satuan_label(satuan)
+    if p and d:
+        return f"{p}P + {d} {sat}"
+    if p:
+        return f"{p}P"
+    return f"{d} {sat}"
+
+
+# ----------------------------------------------------------------------------------------------
+# TAG LUAR RAK
+# ----------------------------------------------------------------------------------------------
+POLA_TAG_LUAR_RAK = re.compile(
+    r"\[OKE SORTIR:\s*(\d+)\s*([A-Za-z]+)"
+    r"(?:\s*\|\s*Lot:\s*([^\]|]*?))?"
+    r"(?:\s*\|\s*Area:\s*([^\]|]*?))?"
+    r"(?:\s*\|\s*QC:\s*([^\]|]*?))?\s*\]",
+    flags=re.IGNORECASE,
+)
+AREA_LUAR_RAK = ["Area Oke Sortir", "Depan Lab QC", "Area Hold", "Area Botol"]
+
+
+def buat_tag_luar_rak(qty_unit, satuan, lot="-", area="", qc="") -> str:
+    teks = f"[OKE SORTIR: {int(qty_unit or 0)} {str(satuan or 'dus').strip().lower() or 'dus'} | Lot: {str(lot or '').strip() or '-'}"
+    area_c = re.sub(r"[\[\]|]", " ", str(area or "")).strip()
+    if area_c:
+        teks += f" | Area: {area_c}"
+    qc_c = re.sub(r"[\[\]|]", " ", str(qc or "")).strip()
+    if qc_c:
+        teks += f" | QC: {qc_c}"
+    return teks + "]"
+
+
+def baca_tag_luar_rak(catatan: str) -> list:
+    """-> [{'qty', 'satuan', 'lot', 'area', 'qc', 'raw'}] sesuai urutan di catatan."""
+    hasil = []
+    for m in POLA_TAG_LUAR_RAK.finditer(str(catatan or "")):
+        hasil.append({
+            "qty": int(m.group(1) or 0),
+            "satuan": (m.group(2) or "dus").strip().lower(),
+            "lot": (m.group(3) or "").strip() or "-",
+            "area": (m.group(4) or "").strip(),
+            "qc": (m.group(5) or "").strip(),
+            "raw": m.group(0),
+        })
+    return hasil
+
+
+# ----------------------------------------------------------------------------------------------
+# STOK RAK PER ITEM (urutan ambil sama dengan LTOut2 / RQC)
+# ----------------------------------------------------------------------------------------------
+def _tgl_bongkaran(lot):
+    """'Bongkaran Cikarang 171226' -> date(2026,12,17) (FIFO barang plant lain = tanggal datang)."""
+    from datetime import date
+    m = re.search(r"(\d{2})(\d{2})(\d{2})\s*$", str(lot or ""))
+    if not m or not str(lot or "").upper().startswith("BONGKARAN"):
+        return None
+    try:
+        return date(2000 + int(m.group(3)), int(m.group(2)), int(m.group(1)))
+    except ValueError:
+        return None
+
+
+def _parse_ket(ket) -> tuple:
+    s = str(ket or "").strip().lower()
+    if not s or s in ("nan", "none", "-", "utuh", "full"):
+        return 1, 0
+    if not any(x in s for x in ("pecahan", "eceran", "dus", "sak", "pcs", "box")):
+        return 1, 0
+    m = re.search(r"pecahan\s*:?\s*(\d+)", s) or re.search(r"(\d+)\s*(?:dus|box|sak|sac|impraboard|impra)", s)
+    return 0, (int(m.group(1)) if m else 0)
+
+
+def _sisi_ambil(lorong: list, grup: list) -> tuple:
+    """Sama dengan tentukan_sisi_ambil: (sisi, jumlah palet penghalang)."""
+    grup = sorted(grup)
+    if not grup:
+        return "DEPAN", 0
+    sg = set(grup)
+    campur = len({pn for _, pn in lorong}) >= 2
+    depan = sum(1 for p, _ in lorong if p < grup[0] and p not in sg)
+    belakang = sum(1 for p, _ in lorong if p > grup[-1] and p not in sg)
+    if campur and belakang < depan:
+        return "BELAKANG", belakang
+    return "DEPAN", depan
+
+
+def stok_rak_item(records: list, pn: str, upp: int, boleh=None) -> list:
+    """
+    records: baris rak [{Kolom, Baris, Pallet Ke, Part Number, Lot Number, Keterangan, Catatan, Nama Produk, ...}]
+    boleh(row) -> bool : filter palet yang boleh ditawarkan (stok bebas / bukan HOLD / approved, dst.)
+    Return baris per (lorong, lot) dalam URUTAN AMBIL:
+      [{lokasi, kolom, baris, sisi, lot, catatan, nama, palet, pecahan, unit}]
+    """
+    pn_c = str(pn or "").strip().upper()
+    lorong = {}
+    for r in records:
+        k = str(r.get("Kolom") or "").strip().upper()
+        if k not in KOLOM_RAK or not str(r.get("Part Number") or "").strip():
+            continue
+        try:
+            b = int(float(r.get("Baris")))
+            pk = int(float(r.get("Pallet Ke") or 0))
+        except (TypeError, ValueError):
+            continue
+        lorong.setdefault((k, b), []).append((pk, str(r.get("Part Number")).strip().upper(), r))
+
+    baris = []
+    for (k, b), isi in lorong.items():
+        peta = [(pk, p) for pk, p, _ in isi]
+        grup = {}
+        for pk, p, r in isi:
+            if p != pn_c or (boleh is not None and not boleh(r)):
+                continue
+            lot = str(r.get("Lot Number") or "").strip() or "-"
+            g = grup.setdefault(lot, {"pk": [], "palet": 0, "pecahan": 0, "catatan": set(), "nama": ""})
+            u, d = _parse_ket(r.get("Keterangan"))
+            g["pk"].append(pk)
+            g["palet"] += u
+            g["pecahan"] += d
+            if str(r.get("Catatan") or "").strip():
+                g["catatan"].add(str(r.get("Catatan")).strip())
+            g["nama"] = g["nama"] or str(r.get("Nama Produk") or "")
+        for lot, g in grup.items():
+            sisi, halang = _sisi_ambil(peta, g["pk"])
+            unit = g["palet"] * max(upp, 0) + g["pecahan"]
+            if unit <= 0 and g["palet"] <= 0:
+                continue
+            baris.append({
+                "uid": f"{k}-{b}|{lot}", "lokasi": f"{k}-{b}", "kolom": k, "baris": b, "sisi": sisi,
+                "terhalang": halang, "posisi": (min(g["pk"]) if sisi == "DEPAN" else -max(g["pk"])),
+                "lot": lot, "catatan": " ".join(sorted(g["catatan"])), "nama": g["nama"],
+                "palet": g["palet"], "pecahan": g["pecahan"], "unit": unit,
+            })
+    if not baris:
+        return []
+    # Urutan ambil = aturan_ambil (dipakai LTOut2 & RQC): alokasikan seluruh stok, lalu urutkan per blok
+    if upp > 0:
+        total = sum(x["unit"] for x in baris)
+        hasil = _ambil.alokasi_blok_produksi(
+            [{"uid": x["uid"], "lokasi": x["lokasi"], "posisi": x["posisi"], "terhalang": x["terhalang"],
+              "lot": x["lot"], "tgl_sort": _tgl_bongkaran(x["lot"]), "palet": x["palet"], "pecahan": x["pecahan"]}
+             for x in baris],
+            total, upp,
+        )
+        for x in baris:
+            h = hasil.get(x["uid"])
+            x["urut"] = (h["urutan_blok"], x["posisi"]) if h else (10 ** 6, x["posisi"])
+    else:
+        for x in baris:
+            x["urut"] = (x["terhalang"], x["lokasi"])
+    baris.sort(key=lambda x: x["urut"])
+    return baris
+
+
+def pilih_baris_rencana(baris: list, butuh_unit: int, cadangan: int = 2) -> list:
+    """Lokasi berurutan sampai stoknya menutup kebutuhan, ditambah beberapa lokasi cadangan (untuk dipilih QC)."""
+    if not baris:
+        return []
+    out, tot = [], 0
+    for x in baris:
+        if tot >= butuh_unit > 0 or (butuh_unit <= 0 and out):
+            break
+        out.append(x)
+        tot += x["unit"]
+    sisa = baris[len(out):len(out) + max(0, int(cadangan or 0))]
+    return out + sisa
+
+
+# ----------------------------------------------------------------------------------------------
+# GAMBAR PNG
+# ----------------------------------------------------------------------------------------------
+WARNA_HEADER = (255, 192, 0)          # oranye judul (seperti Excel)
+WARNA_BLOK = [(255, 204, 255), (255, 255, 102), (102, 255, 255), (198, 239, 206),
+              (252, 228, 214), (189, 215, 238), (226, 239, 218), (217, 210, 233)]
+WARNA_GARIS = (0, 0, 0)
+
+
+def _font(size: int):
+    from PIL import ImageFont
+    for nama in ("DejaVuSans.ttf", "Arial.ttf", "LiberationSans-Regular.ttf"):
+        try:
+            return ImageFont.truetype(nama, size)
+        except Exception:
+            continue
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def _lebar(draw, teks, font) -> int:
+    try:
+        return int(draw.textlength(str(teks), font=font))
+    except Exception:
+        return len(str(teks)) * 8
+
+
+def _potong(draw, teks, font, maks) -> str:
+    teks = str(teks)
+    if _lebar(draw, teks, font) <= maks:
+        return teks
+    while teks and _lebar(draw, teks + "…", font) > maks:
+        teks = teks[:-1]
+    return teks + "…"
+
+
+def gambar_plot_png(blok_list: list, judul: str, subjudul: str = "", cap: str = "", warna_cap=(0, 128, 0)) -> bytes:
+    """
+    blok_list: [{"customer", "qty", "produk", "warna_idx", "baris": [(lokasi, lot, qty)], "catatan": ""}]
+    Return bytes PNG (2 kolom blok, seperti plot yang dibagikan di grup).
+    """
+    from PIL import Image, ImageDraw
+
+    f_judul, f_head, f_isi, f_kecil = _font(30), _font(22), _font(20), _font(16)
+    LB, TINGGI_H, TINGGI_R, PAD, JARAK = 700, 40, 34, 24, 22
+    kol_w = (190, 300, 210)
+
+    def tinggi_blok(b):
+        return TINGGI_H * 2 + TINGGI_R * max(1, len(b["baris"])) + (TINGGI_R if b.get("catatan") else 0)
+
+    kolom = [[], []]
+    tinggi = [0, 0]
+    for b in blok_list:
+        i = 0 if tinggi[0] <= tinggi[1] else 1
+        kolom[i].append(b)
+        tinggi[i] += tinggi_blok(b) + JARAK
+    atas = PAD + 46 + (30 if subjudul else 0) + (44 if cap else 0) + 10
+    H = atas + max(tinggi + [TINGGI_H]) + PAD
+    W = PAD * 3 + LB * 2
+    img = Image.new("RGB", (W, H), "white")
+    dr = ImageDraw.Draw(img)
+
+    y = PAD
+    dr.text((PAD, y), judul, fill="black", font=f_judul, stroke_width=1, stroke_fill="black")
+    y += 46
+    if subjudul:
+        dr.text((PAD, y), subjudul, fill=(80, 80, 80), font=f_kecil)
+        y += 30
+    if cap:
+        w_cap = _lebar(dr, cap, f_head) + 30
+        dr.rectangle([PAD, y, PAD + w_cap, y + 36], fill=warna_cap)
+        dr.text((PAD + 15, y + 7), cap, fill="white", font=f_head, stroke_width=1, stroke_fill="white")
+        y += 44
+
+    def sel(x0, y0, w, h, teks, isi, font, tebal=False, rata="kiri", warna_teks="black"):
+        dr.rectangle([x0, y0, x0 + w, y0 + h], fill=isi, outline=WARNA_GARIS, width=1)
+        t = _potong(dr, teks, font, w - 12)
+        tw = _lebar(dr, t, font)
+        tx = x0 + 6 if rata == "kiri" else x0 + (w - tw) // 2
+        ty = y0 + (h - font.size) // 2 - 1 if hasattr(font, "size") else y0 + 8
+        dr.text((tx, ty), t, fill=warna_teks, font=font, stroke_width=1 if tebal else 0, stroke_fill=warna_teks)
+
+    for i_k, isi_kolom in enumerate(kolom):
+        x = PAD + i_k * (LB + PAD)
+        yy = atas
+        for b in isi_kolom:
+            w_cust = int(LB * 0.68)
+            sel(x, yy, w_cust, TINGGI_H, b["customer"], WARNA_HEADER, f_head, True, "tengah")
+            sel(x + w_cust, yy, LB - w_cust, TINGGI_H, b["qty"], WARNA_HEADER, f_head, True, "tengah")
+            yy += TINGGI_H
+            sel(x, yy, LB, TINGGI_H, b["produk"], WARNA_HEADER, f_head, True, "tengah")
+            yy += TINGGI_H
+            warna = WARNA_BLOK[int(b.get("warna_idx", 0)) % len(WARNA_BLOK)]
+            rows = b["baris"] or [("-", "Belum ada stok di rak", "-")]
+            for lok, lot, qty in rows:
+                sel(x, yy, kol_w[0], TINGGI_R, lok, warna, f_isi)
+                sel(x + kol_w[0], yy, kol_w[1], TINGGI_R, lot, warna, f_isi, rata="tengah")
+                sel(x + kol_w[0] + kol_w[1], yy, LB - kol_w[0] - kol_w[1], TINGGI_R, qty, warna, f_isi, rata="tengah")
+                yy += TINGGI_R
+            if b.get("catatan"):
+                sel(x, yy, LB, TINGGI_R, b["catatan"], (255, 235, 235), f_kecil, warna_teks=(180, 0, 0))
+                yy += TINGGI_R
+            yy += JARAK
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
