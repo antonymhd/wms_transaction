@@ -238,6 +238,7 @@ def kumpulkan_oke_sortir_customer(df_jadwal_sub: pd.DataFrame) -> list:
                 "Satuan": ent["satuan"],
                 "Lot Number": ent["lot"],
                 "Label": ent["label"],
+                "Mode": _plot.baca_mode(jr.get("Catatan", "")),
                 "Area": ent.get("area", ""),
                 "QC": ent.get("qc", ""),
                 "Raw": ent["raw"],
@@ -1221,6 +1222,8 @@ def bangunkan_peta_whitelist_rqc(df_jadwal: pd.DataFrame, jk_target: str, cust_t
                 "rem_d": 0,
                 "status": core.clean_str(jr.get("Status")),
                 "oke_sortir": [],
+                "mode": "",
+                "maks_u": 0,
             }
 
         tgt_p = safe_int(jr.get("Qty_Pallet"), 0)
@@ -1247,6 +1250,16 @@ def bangunkan_peta_whitelist_rqc(df_jadwal: pd.DataFrame, jk_target: str, cust_t
         else:
             whitelist_map[pn]["rem_p"] = max(0, whitelist_map[pn]["tgt_p"] - whitelist_map[pn]["real_p"])
             whitelist_map[pn]["rem_d"] = max(0, whitelist_map[pn]["tgt_d"] - whitelist_map[pn]["real_d"])
+
+        # Sisa space / all stok: target = perkiraan; boleh dimuat sampai maks_u selama belum ditutup ("truk penuh")
+        mode_r = _plot.baca_mode(jr.get("Catatan", ""))
+        if mode_r and u_per_p > 0:
+            w_m = whitelist_map[pn]
+            w_m["mode"] = mode_r
+            if core.clean_str(jr.get("Status")).upper() == "COMPLETED":
+                w_m["maks_u"] = w_m["rem_total_u"] = w_m["rem_p"] = w_m["rem_d"] = 0
+            elif w_m["tgt_total_u"] > 0:
+                w_m["maks_u"] = max(0, _plot.batas_unit(mode_r, w_m["tgt_total_u"]) - w_m["real_total_u"])
 
         for ent in parse_json_list(jr.get("approved_lots")):
             lt = core.clean_str(ent.get("lot_number"))
@@ -1311,7 +1324,7 @@ def scan_stok_approved_untuk_outbound(
             if not info_pn:
                 return False
             has_rem = (info_pn["rem_total_u"] > 0) if info_pn["unit_per_palet"] > 0 else (info_pn["rem_p"] > 0 or info_pn["rem_d"] > 0)
-            if not has_rem:
+            if not has_rem and info_pn["maks_u"] <= 0:
                 return False
             return lot in info_pn["approved_lots"]
 
@@ -1999,6 +2012,8 @@ def sinkronkan_realisasi_ke_jadwal_db(jk_aktif: str, cust_aktif: str, ringkasan_
                 new_d = raw_new_d
                 is_done = (new_p >= tgt_p and new_d >= tgt_d and (tgt_p > 0 or tgt_d > 0))
 
+            if _plot.baca_mode(rj.get("catatan")):
+                is_done = False  # sisa space / all stok ditutup operator lewat tombol "Truk penuh, selesai"
             status_baru = "COMPLETED" if is_done else "PARTIAL_OUTBOUND"
 
             supabase.table(TBL_JADWAL_PENGIRIMAN).update({
@@ -2043,6 +2058,81 @@ def selesaikan_jadwal_100_oke_sortir(jk_aktif: str, cust_aktif: str) -> list:
                 "updated_at": now_iso,
             }).eq("id", rj["id"]).execute()
     return prev_rows_snapshot
+
+
+def selesaikan_luar_rak_termuat(jk_aktif: str, cust_aktif: str) -> list:
+    """Baris jadwal yang 100% luar rak dan semua barangnya sudah tercatat dimuat -> COMPLETED."""
+    snap = []
+    try:
+        res_j = (supabase.table(TBL_JADWAL_PENGIRIMAN).select("*")
+                 .eq("jadwal_kirim", core.clean_str(jk_aktif))
+                 .eq("target_penerima", core.clean_str(cust_aktif)).execute())
+        for rj in (res_j.data or []):
+            if core.clean_str(rj.get("status")).upper() in ("CANCELLED", "BATAL", "COMPLETED"):
+                continue
+            if safe_int(rj.get("qty_pallet"), 0) or safe_int(rj.get("qty_pecahan"), 0):
+                continue
+            n_tag = len(extract_oke_sortir_entries(rj.get("catatan", "")))
+            refs = {f"REF:J{rj['id']}-T{i}" for i in range(1, n_tag + 1)}
+            if refs and refs <= cek_ref_luar_rak_tercatat(sorted(refs)):
+                snap.append(copy.deepcopy(rj))
+                supabase.table(TBL_JADWAL_PENGIRIMAN).update({
+                    "status": "COMPLETED", "updated_at": datetime.now(timezone.utc).isoformat(),
+                }).eq("id", rj["id"]).execute()
+    except Exception:
+        pass
+    return snap
+
+
+def kebutuhan_pasti_customer_lain(df_jadwal: pd.DataFrame, jk: str, cust: str, pn: str, upp: int) -> int:
+    """Sisa kebutuhan (dus/sak) jadwal PASTI customer lain untuk item & tanggal yang sama; tidak dihabiskan sisa space / all stok."""
+    if df_jadwal is None or df_jadwal.empty or upp <= 0:
+        return 0
+    sub = df_jadwal[(df_jadwal["Jadwal Kirim"] == jk) & (df_jadwal["Target Penerima"] != cust)
+                    & (df_jadwal["Part Number"].astype(str).str.upper() == pn)
+                    & (~df_jadwal["Status"].str.upper().isin(["COMPLETED", "CANCELLED", "BATAL"]))]
+    tot = 0
+    for _, r in sub.iterrows():
+        if _plot.baca_mode(r.get("Catatan", "")):
+            continue
+        tot += max(0, (safe_int(r.get("Qty_Pallet"), 0) - safe_int(r.get("Realisasi_Pallet"), 0)) * upp
+                   + safe_int(r.get("Qty_Pecahan"), 0) - safe_int(r.get("Realisasi_Pecahan"), 0))
+    return tot
+
+
+def jadwal_fleksibel_terbuka(jk_aktif: str, cust_aktif: str) -> list:
+    """Baris sisa space / all stok customer ini yang belum ditutup."""
+    res_j = (supabase.table(TBL_JADWAL_PENGIRIMAN).select("*")
+             .eq("jadwal_kirim", core.clean_str(jk_aktif))
+             .eq("target_penerima", core.clean_str(cust_aktif)).execute())
+    return [r for r in (res_j.data or [])
+            if _plot.baca_mode(r.get("catatan"))
+            and core.clean_str(r.get("status")).upper() not in ("CANCELLED", "BATAL", "COMPLETED")]
+
+
+def tutup_jadwal_fleksibel(jk_aktif: str, cust_aktif: str, operator_name: str):
+    """
+    Truk penuh: tutup semua baris sisa space / all stok customer ini dengan qty yang benar-benar termuat.
+    UNDO tetap tersedia (digabung dengan transaksi muat terakhir customer yang sama).
+    """
+    rows = jadwal_fleksibel_terbuka(jk_aktif, cust_aktif)
+    if not rows:
+        return
+    for rj in rows:
+        supabase.table(TBL_JADWAL_PENGIRIMAN).update({
+            "status": "COMPLETED", "updated_at": datetime.now(timezone.utc).isoformat(),
+        }).eq("id", rj["id"]).execute()
+    pay = st.session_state.get("ltout2_undo_payload")
+    kunci = (core.clean_str(jk_aktif), core.clean_str(cust_aktif))
+    if pay and tuple(pay.get("kunci_jadwal") or ()) == kunci:
+        ada = {r.get("id") for r in pay.get("backup_jadwal") or []}
+        pay["backup_jadwal"] = list(pay.get("backup_jadwal") or []) + [r for r in rows if r.get("id") not in ada]
+        pay["msg"] = str(pay.get("msg", "")) + "  \n🚚 Truk penuh, jadwal ditutup"
+    else:
+        pay = {"msg": f"🚚 Truk penuh: jadwal {cust_aktif} ({jk_aktif}) ditutup oleh {operator_name}",
+               "backup_kolom": {}, "backup_jadwal": rows, "log_ids": []}
+    pay["kunci_jadwal"] = kunci
+    st.session_state.ltout2_undo_payload = pay
 
 
 # ==========================================================
@@ -2361,6 +2451,14 @@ if st.session_state.slide == 1:
 
             siap_keluar_ada = (tot_app_p > 0 or tot_app_d > 0)
             has_oke_sortir_c = len(oke_sortir_list_c) > 0
+            flex_c = pd.DataFrame()
+            if not df_j_by_jk.empty and "Catatan" in df_j_by_jk.columns:
+                sub_f = df_j_by_jk[df_j_by_jk["Target Penerima"] == cust_name]
+                flex_c = sub_f[
+                    sub_f["Catatan"].apply(lambda x: bool(_plot.baca_mode(x)))
+                    & ~sub_f["Status"].str.upper().isin(["COMPLETED", "CANCELLED", "BATAL", "IN_STAGING"])
+                ]
+                jml_item_belum_qc -= int((flex_c["Status"].str.upper() == "PARTIAL_OUTBOUND").sum())
             only_oke_sortir_ready = (
                 has_oke_sortir_c
                 and (sisa_muat_p == 0 and sisa_muat_d == 0)
@@ -2373,9 +2471,11 @@ if st.session_state.slide == 1:
                 (tgt_p_sum > 0 or tgt_d_sum > 0)
                 and (sisa_muat_p == 0 and sisa_muat_d == 0)
                 and not siap_keluar_ada
+                and flex_c.empty
             )
 
             cust_info = {
+                "flex": ", ".join(sorted({_plot.LABEL_MODE[_plot.baca_mode(x)] for x in flex_c["Catatan"]})) if not flex_c.empty else "",
                 "idx_c": idx_c,
                 "cust_name": cust_name,
                 "df_app_c": df_app_c,
@@ -2447,6 +2547,9 @@ if st.session_state.slide == 1:
                         f"✅ Siap Diambil (Rak): **{tot_app_p} Palet{pec_app}** ({jml_lokasi} Lokasi)"
                         f"{terkirim_txt}"
                     )
+
+                if c_inf.get("flex") and not completed_mode:
+                    st.caption(f"🚚 **{c_inf['flex']}** — qty perkiraan, tutup dengan tombol *Truk penuh* setelah muat.")
 
                 if oke_sortir_list:
                     sortir_summary = ", ".join(
@@ -2613,14 +2716,24 @@ elif st.session_state.slide == 2:
                 if tunggu_qc_os:
                     luar_tunggu_qc.append(os_it)
                     continue
+                it_os = dict(os_it)
+                if os_it.get("Mode") and not sudah_os and safe_int(os_it.get("Qty"), 0) > 0:
+                    # Sisa space / all stok: operator mengisi jumlah yang benar-benar masuk truk (maks = approval QC)
+                    q_akt = int(st.number_input(
+                        f"Yang masuk truk ({sat_os})", min_value=0, max_value=safe_int(os_it["Qty"], 0),
+                        value=safe_int(os_it["Qty"], 0), step=1, key=f"luar_aktual_{os_it.get('Ref') or i_os}",
+                    ))
+                    it_os["Qty"] = q_akt
+                    it_os["Label"] = f"{q_akt} {os_it['Satuan'].title()}" + (f" @{os_it['Area']}" if os_it.get("Area") else "")
+                    if q_akt <= 0:
+                        continue
                 # Botol (area botol) & yang sudah tercatat tidak perlu isian lot
                 if sudah_os or _ak.is_luar_rak(os_it["Part Number"]) or safe_int(os_it.get("Qty"), 0) <= 0:
-                    oke_sortir_final.append(os_it)
+                    oke_sortir_final.append(it_os)
                     continue
                 # Area Oke Sortir: operator cukup memuat sesuai jumlah di atas (tanpa isian lot di HP).
                 # Lot dilengkapi QC saat membuat COA, dari Lembar Pengajuan COA.
                 lot_jadwal = re.sub(r"\s+", "", core.clean_str(os_it.get("Lot Number"))).upper()
-                it_os = dict(os_it)
                 it_os["Lot Number"] = lot_jadwal if lot_jadwal and lot_jadwal != "-" else "-"
                 oke_sortir_final.append(it_os)
 
@@ -2662,6 +2775,10 @@ elif st.session_state.slide == 2:
                     ap_cap = avail_u_j // u_per_p_j
                     ad_cap = avail_u_j % u_per_p_j
                     is_qc_short = avail_u_j < rem_u_j
+                    mode_j = _plot.baca_mode(rjd.get("Catatan", ""))
+                    if mode_j and (st_j.upper() == "COMPLETED" or mode_j == _plot.MODE_ALL and avail_u_j > 0
+                                   or safe_int((wl_aktif.get(pn_j) or {}).get("real_total_u"), 0) > 0):
+                        is_qc_short, rem_u_j = False, avail_u_j
                 else:
                     ap_cap = min(ap_pool, max(0, qp_j - rp_j))
                     ad_cap = min(ad_pool, max(0, qd_j - rd_j))
@@ -2860,6 +2977,21 @@ elif st.session_state.slide == 2:
                             except Exception as e_sp:
                                 st.error(f"❌ Gagal mencatat sisipan produksi: {e_sp}")
 
+    flex_terbuka = [
+        core.clean_str(r_f.get("Nama Produk")) for _, r_f in df_j_detail.iterrows()
+        if _plot.baca_mode(r_f.get("Catatan", "")) and core.clean_str(r_f.get("Status")).upper() != "COMPLETED"
+    ] if not df_j_detail.empty else []
+    if flex_terbuka:
+        with st.expander("🚚 Truk sudah penuh? Tutup sisa space / all stok"):
+            st.caption("Dipakai bila tidak ada lagi yang dimuat. Item: " + ", ".join(flex_terbuka)
+                       + ". Muatan yang belum dikonfirmasi tidak ikut tercatat.")
+            if st.button("🚚 TRUK PENUH, SELESAI", use_container_width=True, key="btn_truk_penuh_s2"):
+                tutup_jadwal_fleksibel(jk_aktif, cust_aktif, st.session_state.operator)
+                lepas_reservasi_picking(jk_aktif, cust_aktif)
+                st.toast(f"Jadwal {cust_aktif} ditutup sesuai muatan.", icon="✅")
+                pindah_slide(1)
+                st.rerun()
+
     if df_approved.empty and semua_jadwal_selesai:
         st.success(f"✅ Semua jadwal **{cust_aktif}** ({jk_aktif}) sudah terpenuhi. Tidak ada lagi yang perlu diambil.")
         if st.button("🏠 KEMBALI KE DAFTAR JADWAL PENGIRIMAN", type="primary", use_container_width=True,
@@ -2915,6 +3047,7 @@ elif st.session_state.slide == 2:
                             "msg": msg_os,
                             "backup_kolom": {},
                             "backup_jadwal": bak_jdw_os,
+                            "kunci_jadwal": (core.clean_str(jk_aktif), core.clean_str(cust_aktif)),
                             "log_ids": log_ids_os,
                         }
                         st.session_state.out_last_summary = {
@@ -2961,6 +3094,9 @@ elif st.session_state.slide == 2:
         for pn_seq in df_approved["Part Number"].tolist():
             if pn_seq not in pn_order:
                 pn_order.append(pn_seq)
+
+        # Sisa space / all stok dimuat paling akhir
+        pn_order.sort(key=lambda x: bool((wl_aktif.get(x) or {}).get("mode")))
 
         daftar_eksekusi = []
         daftar_ec_adjust = []
@@ -3418,10 +3554,20 @@ elif st.session_state.slide == 2:
                 sisa_target_p = cap_info["rem_p"]
                 sisa_target_d = cap_info["rem_d"]
                 target_total_u = cap_info["rem_total_u"] if unit_per_palet > 0 else 0
+                if cap_info["mode"] and unit_per_palet > 0:
+                    # Jadwal pasti customer lain didahulukan: saran ambil hanya dari stok yang tersisa
+                    pool_u = int(df_pn_rows["Pallet"].sum()) * unit_per_palet + int(df_pn_rows["Dus"].sum())
+                    pasti_lain_u = kebutuhan_pasti_customer_lain(df_jadwal_ppic, jk_aktif, cust_aktif, pn_now, unit_per_palet)
+                    bebas_u = max(0, pool_u - pasti_lain_u)
+                    target_total_u = bebas_u if cap_info["mode"] == _plot.MODE_ALL else min(target_total_u, bebas_u)
+                    sisa_target_p, sisa_target_d = units_to_pd(target_total_u, unit_per_palet)
             else:
                 sisa_target_p = int(df_pn_rows["Pallet"].sum())
                 sisa_target_d = int(df_pn_rows["Dus"].sum())
                 target_total_u = (sisa_target_p * unit_per_palet) + sisa_target_d if unit_per_palet > 0 else 0
+
+            mode_item = (cap_info or {}).get("mode", "")
+            batas_u_item = max(target_total_u, cap_info["maks_u"]) if mode_item else target_total_u
 
             delta_units_map = {}
             for idx_scan, r_scan in df_pn_rows.iterrows():
@@ -3485,6 +3631,9 @@ elif st.session_state.slide == 2:
 
             with st.container(border=True):
                 header_placeholder = st.empty()
+                if mode_item and pasti_lain_u > 0:
+                    st.caption("Disisakan " + format_qty_label(*units_to_pd(pasti_lain_u, unit_per_palet), satuan_item)
+                               + " untuk jadwal pasti customer lain.")
 
                 if item_oke_sortir:
                     sortir_item_lbl = ", ".join(x["label"] for x in item_oke_sortir)
@@ -3643,10 +3792,12 @@ elif st.session_state.slide == 2:
                     bak_sum_d = sum(int(x["row"]["Dus"]) for x in backup_lots)
                     bak_qty_txt = format_qty_label(bak_sum_p, bak_sum_d, satuan_item)
                     with st.expander(
-                        f"🔄 Pakai Lot Cadangan QC (+{len(backup_lots)} Lot Backup: {bak_qty_txt})",
+                        f"🚚 Truk masih longgar? Tambah dari lot berikutnya ({bak_qty_txt})" if mode_item
+                        else f"🔄 Pakai Lot Cadangan QC (+{len(backup_lots)} Lot Backup: {bak_qty_txt})",
                         expanded=False
                     ):
-                        st.caption("Gunakan lot cadangan ini hanya jika lot utama di atas mengalami selisih fisik atau terhalang.")
+                        st.caption("Ambil berurutan dari atas." if mode_item else
+                                   "Gunakan lot cadangan ini hanya jika lot utama di atas mengalami selisih fisik atau terhalang.")
                         for l_bak in backup_lots:
                             sp_b, sd_b = render_lot_pick_card(l_bak, unit_per_palet=unit_per_palet, is_backup_lot=True)
                             tot_sel_p_item += sp_b
@@ -3677,7 +3828,15 @@ elif st.session_state.slide == 2:
                     )
                     target_sub_txt = f"Sisa Target Tarik Rak: <b>{target_lbl}</b> (= {target_total_u:,} {sat_title}){konv_badge_txt}"
 
-                    if sel_total_u > target_total_u:
+                    if mode_item:
+                        maks_teks = ("semua lot approved" if batas_u_item >= _plot.TANPA_BATAS // 2
+                                     else format_qty_label(*units_to_pd(batas_u_item, unit_per_palet), satuan_item))
+                        target_sub_txt = (f"🚚 <b>{_plot.LABEL_MODE[mode_item]}</b> · perkiraan ± <b>{target_lbl}</b> · "
+                                          f"maksimal <b>{maks_teks}</b>{konv_badge_txt}")
+                        lewat = sel_total_u > batas_u_item
+                        prog_bg, prog_fg = ("#DC2626" if lewat else "#0284C7"), "white"
+                        prog_txt = sel_lbl + (" (MELEBIHI BATAS!)" if lewat else "")
+                    elif sel_total_u > target_total_u:
                         prog_bg = "#DC2626"
                         prog_fg = "white"
                         prog_txt = f"{sel_lbl} ({sel_total_u:,}/{target_total_u:,} {sat_title} — MELEBIHI TARGET!)"
@@ -3690,7 +3849,11 @@ elif st.session_state.slide == 2:
                         prog_fg = "black"
                         prog_txt = f"{sel_lbl} ({sel_total_u:,}/{target_total_u:,} {sat_title} — KURANG)"
 
-                    if cap_info and sel_total_u > target_total_u:
+                    if mode_item and sel_total_u > batas_u_item:
+                        over_cap_errors.append(
+                            f"**{nama_item_hdr}** (`{pn_now}`): dipilih **{sel_lbl}**, batas sisa space **{maks_teks}** (2x jadwal)."
+                        )
+                    elif cap_info and not mode_item and sel_total_u > target_total_u:
                         over_cap_errors.append(
                             f"**{nama_item_hdr}** (`{pn_now}`): dipilih **{sel_lbl}** (= **{sel_total_u:,} {sat_title}**), "
                             f"melebihi sisa target customer **{target_lbl}** (= **{target_total_u:,} {sat_title}**, 1 Palet = {unit_per_palet} {sat_title})."
@@ -4001,6 +4164,11 @@ elif st.session_state.slide == 2:
                             oke_sortir_final, jk_aktif, cust_aktif, st.session_state.operator
                         )
                         log_ids_trx.extend(log_ids_luar)
+                        if luar_termuat:
+                            id_bak = {r.get("id") for r in backup_jadwal_rows}
+                            backup_jadwal_rows.extend(
+                                r for r in selesaikan_luar_rak_termuat(jk_aktif, cust_aktif) if r.get("id") not in id_bak
+                            )
 
                         pesan_tele = (
                             f"🚚 <b>RMS · OUTBOUND PENGIRIMAN (KELUAR)</b>\n"
@@ -4065,6 +4233,7 @@ elif st.session_state.slide == 2:
                             "backup_kolom": backup_kolom,
                             "lorong_undo": core.siapkan_undo_dari_backup(backup_kolom),
                             "backup_jadwal": backup_jadwal_rows,
+                            "kunci_jadwal": (core.clean_str(jk_aktif), core.clean_str(cust_aktif)),
                             "log_ids": [x for x in log_ids_trx if x is not None],
                         }
 
@@ -4292,8 +4461,22 @@ elif st.session_state.slide == 3:
             masih_ada_sisa = True  # gagal membaca -> tetap tawarkan lanjut
         if not masih_ada_sisa:
             st.success(f"✅ Semua jadwal **{cust_done}** ({jk_done}) sudah terpenuhi. Tidak ada lagi yang perlu diambil dari rak.")
+    flex_buka = []
     if masih_ada_sisa:
-        if st.button(f"➡️ LANJUT AMBIL RAK BERIKUTNYA ({cust_done})", type="primary", use_container_width=True,
+        try:
+            flex_buka = jadwal_fleksibel_terbuka(jk_done, cust_done)
+        except Exception:
+            flex_buka = []
+    if flex_buka:
+        st.info("🚚 Qty " + ", ".join(sorted({_plot.LABEL_MODE[_plot.baca_mode(r.get('catatan'))].lower() for r in flex_buka}))
+                + " mengikuti isi truk. Sudah penuh? Tutup di sini, sisanya tidak ditagih lagi.")
+        if st.button("🚚 TRUK PENUH, SELESAI", type="primary", use_container_width=True, key="btn_truk_penuh_s3"):
+            tutup_jadwal_fleksibel(jk_done, cust_done, st.session_state.operator)
+            st.toast(f"Jadwal {cust_done} ditutup sesuai muatan.", icon="✅")
+            st.rerun()
+    if masih_ada_sisa:
+        if st.button(f"➡️ LANJUT AMBIL RAK BERIKUTNYA ({cust_done})",
+                     type="secondary" if flex_buka else "primary", use_container_width=True,
                      key="btn_lanjut_rak_berikutnya"):
             # Langsung kembali ke picking list customer yang sama, dengan data rak terbaru
             st.session_state.out_jadwal_pilih = jk_done
