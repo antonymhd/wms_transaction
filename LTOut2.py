@@ -8,6 +8,7 @@ import pandas as pd
 import streamlit as st
 import aturan_kemasan as _ak
 import aturan_ambil as _ambil
+import plot_jadwal as _plot
 import hold_lot as _hold
 from supabase import Client, create_client
 import wms_core as core
@@ -184,21 +185,21 @@ def extract_oke_sortir_entries(catatan_str: str) -> list:
     raw_tags = re.findall(r'\[OKE SORTIR:[^\]]+\]', s, flags=re.IGNORECASE)
     entries = []
     for tag in raw_tags:
-        m_detail = re.search(
-            r'\[OKE SORTIR:\s*(\d+)\s*([A-Za-z]+)(?:\s*\|\s*Lot:\s*([^\]]+))?\]',
-            tag,
-            flags=re.IGNORECASE,
-        )
+        m_detail = _plot.baca_tag_luar_rak(tag)
         if m_detail:
-            qty_val = safe_int(m_detail.group(1), 0)
-            sat_val = core.clean_str(m_detail.group(2)).lower() or "dus"
-            lot_val = core.clean_str(m_detail.group(3)) or "-"
-            label_clean = f"{qty_val} {sat_val.title()} (Lot: {lot_val})"
+            e_t = m_detail[0]
+            label_clean = (
+                f"{e_t['qty']} {e_t['satuan'].title()}"
+                + (f" @{e_t['area']}" if e_t["area"] else "")
+                + (f" (Lot: {e_t['lot']})" if e_t["lot"] != "-" else "")
+            )
             entries.append({
                 "raw": tag,
-                "qty": qty_val,
-                "satuan": sat_val,
-                "lot": lot_val,
+                "qty": e_t["qty"],
+                "satuan": e_t["satuan"],
+                "lot": e_t["lot"],
+                "area": e_t["area"],
+                "qc": e_t["qc"],
                 "label": label_clean,
             })
         else:
@@ -237,6 +238,8 @@ def kumpulkan_oke_sortir_customer(df_jadwal_sub: pd.DataFrame) -> list:
                 "Satuan": ent["satuan"],
                 "Lot Number": ent["lot"],
                 "Label": ent["label"],
+                "Area": ent.get("area", ""),
+                "QC": ent.get("qc", ""),
                 "Raw": ent["raw"],
                 "Jadwal ID": j_id,
                 "Ref": f"REF:J{j_id}-T{idx_t}" if j_id is not None else "",
@@ -1597,7 +1600,7 @@ def keluarkan_stok_dari_baris(
 
     if len(utuh_candidates) < drop_p:
         raise ValueError(
-            f"[{label_konteks}] Stok palet utuh di Rak {kol}-{bar} (Lot {lot}) tersisa {len(utuh_candidates)} Plt, "
+            f"[{label_konteks}] Stok palet utuh di Rak {lokasi_lapangan(f'{kol}-{bar}')} (Lot {lot}) tersisa {len(utuh_candidates)} Plt, "
             f"kurang dari {drop_p} Plt."
         )
 
@@ -1642,7 +1645,7 @@ def keluarkan_stok_dari_baris(
 
     if sisa_need_d > 0:
         raise ValueError(
-            f"[{label_konteks}] Stok pecahan di Rak {kol}-{bar} (Lot {lot}) tidak mencukupi (kurang {sisa_need_d})."
+            f"[{label_konteks}] Stok pecahan di Rak {lokasi_lapangan(f'{kol}-{bar}')} (Lot {lot}) tidak mencukupi (kurang {sisa_need_d})."
         )
 
     return [s for idx_s, s in enumerate(baris_records) if idx_s not in indices_to_remove]
@@ -2543,7 +2546,7 @@ elif st.session_state.slide == 2:
         if not dipesan_rows.empty:
             st.caption(
                 "🔒 Sebagian palet di lokasi berikut sedang dipesan forklift lain dan tidak dihitung untuk customer ini: "
-                + "; ".join(f"{r['Lokasi']} (Lot {r['Lot Number']}) oleh {r['Dipesan_Lain']}" for _, r in dipesan_rows.iterrows())
+                + "; ".join(f"{lokasi_lapangan(r['Lokasi'])} (Lot {r['Lot Number']}) oleh {r['Dipesan_Lain']}" for _, r in dipesan_rows.iterrows())
             )
 
     # Ringkasan Target Jadwal & Item yang Masih Menunggu QC
@@ -2569,6 +2572,7 @@ elif st.session_state.slide == 2:
     ref_luar_sudah = cek_ref_luar_rak_tercatat([x.get("Ref", "") for x in oke_sortir_customer]) if oke_sortir_customer else set()
     oke_sortir_final = []   # item luar rak dengan lot yang dikonfirmasi operator (dipecah per lot)
     err_luar_rak = []
+    luar_tunggu_qc = []     # luar rak yang belum di-approve QC: tidak ikut dimuat / dicatat
     if oke_sortir_customer:
         with st.container(border=True):
             st.markdown(
@@ -2583,7 +2587,11 @@ elif st.session_state.slide == 2:
             )
             for i_os, os_it in enumerate(oke_sortir_customer):
                 sudah_os = os_it.get("Ref") in ref_luar_sudah
-                status_os = "✅ sudah tercatat dimuat" if sudah_os else "⏳ belum dimuat"
+                tunggu_qc_os = not sudah_os and not core.clean_str(os_it.get("QC"))
+                status_os = (
+                    "✅ sudah tercatat dimuat" if sudah_os
+                    else ("⏳ menunggu approval QC — jangan dimuat dulu" if tunggu_qc_os else "✔ approved QC, belum dimuat")
+                )
                 # Konversi palet (1 palet = N dus/sak) agar operator cukup mengisi Palet + Dus/Sak per lot
                 upp_os = 0 if _ak.is_luar_rak(os_it["Part Number"]) else get_konversi_palet_item(
                     os_it["Part Number"], os_it.get("Nama Produk", ""))[0]
@@ -2599,8 +2607,12 @@ elif st.session_state.slide == 2:
                     f"- **{os_it['Nama Produk']}** (`{os_it['Part Number']}`): "
                     f"**{os_it['Qty']} {os_it['Satuan'].title()}**"
                     + (f" (= {_fmt_pd_os(safe_int(os_it.get('Qty'), 0))})" if upp_os > 0 else "")
-                    + f" — Lot di jadwal: `{os_it['Lot Number']}` — *{status_os}*"
+                    + (f" — 📍 **{os_it['Area']}**" if core.clean_str(os_it.get("Area")) else "")
+                    + f" — *{status_os}*"
                 )
+                if tunggu_qc_os:
+                    luar_tunggu_qc.append(os_it)
+                    continue
                 # Botol (area botol) & yang sudah tercatat tidak perlu isian lot
                 if sudah_os or _ak.is_luar_rak(os_it["Part Number"]) or safe_int(os_it.get("Qty"), 0) <= 0:
                     oke_sortir_final.append(os_it)
@@ -2864,11 +2876,13 @@ elif st.session_state.slide == 2:
             )
             for e_lr in err_luar_rak:
                 st.error(f"❌ {e_lr}")
+            if luar_tunggu_qc:
+                st.warning("⏳ Barang luar rak belum di-approve QC. Tunggu approval QC sebelum dimuat.")
             if st.button(
                 "🏁 TANDAI BARANG LUAR RAK SELESAI DIMUAT",
                 type="primary",
                 use_container_width=True,
-                disabled=bool(err_luar_rak),
+                disabled=bool(err_luar_rak) or bool(luar_tunggu_qc),
                 key="btn_complete_100_sortir",
             ):
                 with st.spinner("Mencatat barang luar rak KELUAR & menyelesaikan jadwal..."):
@@ -3774,6 +3788,11 @@ elif st.session_state.slide == 2:
                 else "\n".join(ec_lines_preview)
             )
             sortir_preview_line = ""
+            if luar_tunggu_qc:
+                st.warning(
+                    "⏳ **Luar rak belum di-approve QC — tidak ikut dimuat di truk ini:** "
+                    + ", ".join(f"{x['Nama Produk']} ({x['Label']})" for x in luar_tunggu_qc)
+                )
             if oke_sortir_final:
                 sortir_preview_line = (
                     "\n📦 **Muatan Tambahan dari Luar Rak (dicatat bila belum dimuat):** "
@@ -4135,7 +4154,7 @@ elif st.session_state.slide == 3:
             st.info("Tidak ada item tarikan rak yang bisa dikembalikan dari transaksi terakhir.")
         else:
             opsi_batal = [
-                f"{x['Nama Produk']} | Lot {x['Lot Number']} | Rak {x['Kolom']}-{x['Baris']} "
+                f"{x['Nama Produk']} | Lot {x['Lot Number']} | Rak {lokasi_lapangan(str(x['Kolom']) + '-' + str(x['Baris']))} "
                 f"(diambil {format_qty_label(safe_int(x.get('Turun_P')), safe_int(x.get('Turun_D')), x['Satuan'])})"
                 for x in items_batal
             ]
@@ -4168,7 +4187,7 @@ elif st.session_state.slide == 3:
             if err_bt:
                 st.caption(f"ℹ️ {err_bt}")
             else:
-                st.info(f"📍 Akan dicatat MASUK kembali ke **Rak {it_bt['Kolom']}-{it_bt['Baris']}** sisi **{sisi_bt}**.")
+                st.info(f"📍 Akan dicatat MASUK kembali ke **Rak {lokasi_lapangan(str(it_bt['Kolom']) + '-' + str(it_bt['Baris']))}** sisi **{sisi_bt}**.")
 
             if st.button("↩️ CATAT KEMBALI KE RAK", type="primary", use_container_width=True,
                          disabled=bool(err_bt), key="btn_batal_muat"):
@@ -4230,7 +4249,7 @@ elif st.session_state.slide == 3:
                             "Turun_D": -int(d_add),
                         }], None)
                         st.session_state.ltout2_undo_payload = {
-                            "msg": f"Batal muat {format_qty_label(int(p_add), int(d_add), satuan_bt)} {it_bt['Nama Produk']} kembali ke Rak {kol_bt}-{bar_bt}.",
+                            "msg": f"Batal muat {format_qty_label(int(p_add), int(d_add), satuan_bt)} {it_bt['Nama Produk']} kembali ke Rak {lokasi_lapangan(f'{kol_bt}-{bar_bt}')}.",
                             "backup_kolom": backup_bt,
                             "lorong_undo": core.siapkan_undo_dari_backup(backup_bt),
                             "backup_jadwal": bak_jdw_bt,
@@ -4242,14 +4261,14 @@ elif st.session_state.slide == 3:
                             f"🏢 <b>Customer:</b> {core.escape_html(cust_done)} ({core.escape_html(jk_done)})\n"
                             f"📦 <b>Item:</b> {core.escape_html(it_bt['Nama Produk'])}\n"
                             f"🏷️ <b>Lot:</b> <code>{core.escape_html(it_bt['Lot Number'])}</code>\n"
-                            f"📊 <b>Kembali:</b> <b>{format_qty_label(int(p_add), int(d_add), satuan_bt)}</b> ke Rak {kol_bt}-{bar_bt} ({sisi_bt})\n"
+                            f"📊 <b>Kembali:</b> <b>{format_qty_label(int(p_add), int(d_add), satuan_bt)}</b> ke Rak {lokasi_lapangan(f'{kol_bt}-{bar_bt}')} ({sisi_bt})\n"
                             f"📝 <b>Alasan:</b> <i>{core.escape_html(ket_bt.strip())}</i>\n"
                             f"👤 <b>Operator:</b> {core.escape_html(st.session_state.operator)}"
                         )
                         if hasattr(core.get_all_racking_data, "clear"):
                             core.get_all_racking_data.clear()
                         st.success(
-                            f"✅ {format_qty_label(int(p_add), int(d_add), satuan_bt)} dicatat kembali ke Rak {kol_bt}-{bar_bt}. "
+                            f"✅ {format_qty_label(int(p_add), int(d_add), satuan_bt)} dicatat kembali ke Rak {lokasi_lapangan(f'{kol_bt}-{bar_bt}')}. "
                             "Realisasi jadwal & laporan pengiriman sudah terkoreksi."
                         )
                     except Exception as e_bt:
