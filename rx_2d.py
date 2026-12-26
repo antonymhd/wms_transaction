@@ -1330,7 +1330,8 @@ def hitung_ringkasan_stok_bebas_item(df_rak: pd.DataFrame, part_num: str, isi_pa
 TBL_ALIAS_CSD = 'alias_produk_csd'
 _POLA_GR = re.compile(r'^\d+(?:[.,]\d+)?\s*gr?$', re.IGNORECASE)
 _POLA_ML = re.compile(r'^\d+(?:[.,]\d+)?\s*ml$', re.IGNORECASE)
-_KATA_ABAI_CSD = {"new", "dia", "mm", "sisa", "space", "the", "dan", "and", "amdk", "sak", "box", "dus"}
+_KATA_ABAI_CSD = {"new", "dia", "mm", "sisa", "space", "the", "dan", "and", "amdk", "sak", "box", "dus",
+                  "all", "stok", "stock", "semua"}
 _JENIS_CSD = ("cup", "preform", "cap", "botol", "bottle", "galon", "tutup")
 _SINONIM_JENIS_CSD = {"botol": "bottle"}
 
@@ -1371,11 +1372,15 @@ def urai_jadwal_csd(teks: str) -> list:
         produk = sel[idx - 2] if idx >= 2 else ""
         cust = sel[idx - 3] if idx >= 3 else ""
         qty = next((q for q in (_qty_csd(v) for v in sel[idx + 1: idx + 4]) if q), None)
-        if not produk or not qty:
+        mode = _plot.deteksi_mode(" ".join(sel))
+        if not produk or not (qty or mode):
             continue
         if cust:
             cust_terakhir = cust
-        hasil.append({"customer": cust or cust_terakhir, "produk": produk, "ml": ml, "gr": gr, "pcs": qty, "catatan": ""})
+        hasil.append({"customer": cust or cust_terakhir, "produk": produk, "ml": ml, "gr": gr, "pcs": qty or 0,
+                      "catatan": "", "mode": mode})
+    for h in hasil:  # "sisa space" / "all stok" bisa juga ditulis di baris catatan di bawah item
+        h["mode"] = h["mode"] or _plot.deteksi_mode(h["catatan"])
     return hasil
 
 
@@ -1470,6 +1475,7 @@ LABEL_STATUS_JADWAL = {
     "QC_APPROVED": "✅ Approved QC",
     "COMPLETED": "🚚 Selesai",
     "IN_STAGING": "📦 Staging",
+    "PARTIAL_OUTBOUND": "🚚 Dimuat sebagian",
 }
 
 
@@ -1501,7 +1507,10 @@ def _info_baris_jadwal(r, df_m) -> dict:
     tgt_u = safe_int(r.get("Qty_Pallet"), 0) * upp + safe_int(r.get("Qty_Pecahan"), 0)
     real_u = safe_int(r.get("Realisasi_Pallet"), 0) * upp + safe_int(r.get("Realisasi_Pecahan"), 0)
     order_pcs = safe_int(r.get("Qty_Pcs"), 0) + luar_unit * ps
-    return {"pn": pn, "upp": upp, "ps": ps, "sat": sat, "luar": luar, "luar_unit": luar_unit,
+    mode = _plot.baca_mode(r.get("Catatan", ""))
+    if mode and clean_str(r.get("Status")).upper() == "COMPLETED":
+        tgt_u = min(tgt_u, real_u)  # truk penuh: sisa perkiraan hangus
+    return {"mode": mode, "pn": pn, "upp": upp, "ps": ps, "sat": sat, "luar": luar, "luar_unit": luar_unit,
             "tgt_u": tgt_u, "real_u": real_u, "sisa_u": max(0, tgt_u - real_u), "order_pcs": order_pcs}
 
 
@@ -1537,8 +1546,9 @@ def render_pivot_jadwal(df_jadwal: pd.DataFrame, jk: str, df_m: pd.DataFrame):
                             f"<span style='font-weight:400;font-size:12px'>{_plot.fmt_pcs(tot_c)} pcs</span></td>")
             baris_html.append(
                 f"<tr>{sel_cust}"
-                f"<td style='{td}'>{html.escape(clean_str(r.get('Nama Produk')) or inf['pn'])}</td>"
-                f"<td style='{td}text-align:right'>{_plot.fmt_pcs(inf['order_pcs'])}</td>"
+                f"<td style='{td}'>{html.escape(clean_str(r.get('Nama Produk')) or inf['pn'])}"
+                + (f" <b style='background:#FCE4D6;padding:1px 6px;border-radius:4px'>🚚 {_plot.LABEL_MODE[inf['mode']]}</b>" if inf["mode"] else "")
+                + f"</td><td style='{td}text-align:right'>{'± ' if inf['mode'] else ''}{_plot.fmt_pcs(inf['order_pcs'])}</td>"
                 f"<td style='{td}text-align:center'>{_fmt_unit(inf['tgt_u'], inf['upp'], inf['sat'])}</td>"
                 f"<td style='{td}text-align:center'>{html.escape(luar_txt)}</td>"
                 f"<td style='{td}text-align:center'>{_fmt_unit(inf['real_u'], inf['upp'], inf['sat'])}</td>"
@@ -1567,7 +1577,8 @@ def susun_blok_plot_rencana(df_jadwal: pd.DataFrame, jk: str, df_rak: pd.DataFra
     kunci_hold = _hold.kunci_hold(daftar_hold_aktif_rx())
     sisa_per_pn, warna_pn, blok = {}, {}, []
 
-    for r in sub.to_dict("records"):
+    baris_urut = sorted(sub.to_dict("records"), key=lambda x: bool(_plot.baca_mode(x.get("Catatan"))))
+    for r in baris_urut:
         inf = _info_baris_jadwal(r, df_m)
         pn = inf["pn"]
         warna_pn.setdefault(pn, len(warna_pn))
@@ -1581,7 +1592,9 @@ def susun_blok_plot_rencana(df_jadwal: pd.DataFrame, jk: str, df_rak: pd.DataFra
         antre = sisa_per_pn[pn]
 
         rows = [(e["area"] or "Luar Rak", _plot.label_sumber_luar(e), _plot.fmt_qty(0, e["qty"], e["satuan"])) for e in inf["luar"]]
-        butuh = inf["sisa_u"]
+        # Sisa space / all stok: tampilkan stok sampai batas maksimal supaya QC bisa approve lebih
+        butuh_wajib = inf["sisa_u"]
+        butuh = max(0, _plot.batas_unit(inf["mode"], inf["tgt_u"]) - inf["real_u"]) if inf["mode"] else butuh_wajib
         dipakai, tutup, i_akhir = [], 0, -1
         for i, (x, sisa) in enumerate(antre):
             if tutup >= butuh:
@@ -1601,12 +1614,15 @@ def susun_blok_plot_rencana(df_jadwal: pd.DataFrame, jk: str, df_rak: pd.DataFra
                 _plot.fmt_qty(x["palet"], x["pecahan"], inf["sat"]),
             ))
         catatan = ""
-        if butuh > tutup:
+        if inf["mode"]:
+            catatan = ("Sisa space: muat paling akhir, isi sampai truk penuh" if inf["mode"] == _plot.MODE_SISA
+                       else "All stok: kirim semua stok yang di-approve")
+        elif butuh > tutup:
             catatan = f"⚠ Stok rak kurang {_fmt_unit(butuh - tutup, inf['upp'], inf['sat'])} → muat fresh dari produksi"
         nama = clean_str(r.get("Nama Produk")) or pn
         blok.append({
             "customer": cust.upper(),
-            "qty": f"{_plot.fmt_pcs(inf['order_pcs'])} pcs",
+            "qty": _plot.teks_order(inf["order_pcs"], inf["mode"]),
             "produk": nama.upper() + (f"  @{inf['upp']} {_plot.satuan_label(inf['sat'])}/P" if inf["upp"] else ""),
             "warna_idx": warna_pn[pn],
             "baris": rows,
@@ -1681,10 +1697,12 @@ def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
 
         rows = []
         for b in baris_csd:
-            kunci = kunci_alias_csd(b["produk"], b["ml"], b["gr"])
+            kunci = kunci_alias_csd(_plot.tanpa_kata_mode(b["produk"]), b["ml"], b["gr"])
+            kunci_asli = kunci_alias_csd(b["produk"], b["ml"], b["gr"])
             pn, status = "", ""
-            if kamus.get(kunci) in nama_pn:
-                pn, status = kamus[kunci], "✅ Sudah dikenal"
+            pn_kamus = next((kamus[x] for x in (kunci, kunci_asli) if kamus.get(x) in nama_pn), None)
+            if pn_kamus:
+                pn, status = pn_kamus, "✅ Sudah dikenal"
             else:
                 kand = kandidat_pn_csd(b["produk"], b["ml"], b["gr"], master_list)
                 if "galon" in b["produk"].lower():
@@ -1703,6 +1721,7 @@ def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
                 "Dari CSD": f"{b['produk']} | {b['ml']} | {b['gr']}".replace("|  |", "|"),
                 "Produk WMS": tampil(pn),
                 "Qty (pcs)": int(b["pcs"]),
+                "Jenis Qty": _plot.LABEL_MODE[b["mode"]],
                 "Catatan": b["catatan"],
                 "Status": status,
                 "_kunci": kunci,
@@ -1718,11 +1737,14 @@ def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
                 "Produk WMS": st.column_config.SelectboxColumn("Produk WMS (PN — Nama)", options=opsi_tampil, width="medium"),
                 "Qty (pcs)": st.column_config.NumberColumn("Qty (pcs)", min_value=0, step=100, format="%d",
                                                            help="Total kebutuhan customer, termasuk yang dari Area Oke Sortir."),
+                "Jenis Qty": st.column_config.SelectboxColumn(
+                    "Jenis Qty", options=list(_plot.LABEL_MODE.values()), required=True, width="small",
+                    help="Sisa space = perkiraan, truk boleh diisi kurang atau lebih (maks 2x). All stok = kirim semua stok."),
                 "Catatan": st.column_config.TextColumn("Catatan", width="medium"),
                 "Status": st.column_config.TextColumn("Status cocok", width="medium"),
                 "_kunci": None,
             },
-            column_order=["Ikut", "Customer", "Qty (pcs)", "Produk WMS", "Dari CSD", "Status", "Catatan"],
+            column_order=["Ikut", "Customer", "Qty (pcs)", "Jenis Qty", "Produk WMS", "Dari CSD", "Status", "Catatan"],
             disabled=["Dari CSD", "Status"],
             hide_index=True,
             use_container_width=True,
@@ -1731,10 +1753,12 @@ def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
 
         # ---------- Sisipan Area Oke Sortir: kotak per item (bukan kolom tabel) ----------
         k_editor = abs(hash(teks_csd)) % 10**8
+        mode_label = {v: k for k, v in _plot.LABEL_MODE.items()}
         opsi_sisip = {}
         for i_r, r_s in df_ed.iterrows():
             pn_s = clean_str(r_s.get("Produk WMS")).split(" — ")[0].upper()
-            if bool(r_s.get("Ikut")) and pn_s and not _ak.is_luar_rak(pn_s) and safe_int(r_s.get("Qty (pcs)"), 0) > 0:
+            if bool(r_s.get("Ikut")) and pn_s and not _ak.is_luar_rak(pn_s) and (
+                    safe_int(r_s.get("Qty (pcs)"), 0) > 0 or mode_label.get(clean_str(r_s.get("Jenis Qty"))) == _plot.MODE_ALL):
                 opsi_sisip[f"{clean_str(r_s.get('Customer'))} · {nama_pn.get(pn_s, pn_s)}"] = i_r
         sisip_map, area_map = {}, {}
         if opsi_sisip:
@@ -1791,7 +1815,9 @@ def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
             pn = clean_str(r.get("Produk WMS")).split(" — ")[0].upper()
             cust = clean_str(r.get("Customer"))
             pcs = safe_int(r.get("Qty (pcs)"), 0)
-            if not pn or not cust or pcs <= 0:
+            mode_r = mode_label.get(clean_str(r.get("Jenis Qty")), "")
+            all_rak = mode_r == _plot.MODE_ALL and pn and not _ak.is_luar_rak(pn)  # qty = semua stok bebas di rak
+            if not pn or not cust or (pcs <= 0 and not all_rak):
                 err.append(f"Baris '{clean_str(r.get('Dari CSD'))}' belum lengkap (produk/customer/qty).")
                 continue
             # Lot barang Area Oke Sortir tidak diisi Admin: dilengkapi QC saat membuat COA
@@ -1800,8 +1826,10 @@ def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
             area_luar = clean_str(area_map.get(i_row)) or _plot.AREA_LUAR_RAK[0]
             k = (pn, cust.upper())
             if k not in agg:
-                agg[k] = {"pn": pn, "cust": cust, "pcs": 0, "cat": [], "kunci": [], "luar_items": []}
+                agg[k] = {"pn": pn, "cust": cust, "pcs": 0, "cat": [], "kunci": [], "luar_items": [], "mode": ""}
             agg[k]["pcs"] += pcs
+            if mode_r and agg[k]["mode"] != _plot.MODE_ALL:
+                agg[k]["mode"] = mode_r
             if q_luar > 0:
                 sudah_l = next((x for x in agg[k]["luar_items"] if x["lot"] == lot_luar and x.get("area") == area_luar), None)
                 if sudah_l:
@@ -1813,15 +1841,30 @@ def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
             agg[k]["kunci"].append((r.get("_kunci"), clean_str(r.get("Dari CSD"))))
 
         rencana, tarik_per_pn = [], {}
+        # All stok = stok bebas dikurangi jadwal lain untuk item yang sama (di tempelan ini & yang sudah tersimpan di tanggal ini)
+        lain_pcs = {}
+        for a in agg.values():
+            if a["mode"] != _plot.MODE_ALL:
+                lain_pcs[a["pn"]] = lain_pcs.get(a["pn"], 0) + a["pcs"]
+        for (pn_l, cust_l), inf_l in isi_sudah_ada.items():
+            if (pn_l, cust_l) not in agg:
+                ip_l, ps_l = get_master_konversi(df_m, pn_l)
+                lain_pcs[pn_l] = lain_pcs.get(pn_l, 0) + inf_l["p"] * ip_l + inf_l["d"] * ps_l
         for k, a in agg.items():
             ip, ps = get_master_konversi(df_m, a["pn"])
             sat = get_satuan_kemasan(a["pn"])
             if ip <= 0:
                 err.append(f"`{a['pn']}`: Isi 1 Pallet (pcs) kosong di Master_Produk — jadwalkan lewat input manual di bawah.")
                 continue
-            hk_order = hitung_kebutuhan_palet_dus(a["pcs"], ip, ps)
             luar_unit = sum(x["qty"] for x in a["luar_items"])
             luar_pcs = luar_unit * ps if ps > 0 else 0
+            if a["mode"] == _plot.MODE_ALL and not _ak.is_luar_rak(a["pn"]):
+                a["pcs"] = max(0, hitung_ringkasan_stok_bebas_item(df_rak, a["pn"], ip, ps)["bebas_pcs"]
+                               - lain_pcs.get(a["pn"], 0)) + luar_pcs
+                if a["pcs"] <= 0:
+                    err.append(f"{a['cust']} · {a['pn']}: All stok, tetapi stok di rak kosong dan sisipan luar rak belum diisi.")
+                    continue
+            hk_order = hitung_kebutuhan_palet_dus(a["pcs"], ip, ps)
             if luar_unit > 0 and ps <= 0:
                 err.append(f"`{a['pn']}`: isi per {sat.lower()} kosong di Master_Produk — sisipan luar rak tidak bisa dihitung.")
                 continue
@@ -1859,7 +1902,8 @@ def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
                 tabel.append({
                     "Customer": a["cust"],
                     "Produk": f"{a['pn']} — {nama_pn.get(a['pn'], '')}",
-                    "Qty (pcs)": f"{a['pcs']:,}",
+                    "Qty (pcs)": ("± " if a["mode"] else "") + f"{a['pcs']:,}",
+                    "Jenis Qty": _plot.LABEL_MODE[a["mode"]],
                     "Tarikan rak": f"🍶 Area Botol: {a['ball']} ball (≈{a['p']}P" + (f" + {a['d']} ball)" if a["d"] else ")"),
                     "Stok rak (item ini)": "luar rak",
                     "Cek": "⚠️ Sudah terjadwal di tanggal ini" if a["ada"] else "🍶 Stok area botol belum didata",
@@ -1894,7 +1938,8 @@ def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
             tabel.append({
                 "Customer": a["cust"],
                 "Produk": f"{a['pn']} — {nama_pn.get(a['pn'], '')}",
-                "Qty (pcs)": f"{a['pcs']:,}",
+                "Qty (pcs)": ("± " if a["mode"] else "") + f"{a['pcs']:,}",
+                "Jenis Qty": _plot.LABEL_MODE[a["mode"]],
                 "Tarikan rak": (f"{a['p']}P" + (f" + {a['d']} {a['sat']}" if a["d"] else "") if ada_rak else "0") + luar_lbl,
                 "Stok rak (item ini)": (f"{stk['bebas_p']}P" + (f" + {stk['bebas_d']} {a['sat'].lower()}" if stk['bebas_d'] else "")
                                         if ada_rak else "-"),
@@ -1933,6 +1978,8 @@ def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
                         if a["luar_unit"]:
                             cat += f" | Rak: {a['p']}P" + (f"+{a['d']}{a['sat']}" if a["d"] else "")
                         cat += " | Sumber: Jadwal CSD"
+                        if a["mode"]:
+                            cat += " | " + _plot.buat_tag_mode(a["mode"])
                         if a["cat"]:
                             cat += " | CSD: " + "; ".join(a["cat"])
                         for it_l in a["luar_items"]:
