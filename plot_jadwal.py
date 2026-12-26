@@ -94,6 +94,49 @@ def label_sumber_luar(tag: dict) -> str:
     return "BOTOL" if is_tag_botol(tag) else "OKE SORTIR"
 
 
+# Jenis qty jadwal: "" = pasti, SISA SPACE = perkiraan (isi sisa ruang truk), ALL STOK = semua stok dikirim
+MODE_SISA = "SISA SPACE"
+MODE_ALL = "ALL STOK"
+LABEL_MODE = {"": "Pasti", MODE_SISA: "Sisa space", MODE_ALL: "All stok"}
+KELIPATAN_SISA_SPACE = 2          # sisa space boleh dimuat sampai 2x qty jadwal (sebatas lot yang di-approve)
+TANPA_BATAS = 10 ** 9
+_POLA_SISA = re.compile(r"\(?\s*sisa\s*space\s*\)?", re.IGNORECASE)
+_POLA_ALL = re.compile(r"\(?\s*(?:all|semua)\s*sto(?:c?k)s?\b\s*\)?", re.IGNORECASE)
+
+
+def deteksi_mode(teks: str) -> str:
+    if _POLA_ALL.search(str(teks or "")):
+        return MODE_ALL
+    return MODE_SISA if _POLA_SISA.search(str(teks or "")) else ""
+
+
+def tanpa_kata_mode(teks: str) -> str:
+    return _POLA_ALL.sub(" ", _POLA_SISA.sub(" ", str(teks or ""))).strip()
+
+
+def buat_tag_mode(mode: str) -> str:
+    return f"[QTY: {mode}]" if mode else ""
+
+
+def baca_mode(catatan: str) -> str:
+    m = re.findall(r"\[QTY:\s*(SISA SPACE|ALL STOK)\s*\]", str(catatan or ""), flags=re.IGNORECASE)
+    m = [x.upper() for x in m]
+    return MODE_ALL if MODE_ALL in m else (MODE_SISA if m else "")
+
+
+def batas_unit(mode: str, target_unit: int) -> int:
+    """Jumlah maksimal yang boleh dimuat / di-approve untuk satu target."""
+    if mode == MODE_ALL:
+        return TANPA_BATAS
+    return int(target_unit or 0) * (KELIPATAN_SISA_SPACE if mode == MODE_SISA else 1)
+
+
+def teks_order(pcs, mode: str = "") -> str:
+    if mode == MODE_ALL:
+        return "ALL STOK"
+    return ("± " if mode else "") + f"{fmt_pcs(pcs)} pcs"
+
+
 def buat_tag_luar_rak(qty_unit, satuan, lot="-", area="", qc="") -> str:
     teks = f"[OKE SORTIR: {int(qty_unit or 0)} {str(satuan or 'dus').strip().lower() or 'dus'} | Lot: {str(lot or '').strip() or '-'}"
     area_c = re.sub(r"[\[\]|]", " ", str(area or "")).strip()
@@ -263,6 +306,12 @@ def _font(size: int):
         return ImageFont.load_default()
 
 
+def _aman(teks) -> str:
+    """Buang emoji / simbol yang tidak ada di font server supaya tidak menjadi kotak kosong di gambar."""
+    t = str(teks).replace("→", "->").replace("⚠", "!").replace("\ufe0f", "")
+    return re.sub(r"\s+", " ", re.sub(r"[^\u0020-\u00ff\u2013\u2014\u2022\u2026]", "", t)).strip()
+
+
 def _lebar(draw, teks, font) -> int:
     try:
         return int(draw.textlength(str(teks), font=font))
@@ -319,7 +368,11 @@ def gambar_plot_png(blok_list: list, judul: str, subjudul: str = "", cap: str = 
 
     def sel(x0, y0, w, h, teks, isi, font, tebal=False, rata="kiri", warna_teks="black"):
         dr.rectangle([x0, y0, x0 + w, y0 + h], fill=isi, outline=WARNA_GARIS, width=1)
-        t = _potong(dr, teks, font, w - 12)
+        ukuran = getattr(font, "size", 20)
+        while ukuran > 14 and _lebar(dr, _aman(teks), font) > w - 12:  # teks panjang: kecilkan huruf dulu
+            ukuran -= 1
+            font = _font(int(ukuran))
+        t = _potong(dr, _aman(teks), font, w - 12)
         tw = _lebar(dr, t, font)
         tx = x0 + 6 if rata == "kiri" else x0 + (w - tw) // 2
         ty = y0 + (h - font.size) // 2 - 1 if hasattr(font, "size") else y0 + 8
