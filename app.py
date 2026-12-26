@@ -1548,6 +1548,60 @@ def _jalankan_undo_aksi():
     return True, ", ".join(sorted(lorong_set)) or "-"
 
 # ==========================================================
+# 5a. CEK GRUP LOT (1 shift = 1 grup untuk semua mesin) -> salah ketik lot ketahuan
+# ==========================================================
+_POLA_LOT_PRODUKSI = re.compile(r"^([1-9])([A-D])([1-3])(\d{6})$")
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def lot_produksi_shift_dari_data(shift: str, ddmmyy: str) -> list:
+    """Semua lot produksi (stok rak + log) pada shift & tanggal itu."""
+    lot_unik = set()
+    for tbl in (TBL_STOK_RAK, TBL_LOG_MUTASI):
+        try:
+            res = supabase.table(tbl).select("lot_number").ilike("lot_number", f"%{shift}{ddmmyy}%").limit(3000).execute()
+        except Exception:
+            continue
+        for r in res.data or []:
+            for bagian in str(r.get("lot_number") or "").upper().split("+"):
+                m = _POLA_LOT_PRODUKSI.match(bagian.strip())
+                if m and m.group(3) == shift and m.group(4) == ddmmyy:
+                    lot_unik.add(bagian.strip())
+    return sorted(lot_unik)
+
+
+def cek_grup_lot_admin(daftar_lot, key: str) -> bool:
+    """
+    Dalam 1 shift semua mesin memakai grup yang sama. Bila grup lot yang diisi berbeda dari grup lot lain
+    di shift & tanggal itu -> tampilkan peringatan + centang konfirmasi. True = boleh lanjut simpan.
+    """
+    janggal = []
+    for lot in daftar_lot or []:
+        for bagian in str(lot or "").upper().split("+"):
+            lot_c = re.sub(r"\s+", "", bagian)
+            m = _POLA_LOT_PRODUKSI.match(lot_c)
+            if not m:
+                continue
+            _, grup, shift, tgl = m.groups()
+            hitung = {}
+            for l_ada in lot_produksi_shift_dari_data(shift, tgl):
+                if l_ada != lot_c:
+                    hitung.setdefault(l_ada[1], []).append(l_ada)
+            if not hitung:
+                continue
+            g_mayor, contoh = max(hitung.items(), key=lambda kv: len(kv[1]))
+            if g_mayor != grup and len(hitung.get(grup, [])) < len(contoh):
+                janggal.append(
+                    f"Lot **{lot_c}**: shift {shift} tanggal {tgl[0:2]}/{tgl[2:4]}/{tgl[4:6]} dikerjakan grup "
+                    f"**{g_mayor}** (lot {', '.join(contoh[:3])}). Anda isi grup **{grup}**."
+                )
+    if not janggal:
+        return True
+    st.warning("⚠️ **Cek grup lot, mungkin salah ketik.**\n\n" + "\n".join(f"- {j}" for j in janggal))
+    return st.checkbox("Sudah dicek, lot sesuai label barang", key=key)
+
+
+# ==========================================================
 # 5b. INBOUND ADMIN DENGAN REKOMENDASI RAK (KONSEP LTIn, TANPA KUNCI SHIFT)
 # ==========================================================
 JENIS_INBOUND_ADMIN = {
@@ -1726,6 +1780,8 @@ def render_inbound_rekomendasi_admin(reset_key: int):
         return
     if total_slot == 0:
         st.info("Masukkan minimal 1 palet / pecahan.")
+        return
+    if not cek_grup_lot_admin([in_lot] + ([pc["lot_lama"]] if pc else []), key=f"rk_grup_ok_{reset_key}"):
         return
 
     # ---- 2. Rekomendasi Rak ----
@@ -2229,7 +2285,10 @@ with tab1:
                         sel_idx = opsi_gabung_labels.index(pilih_gabung_lbl) - 1
                         gabung_pecahan_target_idx = safe_int(kandidat_pecahan_rak[sel_idx].get('Pallet Ke'))
 
-                if st.button("🚀 Simpan Inbound", type="primary", use_container_width=True):
+                grup_ok_in = cek_grup_lot_admin(
+                    [in_lot_1, in_lot_2] if is_palet_campur else [in_lot], key=f"in_grup_ok_{reset_key}"
+                )
+                if st.button("🚀 Simpan Inbound", type="primary", use_container_width=True, disabled=not grup_ok_in):
                     in_part_clean = clean_str(in_part).upper()
                     in_produk_clean = clean_str(in_produk)
                     in_cat_final = clean_str(in_catatan_ops)
@@ -3832,7 +3891,14 @@ with tab7:
             key=f"alasan_kor_{kk}_{kb}"
         )
 
-        if st.button("💾 Simpan Perubahan Koreksi", type="primary"):
+        lot_sebelum_kor = set(df_kor['Lot Number'].astype(str).str.upper()) if not df_kor.empty else set()
+        lot_baru_kor = sorted({
+            clean_str(l).upper() for l in edited_kor_df.get('Lot Number', pd.Series(dtype=str)).tolist()
+            if clean_str(l) and clean_str(l).upper() not in lot_sebelum_kor
+        })
+        grup_ok_kor = cek_grup_lot_admin(lot_baru_kor, key=f"kor_grup_ok_{kk}_{kb}")
+
+        if st.button("💾 Simpan Perubahan Koreksi", type="primary", disabled=not grup_ok_kor):
             if not edited_kor_df.equals(df_kor):
                 df_master_kor = load_master_produk()
                 raw_edited_records = edited_kor_df.to_dict('records')
