@@ -790,7 +790,8 @@ def render_lot_area_sortir(rows_coa: list, lot_qty: list, df_master: pd.DataFram
         return lot_qty, True
     pn_s = clean_str(rows_s[0].get("Part Number Asli") or rows_s[0].get("Part Number")).upper()
     sat_s = get_satuan_kemasan(pn_s)
-    _, pcs_sat = get_master_konversi(df_master, pn_s)
+    isi_plt_s, pcs_sat = get_master_konversi(df_master, pn_s)
+    upp_s = int(round(isi_plt_s / pcs_sat)) if isi_plt_s > 0 and pcs_sat > 0 else 0
     pcs_sortir = sum(safe_int(r.get("Total Pcs"), 0) for r in rows_s)
     n_sat = (pcs_sortir // pcs_sat) if pcs_sat > 0 else 0
     k_s = f"coa_sortir_{ks}"
@@ -814,7 +815,9 @@ def render_lot_area_sortir(rows_coa: list, lot_qty: list, df_master: pd.DataFram
             f"**📦 Dari Luar Rak (Area Oke Sortir / Botol) — {n_sat:,} {sat_s}** ({pcs_sortir:,} pcs) · lot diisi QC"
             if pcs_sat > 0 else f"**📦 Dari Luar Rak (Area Oke Sortir / Botol) — {pcs_sortir:,} pcs** · lot diisi QC"
         )
-        st.caption("Isi lot sesuai **Lembar Pengajuan COA**. 1 kotak = 1 lot. Lembar COA per tanggal produksi terbentuk otomatis.")
+        st.caption("Isi lot sesuai **Lembar Pengajuan COA**. 1 kotak = 1 lot (palet + " + sat_s.lower() + "). "
+                   "Lembar COA per tanggal produksi terbentuk otomatis."
+                   + (f" 1 palet = {upp_s} {sat_s.lower()}." if upp_s else ""))
         n_kotak = st.number_input("Jumlah lot", min_value=1, max_value=40, step=1,
                                   value=max(1, len(tersimpan)), key=f"{k_s}_n")
         with st.form(key=f"{k_s}_form", border=False):
@@ -825,12 +828,13 @@ def render_lot_area_sortir(rows_coa: list, lot_qty: list, df_master: pd.DataFram
                 with kol[i % 2]:
                     with st.container(border=True):
                         st.markdown(f"**Lot {i + 1}**")
-                        c1, c2 = st.columns([1.6, 1])
-                        lot_i = c1.text_input("No. Lot", value=awal[0], key=f"{k_s}_l{i}", placeholder="mis. 3B3231226",
-                                              label_visibility="collapsed")
-                        q_i = c2.number_input(sat_s.title(), min_value=0, step=1, value=int(awal[1]), key=f"{k_s}_q{i}",
-                                              label_visibility="collapsed")
-                        isian.append((re.sub(r"\s+", "", clean_str(lot_i)).upper(), int(q_i)))
+                        lot_i = st.text_input("No. Lot", value=awal[0], key=f"{k_s}_l{i}", placeholder="mis. 3B3231226")
+                        p_awal, d_awal = divmod(int(awal[1]), upp_s) if upp_s else (0, int(awal[1]))
+                        c1, c2 = st.columns(2)
+                        p_i = c1.number_input("Palet", min_value=0, step=1, value=int(p_awal), key=f"{k_s}_p{i}",
+                                              disabled=not upp_s)
+                        q_i = c2.number_input(sat_s.title(), min_value=0, step=1, value=int(d_awal), key=f"{k_s}_q{i}")
+                        isian.append((re.sub(r"\s+", "", clean_str(lot_i)).upper(), int(p_i) * upp_s + int(q_i)))
             terapkan = st.form_submit_button("✔ Terapkan lot", use_container_width=True)
         if terapkan:
             st.session_state[f"{k_s}_lot"] = [(l, q) for l, q in isian if l or q]
