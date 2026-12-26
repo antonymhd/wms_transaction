@@ -477,7 +477,10 @@ def status_awal_jadwal(qty_pallet, qty_pecahan, catatan_str: str) -> str:
     jadi langsung QC_APPROVED agar LTOut2 bisa menampilkannya sebagai "Siap Muat".
     Selain itu tetap PLOTTED seperti biasa.
     """
-    # Sejak approval luar rak oleh QC (jumlah yang boleh dimuat), jadwal 100% luar rak juga menunggu QC.
+    # Jadwal 100% luar rak (botol / Area Oke Sortir) menunggu QC meng-approve jumlahnya.
+    tags = extract_tag_luar_rak(catatan_str)
+    if safe_int(qty_pallet, 0) == 0 and safe_int(qty_pecahan, 0) == 0 and tags and all(e.get("qc") for e in tags):
+        return "QC_APPROVED"
     return "PLOTTED"
 
 # Format baku Lot Produksi: [Mesin 1-6][Grup A-D][Shift 1-3][DDMMYY]  -> contoh: 1A1201221
@@ -1577,7 +1580,7 @@ def susun_blok_plot_rencana(df_jadwal: pd.DataFrame, jk: str, df_rak: pd.DataFra
             sisa_per_pn[pn] = [[x, x["unit"]] for x in stok]
         antre = sisa_per_pn[pn]
 
-        rows = [(e["area"] or "Luar Rak", "OKE SORTIR", _plot.fmt_qty(0, e["qty"], e["satuan"])) for e in inf["luar"]]
+        rows = [(e["area"] or "Luar Rak", _plot.label_sumber_luar(e), _plot.fmt_qty(0, e["qty"], e["satuan"])) for e in inf["luar"]]
         butuh = inf["sisa_u"]
         dipakai, tutup, i_akhir = [], 0, -1
         for i, (x, sisa) in enumerate(antre):
@@ -1937,7 +1940,7 @@ def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
                             cat += " | " + buat_tag_luar_rak(it_l["qty"], a["sat"], it_l["lot"], it_l.get("area", ""))
                         if a["luar"]:
                             # Botol: 100% dari area luar rak -> target rak 0 + tag luar rak (status langsung Siap Muat)
-                            cat += " | Area Botol | " + buat_tag_luar_rak(a["ball"], "ball", "-", "Area Botol")
+                            cat += " | Area Botol | " + _plot.buat_tag_luar_rak(a["ball"], "ball", "-", "Area Botol")
                         j_op = upsert_jadwal_pengiriman_ppic(
                             jadwal_kirim=tgl_str, target_penerima=a["cust"], part_number=a["pn"], nama_produk=nm,
                             qty_pallet=0 if a["luar"] else a["p"], qty_pecahan=0 if a["luar"] else a["d"],
