@@ -1841,10 +1841,11 @@ def rekomendasi_lot_urutan_ambil(df_rak: pd.DataFrame, pn: str, customer_rows: l
         for key, g_l in df_rak[df_rak['Part Number'] != ""].groupby(['Kolom', 'Baris'])
     }
     baris = []
+    kunci_hold_rek = _hold.kunci_hold(daftar_hold_aktif_rqc())
     for (kol, bar, lot), grp in sub.groupby(['Kolom', 'Baris', 'Lot Number']):
         lot_c = clean_str(lot) or "-"
-        if lot_c in skip_lots:
-            continue
+        if lot_c in skip_lots or _hold.lot_dihold(pn_c, lot_c, kunci_hold_rek):
+            continue  # lot HOLD tidak boleh diambil -> tidak dihitung sebagai stok rekomendasi
         p_tot, d_tot = 0, 0
         for _, r in grp.iterrows():
             du, dp, _ = parse_keterangan_stok(r.get('Keterangan', ''))
