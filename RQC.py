@@ -9,6 +9,7 @@ import streamlit as st
 import aturan_kemasan as _ak
 import hold_lot as _hold
 import aturan_ambil as _ambil
+import plot_jadwal as _plot
 from supabase import Client, create_client
 
 # ==========================================================
@@ -333,13 +334,12 @@ def extract_oke_sortir_tags(catatan_str: str) -> list:
     if not s:
         return []
     labels = []
-    for m in re.finditer(
-        r'\[OKE SORTIR:\s*(\d+)\s*([A-Za-z]+)(?:\s*\|\s*Lot:\s*([^\]]+))?\]',
-        s,
-        flags=re.IGNORECASE,
-    ):
-        lot_v = clean_str(m.group(3)) or "-"
-        labels.append(f"{safe_int(m.group(1), 0)} {clean_str(m.group(2)).lower()} (Lot {lot_v})")
+    for e in _plot.baca_tag_luar_rak(s):
+        labels.append(
+            f"{e['qty']} {e['satuan']}" + (f" @{e['area']}" if e["area"] else "")
+            + (f" (Lot {e['lot']})" if e["lot"] != "-" else "")
+            + (" ✅" if e["qc"] else " ⏳ belum approve")
+        )
     return labels
 
 
@@ -1221,6 +1221,200 @@ def sinkronkan_approval_rak_banyak_lot(
     return snapshot_kolom_acc
 
 
+
+# ==========================================================
+# APPROVAL BARANG LUAR RAK (jumlah yang boleh dimuat). Sisa yang tidak di-approve -> ditambahkan ke target rak.
+# ==========================================================
+def _kunci_tag_baru(catatan: str, tag_lama: str, tag_baru: str) -> str:
+    return clean_str(catatan).replace(tag_lama, tag_baru, 1)
+
+
+def terapkan_approval_luar_rak(j_id, tag_lama: dict, qty_approve: int, pic: str, batal: bool = False):
+    """
+    Approve (atau batalkan approval) 1 tag luar rak di jadwal j_id.
+    Return (ok, pesan).
+    """
+    res = (supabase.table(TBL_JADWAL_PENGIRIMAN)
+           .select("id,part_number,catatan,qty_pallet,qty_pecahan,qty_pcs,status").eq("id", j_id).execute())
+    if not res.data:
+        return False, "Jadwal tidak ditemukan."
+    row = res.data[0]
+    cat = clean_str(row.get("catatan"))
+    if tag_lama["raw"] not in cat:
+        return False, "Data jadwal baru saja berubah. Muat ulang halaman lalu ulangi."
+    pn = clean_str(row.get("part_number")).upper()
+    isi_p, pcs_s = get_master_konversi(pn)
+    upp = int(round(isi_p / pcs_s)) if isi_p > 0 and pcs_s > 0 else 0
+    qp, qd, qpcs = safe_int(row.get("qty_pallet"), 0), safe_int(row.get("qty_pecahan"), 0), safe_int(row.get("qty_pcs"), 0)
+    tgt_lama = qp * upp + qd if upp > 0 else qd
+
+    m_asal = re.search(r"\(jadwal\s*(\d+)\)", tag_lama.get("qc") or "")
+    if batal:
+        qty_asal = safe_int(m_asal.group(1), tag_lama["qty"]) if m_asal else tag_lama["qty"]
+        selisih = -(qty_asal - tag_lama["qty"])          # kembalikan tambahan target rak
+        tag_baru = _plot.buat_tag_luar_rak(qty_asal, tag_lama["satuan"], tag_lama["lot"], tag_lama["area"], "")
+    else:
+        qty_asal = tag_lama["qty"]
+        q_ok = max(0, min(int(qty_approve), qty_asal))
+        selisih = qty_asal - q_ok                         # tambahan target rak
+        stempel = f"{pic} {get_waktu_jkt().strftime('%d/%m %H:%M')}" + (f" (jadwal {qty_asal})" if selisih else "")
+        tag_baru = _plot.buat_tag_luar_rak(q_ok, tag_lama["satuan"], tag_lama["lot"], tag_lama["area"], stempel)
+
+    payload = {"catatan": _kunci_tag_baru(cat, tag_lama["raw"], tag_baru)}
+    pesan_botol = ""
+    if selisih and _ak.is_luar_rak(pn):
+        pesan_botol = " Barang ini tidak disimpan di rak, jadi sisanya tidak dialihkan ke rak."
+    elif selisih and upp > 0:
+        tgt_baru = max(0, tgt_lama + selisih)
+        payload["qty_pallet"], payload["qty_pecahan"] = divmod(tgt_baru, upp)
+        payload["qty_pcs"] = max(0, qpcs + selisih * pcs_s)
+    tgt_akhir = (safe_int(payload.get("qty_pallet"), qp) * upp + safe_int(payload.get("qty_pecahan"), qd)) if upp > 0 else 0
+    st_lama = clean_str(row.get("status")).upper()
+    semua_luar_ok = all(
+        e["qc"] for e in _plot.baca_tag_luar_rak(payload["catatan"])
+    )
+    if tgt_akhir == 0 and st_lama not in ("COMPLETED", "CANCELLED"):
+        payload["status"] = "QC_APPROVED" if (semua_luar_ok and not batal) else "PLOTTED"
+    elif tgt_lama == 0 and tgt_akhir > 0 and st_lama == "QC_APPROVED":
+        payload["status"] = "PLOTTED"                     # target rak baru muncul -> perlu approval lot rak
+    update_jadwal_pengiriman_fields(j_id, payload)
+    load_jadwal_aktif.clear()
+    if batal:
+        return True, "Approval luar rak dibatalkan." + pesan_botol
+    tambah = f" Sisa {selisih} {tag_lama['satuan']} ditambahkan ke target rak." if (selisih and not pesan_botol) else ""
+    return True, f"Luar rak di-approve {qty_asal - selisih} {tag_lama['satuan']}." + tambah + pesan_botol
+
+
+def render_approval_luar_rak(customer_rows: list, pic: str):
+    # Botol (Area Botol) langsung dimuat tanpa approval QC; transaksi OUT-nya tetap tercatat untuk COA
+    daftar = [(c, e) for c in customer_rows for e in _plot.baca_tag_luar_rak(c.get("Catatan"))
+              if not _plot.is_tag_botol(e) and not _ak.is_luar_rak(c.get("Part Number"))]
+    if not daftar:
+        return
+    with st.container(border=True):
+        st.markdown("**📦 Approval Barang Luar Rak**")
+        st.caption("Jumlah yang di-approve boleh dimuat Outbound. Bila kurang dari jadwal, sisanya otomatis ditambahkan ke target rak.")
+        for i_l, (c, e) in enumerate(daftar):
+            kunci = f"{c.get('id')}_{i_l}"
+            lbl = (f"**{clean_str(c.get('Target Penerima'))}** · {e['area'] or 'Luar rak'}: "
+                   f"**{e['qty']} {e['satuan']}**")
+            if e["qc"]:
+                c1, c2 = st.columns([3.2, 1])
+                c1.markdown(f"✅ {lbl} — approved {e['qc']}")
+                if c2.button("↩️ Batal", key=f"btn_batal_luar_{kunci}", use_container_width=True,
+                             help="Batalkan approval (hanya bila barang belum dimuat)."):
+                    ok, msg = terapkan_approval_luar_rak(c.get("id"), e, e["qty"], pic, batal=True)
+                    (st.toast if ok else st.error)(msg)
+                    if ok:
+                        st.rerun()
+            else:
+                c1, c2, c3 = st.columns([2.4, 1, 0.8])
+                c1.markdown(f"⏳ {lbl}")
+                q = c2.number_input("Approve", min_value=0, max_value=int(e["qty"]), value=int(e["qty"]), step=1,
+                                    key=f"num_luar_{kunci}", label_visibility="collapsed")
+                if c3.button("✔", key=f"btn_app_luar_{kunci}", type="primary", use_container_width=True):
+                    ok, msg = terapkan_approval_luar_rak(c.get("id"), e, int(q), pic)
+                    (st.toast if ok else st.error)(msg)
+                    if ok:
+                        st.rerun()
+
+
+# ==========================================================
+# GAMBAR PLOT APPROVED QC (dibagikan QC ke operator sebagai acuan ambil)
+# ==========================================================
+def susun_blok_plot_approved(df_jadwal: pd.DataFrame, jk: str, df_rak: pd.DataFrame) -> list:
+    sub = df_jadwal[(df_jadwal["Jadwal Kirim"] == jk)
+                    & (~df_jadwal["Status"].str.upper().isin(["CANCELLED", "BATAL", "COMPLETED"]))].copy()
+    if sub.empty:
+        return []
+    urut_cust = {}
+    for _, r in sub.sort_values("id").iterrows():
+        urut_cust.setdefault(clean_str(r["Target Penerima"]).upper(), len(urut_cust))
+    sub["_u"] = sub["Target Penerima"].apply(lambda c: urut_cust.get(clean_str(c).upper(), 999))
+    records = df_rak.to_dict("records") if not df_rak.empty else []
+    kunci_hold = _hold.kunci_hold(daftar_hold_aktif_rqc())
+    terpakai, warna_pn, blok = {}, {}, []
+    for r in sub.sort_values(["_u", "id"]).to_dict("records"):
+        pn = clean_str(r.get("Part Number")).upper()
+        cust = clean_str(r.get("Target Penerima"))
+        isi_p, pcs_s = get_master_konversi(pn)
+        upp = int(round(isi_p / pcs_s)) if isi_p > 0 and pcs_s > 0 else 0
+        sat = get_satuan_kemasan(pn)
+        warna_pn.setdefault(pn, len(warna_pn))
+        lots_ok = {clean_str(x.get("lot_number")) for x in parse_json_list(r.get("approved_lots")) if clean_str(x.get("lot_number"))}
+
+        def _boleh(row, _pn=pn, _lots=lots_ok, _jk=jk, _c=cust):
+            jk_s, tp_s = clean_str(row.get("Jadwal Kirim")), clean_str(row.get("Target Penerima"))
+            if not ((jk_s == "" and tp_s == "") or (jk_s == _jk and tp_s == _c)):
+                return False
+            lot_r = clean_str(row.get("Lot Number"))
+            return lot_r in _lots and not _hold.lot_dihold(_pn, lot_r, kunci_hold)
+
+        luar = _plot.baca_tag_luar_rak(r.get("Catatan"))
+        rows = []
+        for e in luar:
+            if e["qc"] or _plot.is_tag_botol(e):
+                rows.append((e["area"] or "Luar Rak", _plot.label_sumber_luar(e), _plot.fmt_qty(0, e["qty"], e["satuan"])))
+            else:
+                rows.append((e["area"] or "Luar Rak", "⏳ belum approve", _plot.fmt_qty(0, e["qty"], e["satuan"])))
+        tgt_u = safe_int(r.get("Qty_Pallet"), 0) * upp + safe_int(r.get("Qty_Pecahan"), 0)
+        real_u = safe_int(r.get("Realisasi_Pallet"), 0) * upp + safe_int(r.get("Realisasi_Pecahan"), 0)
+        butuh = max(0, tgt_u - real_u)
+        tutup = 0
+        if butuh > 0 and lots_ok:
+            for x in _plot.stok_rak_item(records, pn, upp, boleh=_boleh):
+                if tutup >= butuh:
+                    break
+                sisa_x = x["unit"] - terpakai.get(x["uid"], 0)
+                if sisa_x <= 0:
+                    continue
+                ambil = min(sisa_x, butuh - tutup)
+                terpakai[x["uid"]] = terpakai.get(x["uid"], 0) + ambil
+                tutup += ambil
+                p_a, d_a = (divmod(ambil, upp) if upp > 0 else (0, ambil))
+                rows.append((_plot.lokasi_lapangan(x["kolom"], x["baris"], x["sisi"]),
+                             _plot.label_lot(x["lot"], x["catatan"], x["nama"]),
+                             _plot.fmt_qty(p_a, d_a, sat)))
+        catatan = ""
+        if butuh > tutup:
+            kurang = butuh - tutup
+            p_k, d_k = (divmod(kurang, upp) if upp > 0 else (0, kurang))
+            catatan = (f"⚠ Approved rak belum cukup, kurang {_plot.fmt_qty(p_k, d_k, sat)}" if lots_ok
+                       else f"⚠ Lot rak belum di-approve ({_plot.fmt_qty(p_k, d_k, sat)})")
+        order_pcs = safe_int(r.get("Qty_Pcs"), 0) + sum(e["qty"] for e in luar) * pcs_s
+        nama = clean_str(r.get("Nama Produk")) or pn
+        blok.append({
+            "customer": cust.upper(), "qty": f"{_plot.fmt_pcs(order_pcs)} pcs",
+            "produk": nama.upper() + (f"  @{upp} {_plot.satuan_label(sat)}/P" if upp else ""),
+            "warna_idx": warna_pn[pn], "baris": rows, "catatan": catatan,
+        })
+    return blok
+
+
+def render_plot_approved(df_jadwal: pd.DataFrame, df_rak: pd.DataFrame, daftar_tgl: list, pic: str):
+    with st.expander("🖼️ Gambar Plot APPROVED QC (untuk dibagikan ke operator)", expanded=False):
+        if not daftar_tgl:
+            st.info("Belum ada jadwal aktif.")
+            return
+        jk = st.selectbox("Tanggal kirim", daftar_tgl, key="plot_app_tgl")
+        st.caption("Isi gambar: luar rak yang di-approve, lalu lokasi & lot rak yang di-approve dengan jumlah yang diambil.")
+        if st.button("🖼️ Buat Gambar APPROVED", type="primary", use_container_width=True, key="btn_plot_approved"):
+            blok = susun_blok_plot_approved(df_jadwal, jk, df_rak)
+            if not blok:
+                st.session_state.pop("plot_approved_png", None)
+                st.warning("Tidak ada jadwal aktif di tanggal ini.")
+            else:
+                st.session_state["plot_approved_png"] = (jk, _plot.gambar_plot_png(
+                    blok, f"PLOT PENGAMBILAN — Kirim {jk}",
+                    "Qty = jumlah yang diambil • Acuan ambil tetap aplikasi Outbound",
+                    f"APPROVED QC • {pic} • {get_waktu_jkt().strftime('%d-%m-%Y %H:%M')} WIB", (0, 128, 0),
+                ))
+        hasil = st.session_state.get("plot_approved_png")
+        if hasil and hasil[0] == jk:
+            st.image(hasil[1], use_container_width=True)
+            st.download_button("⬇️ Unduh Gambar (PNG)", data=hasil[1], file_name=f"Plot_Approved_QC_{jk}.png",
+                               mime="image/png", use_container_width=True, key="dl_plot_approved")
+
 def segarkan_baris_jadwal(customer_rows: list) -> list:
     """
     Membaca ulang approved_lots / skipped_lots / status langsung dari database sebelum diubah,
@@ -1996,6 +2190,8 @@ if st.session_state['rqc_slide'] == 1:
         key=lambda d: datetime.strptime(d, "%d-%m-%Y") if re.fullmatch(r'\d{2}-\d{2}-\d{4}', d) else datetime(2099, 12, 31)
     )
 
+    render_plot_approved(df_jadwal_all, df_rak_all, daftar_tgl, pic_audit_stamp)
+
     pilih_tgl_filter = st.selectbox(
         "📅 Tanggal Jadwal Kirim:",
         options=["Semua Tanggal Aktif"] + daftar_tgl,
@@ -2254,6 +2450,8 @@ else:
                 f"</div>"
             )
         st.markdown("".join(cust_cards_html), unsafe_allow_html=True)
+
+    render_approval_luar_rak(customer_rows, pic_audit_stamp)
 
     # Cek GABUNGAN semua customer item ini (lot yang sama tidak dihitung dobel)
     kurang_total_item = hitung_kekurangan_total_item(
