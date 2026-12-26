@@ -10,6 +10,7 @@ import io
 import json
 import copy
 import koreksi_transaksi as kt
+import plot_jadwal as _plot
 import math
 import hmac
 import html
@@ -428,26 +429,15 @@ def upsert_jadwal_pengiriman_ppic(
 # Tag `[OKE SORTIR: X dus/sak | Lot: Y]` di kolom `catatan` sudah dibaca oleh LTOut2
 # (banner "Wajib muat dari Area Oke Sortir") dan oleh RQC, jadi tidak perlu kolom DB baru.
 # ----------------------------------------------------------
-def buat_tag_luar_rak(qty_unit: int, satuan: str, lot: str) -> str:
-    return f"[OKE SORTIR: {safe_int(qty_unit, 0)} {clean_str(satuan).lower() or 'dus'} | Lot: {clean_str(lot) or '-'}]"
+def buat_tag_luar_rak(qty_unit: int, satuan: str, lot: str, area: str = "") -> str:
+    return _plot.buat_tag_luar_rak(safe_int(qty_unit, 0), clean_str(satuan) or "dus", clean_str(lot) or "-", area)
 
 def extract_tag_luar_rak(catatan_str: str) -> list:
     """Membaca semua sisipan luar rak dari catatan jadwal -> [{'qty', 'satuan', 'lot'}]."""
     s = clean_str(catatan_str)
     if not s:
         return []
-    hasil = []
-    for m in re.finditer(
-        r'\[OKE SORTIR:\s*(\d+)\s*([A-Za-z]+)(?:\s*\|\s*Lot:\s*([^\]]+))?\]',
-        s,
-        flags=re.IGNORECASE,
-    ):
-        hasil.append({
-            "qty": safe_int(m.group(1), 0),
-            "satuan": clean_str(m.group(2)).lower() or "dus",
-            "lot": clean_str(m.group(3)) or "-",
-        })
-    return hasil
+    return _plot.baca_tag_luar_rak(s)
 
 @st.cache_data(ttl=120, show_spinner=False)
 def riwayat_hold_qc_item(part_number: str) -> pd.DataFrame:
@@ -487,8 +477,7 @@ def status_awal_jadwal(qty_pallet, qty_pecahan, catatan_str: str) -> str:
     jadi langsung QC_APPROVED agar LTOut2 bisa menampilkannya sebagai "Siap Muat".
     Selain itu tetap PLOTTED seperti biasa.
     """
-    if safe_int(qty_pallet, 0) == 0 and safe_int(qty_pecahan, 0) == 0 and extract_tag_luar_rak(catatan_str):
-        return "QC_APPROVED"
+    # Sejak approval luar rak oleh QC (jumlah yang boleh dimuat), jadwal 100% luar rak juga menunggu QC.
     return "PLOTTED"
 
 # Format baku Lot Produksi: [Mesin 1-6][Grup A-D][Shift 1-3][DDMMYY]  -> contoh: 1A1201221
@@ -538,7 +527,11 @@ def format_ringkas_luar_rak(catatan_str: str) -> str:
     entries = extract_tag_luar_rak(catatan_str)
     if not entries:
         return "-"
-    return ", ".join(f"{e['qty']} {e['satuan']} (Lot {e['lot']})" for e in entries)
+    return ", ".join(
+        f"{e['qty']} {e['satuan']}" + (f" @{e['area']}" if e.get('area') else "") + (f" (Lot {e['lot']})" if e['lot'] != "-" else "")
+        + (" ✅QC" if e.get("qc") else " ⏳QC")
+        for e in entries
+    )
 
 def clear_all_rak_caches():
     st.cache_data.clear()
@@ -1465,6 +1458,185 @@ def simpan_alias_csd(pasangan: dict, contoh: dict):
         st.toast(f"⚠️ Kamus pencocokan belum tersimpan ({e})", icon="⚠️")
 
 
+
+# ----------------------------------------------------------
+# PIVOT JADWAL + GAMBAR PLOT RENCANA (untuk dibagikan Admin ke grup sebelum approval QC)
+# ----------------------------------------------------------
+LABEL_STATUS_JADWAL = {
+    "PLOTTED": "⏳ Menunggu QC",
+    "QC_APPROVED": "✅ Approved QC",
+    "COMPLETED": "🚚 Selesai",
+    "IN_STAGING": "📦 Staging",
+}
+
+
+def _tgl_kirim_key(jk: str):
+    try:
+        return datetime.strptime(clean_str(jk), "%d-%m-%Y")
+    except ValueError:
+        return datetime.max
+
+
+def _baris_jadwal_tanggal(df_jadwal: pd.DataFrame, jk: str) -> pd.DataFrame:
+    sub = df_jadwal[(df_jadwal["Jadwal Kirim"] == jk) & (~df_jadwal["Status"].str.upper().isin(["CANCELLED", "BATAL"]))].copy()
+    if sub.empty:
+        return sub
+    urut_cust = {}
+    for _, r in sub.sort_values("id").iterrows():
+        urut_cust.setdefault(clean_str(r["Target Penerima"]).upper(), len(urut_cust))
+    sub["_urut_cust"] = sub["Target Penerima"].apply(lambda c: urut_cust.get(clean_str(c).upper(), 999))
+    return sub.sort_values(["_urut_cust", "id"])
+
+
+def _info_baris_jadwal(r, df_m) -> dict:
+    pn = clean_str(r.get("Part Number")).upper()
+    ip, ps = get_master_konversi(df_m, pn)
+    upp = int(round(ip / ps)) if ip > 0 and ps > 0 else 0
+    sat = get_satuan_kemasan(pn)
+    luar = _plot.baca_tag_luar_rak(r.get("Catatan", ""))
+    luar_unit = sum(e["qty"] for e in luar)
+    tgt_u = safe_int(r.get("Qty_Pallet"), 0) * upp + safe_int(r.get("Qty_Pecahan"), 0)
+    real_u = safe_int(r.get("Realisasi_Pallet"), 0) * upp + safe_int(r.get("Realisasi_Pecahan"), 0)
+    order_pcs = safe_int(r.get("Qty_Pcs"), 0) + luar_unit * ps
+    return {"pn": pn, "upp": upp, "ps": ps, "sat": sat, "luar": luar, "luar_unit": luar_unit,
+            "tgt_u": tgt_u, "real_u": real_u, "sisa_u": max(0, tgt_u - real_u), "order_pcs": order_pcs}
+
+
+def _fmt_unit(unit: int, upp: int, sat: str) -> str:
+    if unit <= 0:
+        return "-"
+    return _plot.fmt_qty(unit // upp, unit % upp, sat) if upp > 0 else _plot.fmt_qty(0, unit, sat)
+
+
+def render_pivot_jadwal(df_jadwal: pd.DataFrame, jk: str, df_m: pd.DataFrame):
+    sub = _baris_jadwal_tanggal(df_jadwal, jk)
+    if sub.empty:
+        st.info("Belum ada jadwal di tanggal ini.")
+        return
+    th = "border:1px solid #999;padding:6px 8px;background:#FFC000;text-align:center;"
+    td = "border:1px solid #bbb;padding:5px 8px;"
+    baris_html, total_pcs = [], 0
+    for cust, g in sub.groupby("_urut_cust", sort=True):
+        rows = g.to_dict("records")
+        infos = [_info_baris_jadwal(r, df_m) for r in rows]
+        tot_c = sum(i["order_pcs"] for i in infos)
+        total_pcs += tot_c
+        for j, (r, inf) in enumerate(zip(rows, infos)):
+            luar_txt = ", ".join(
+                f"{e['qty']} {_plot.satuan_label(e['satuan'])}" + (f" @{e['area']}" if e["area"] else "") + (" ✅" if e["qc"] else " ⏳")
+                for e in inf["luar"]
+            ) or "-"
+            status = LABEL_STATUS_JADWAL.get(clean_str(r.get("Status")).upper(), clean_str(r.get("Status")))
+            sel_cust = ""
+            if j == 0:
+                sel_cust = (f"<td rowspan='{len(rows)}' style='{td}font-weight:700;vertical-align:top;background:#FFF2CC;'>"
+                            f"{html.escape(clean_str(r.get('Target Penerima')))}<br>"
+                            f"<span style='font-weight:400;font-size:12px'>{_plot.fmt_pcs(tot_c)} pcs</span></td>")
+            baris_html.append(
+                f"<tr>{sel_cust}"
+                f"<td style='{td}'>{html.escape(clean_str(r.get('Nama Produk')) or inf['pn'])}</td>"
+                f"<td style='{td}text-align:right'>{_plot.fmt_pcs(inf['order_pcs'])}</td>"
+                f"<td style='{td}text-align:center'>{_fmt_unit(inf['tgt_u'], inf['upp'], inf['sat'])}</td>"
+                f"<td style='{td}text-align:center'>{html.escape(luar_txt)}</td>"
+                f"<td style='{td}text-align:center'>{_fmt_unit(inf['real_u'], inf['upp'], inf['sat'])}</td>"
+                f"<td style='{td}text-align:center'>{_fmt_unit(inf['sisa_u'], inf['upp'], inf['sat'])}</td>"
+                f"<td style='{td}text-align:center'>{status}</td></tr>"
+            )
+    kepala = "".join(f"<th style='{th}'>{h}</th>" for h in
+                     ["Customer", "Produk", "Order (pcs)", "Dari Rak", "Luar Rak", "Sudah Muat", "Sisa Rak", "Status"])
+    st.markdown(
+        f"<div style='overflow-x:auto'><table style='border-collapse:collapse;font-size:14px;width:100%'>"
+        f"<tr>{kepala}</tr>{''.join(baris_html)}"
+        f"<tr><td colspan='2' style='{td}font-weight:700;text-align:right;background:#FFF2CC'>TOTAL {html.escape(jk)}</td>"
+        f"<td style='{td}font-weight:700;text-align:right;background:#FFF2CC'>{_plot.fmt_pcs(total_pcs)}</td>"
+        f"<td colspan='5' style='{td}background:#FFF2CC'></td></tr></table></div>",
+        unsafe_allow_html=True,
+    )
+    st.caption("⏳ = luar rak belum di-approve QC · ✅ = sudah di-approve QC.")
+
+
+def susun_blok_plot_rencana(df_jadwal: pd.DataFrame, jk: str, df_rak: pd.DataFrame, df_m: pd.DataFrame, cadangan: int = 2) -> list:
+    sub = _baris_jadwal_tanggal(df_jadwal, jk)
+    sub = sub[~sub["Status"].str.upper().isin(["COMPLETED"])] if not sub.empty else sub
+    if sub.empty:
+        return []
+    records = df_rak.to_dict("records") if not df_rak.empty else []
+    kunci_hold = _hold.kunci_hold(daftar_hold_aktif_rx())
+    sisa_per_pn, warna_pn, blok = {}, {}, []
+
+    for r in sub.to_dict("records"):
+        inf = _info_baris_jadwal(r, df_m)
+        pn = inf["pn"]
+        warna_pn.setdefault(pn, len(warna_pn))
+        cust = clean_str(r.get("Target Penerima"))
+        if pn not in sisa_per_pn:
+            def _boleh(row, _pn=pn):
+                return (clean_str(row.get("Jadwal Kirim")) == "" and clean_str(row.get("Target Penerima")) == ""
+                        and not _hold.lot_dihold(_pn, row.get("Lot Number", ""), kunci_hold))
+            stok = _plot.stok_rak_item(records, pn, inf["upp"], boleh=_boleh)
+            sisa_per_pn[pn] = [[x, x["unit"]] for x in stok]
+        antre = sisa_per_pn[pn]
+
+        rows = [(e["area"] or "Luar Rak", "OKE SORTIR", _plot.fmt_qty(0, e["qty"], e["satuan"])) for e in inf["luar"]]
+        butuh = inf["sisa_u"]
+        dipakai, tutup, i_akhir = [], 0, -1
+        for i, (x, sisa) in enumerate(antre):
+            if tutup >= butuh:
+                break
+            if sisa <= 0:
+                continue
+            ambil = min(sisa, butuh - tutup)
+            antre[i][1] -= ambil
+            tutup += ambil
+            dipakai.append(x)
+            i_akhir = i
+        cad = [x for x, sisa in antre[i_akhir + 1:] if sisa > 0][:max(0, cadangan)] if butuh > 0 else []
+        for x in dipakai + cad:
+            rows.append((
+                _plot.lokasi_lapangan(x["kolom"], x["baris"], x["sisi"]),
+                _plot.label_lot(x["lot"], x["catatan"], x["nama"]),
+                _plot.fmt_qty(x["palet"], x["pecahan"], inf["sat"]),
+            ))
+        catatan = ""
+        if butuh > tutup:
+            catatan = f"⚠ Stok rak kurang {_fmt_unit(butuh - tutup, inf['upp'], inf['sat'])} → muat fresh dari produksi"
+        nama = clean_str(r.get("Nama Produk")) or pn
+        blok.append({
+            "customer": cust.upper(),
+            "qty": f"{_plot.fmt_pcs(inf['order_pcs'])} pcs",
+            "produk": nama.upper() + (f"  @{inf['upp']} {_plot.satuan_label(inf['sat'])}/P" if inf["upp"] else ""),
+            "warna_idx": warna_pn[pn],
+            "baris": rows,
+            "catatan": catatan,
+        })
+    return blok
+
+
+def render_plot_rencana(df_jadwal: pd.DataFrame, jk: str, df_rak: pd.DataFrame, df_m: pd.DataFrame):
+    c_p1, c_p2 = st.columns([1, 2])
+    cadangan = c_p1.number_input("Lokasi cadangan per item", min_value=0, max_value=5, value=2, step=1,
+                                 key="plot_rencana_cadangan",
+                                 help="Lokasi tambahan setelah stok cukup, supaya QC bisa memilih.")
+    c_p2.caption("Isi gambar: luar rak di atas, lalu lokasi rak sesuai urutan ambil. Qty = stok yang ada di lokasi itu.")
+    if st.button("🖼️ Buat Gambar Plot RENCANA", type="primary", use_container_width=True, key="btn_plot_rencana"):
+        blok = susun_blok_plot_rencana(df_jadwal, jk, df_rak, df_m, int(cadangan))
+        if not blok:
+            st.session_state.pop("plot_rencana_png", None)
+            st.warning("Tidak ada jadwal aktif di tanggal ini.")
+        else:
+            st.session_state["plot_rencana_png"] = (jk, _plot.gambar_plot_png(
+                blok, f"PLOT PENGAMBILAN — Kirim {jk}",
+                f"Dibuat Admin {get_waktu_jkt().strftime('%d-%m-%Y %H:%M')} WIB • Acuan ambil tetap aplikasi Outbound",
+                "RENCANA • belum approval QC", (200, 120, 0),
+            ))
+    hasil = st.session_state.get("plot_rencana_png")
+    if hasil and hasil[0] == jk:
+        st.image(hasil[1], use_container_width=True)
+        st.download_button(
+            "⬇️ Unduh Gambar (PNG)", data=hasil[1], file_name=f"Plot_Rencana_{jk}.png", mime="image/png",
+            use_container_width=True, key="dl_plot_rencana",
+        )
+
 def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
     with st.expander("📋 Tempel dari Jadwal CSD — banyak item & customer sekaligus", expanded=True):
         st.caption(
@@ -1561,7 +1733,7 @@ def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
             pn_s = clean_str(r_s.get("Produk WMS")).split(" — ")[0].upper()
             if bool(r_s.get("Ikut")) and pn_s and not _ak.is_luar_rak(pn_s) and safe_int(r_s.get("Qty (pcs)"), 0) > 0:
                 opsi_sisip[f"{clean_str(r_s.get('Customer'))} · {nama_pn.get(pn_s, pn_s)}"] = i_r
-        sisip_map = {}
+        sisip_map, area_map = {}, {}
         if opsi_sisip:
             pilih_sisip = st.multiselect(
                 "📦 Ada sisipan dari Area Oke Sortir? Pilih itemnya:",
@@ -1584,9 +1756,14 @@ def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
                                 f"Kebutuhan {pcs_s:,} pcs"
                                 + (f" = {pcs_s // ps_s:,} {sat_s} · 1 {sat_s} = {ps_s:,} pcs" if ps_s > 0 else "")
                             )
-                            sisip_map[i_r] = st.number_input(
-                                f"Dari Area Oke Sortir ({sat_s})", min_value=0, step=1, value=0,
+                            c_sq, c_sa = st.columns([1, 1.3])
+                            sisip_map[i_r] = c_sq.number_input(
+                                f"Jumlah ({sat_s})", min_value=0, step=1, value=0,
                                 key=f"csd_sisip_{k_editor}_{i_r}",
+                            )
+                            area_map[i_r] = c_sa.selectbox(
+                                "Area", _plot.AREA_LUAR_RAK, key=f"csd_sisip_area_{k_editor}_{i_r}",
+                                accept_new_options=True,
                             )
 
         # ---------- Ringkasan per customer × item + cek stok + cek jadwal yang sudah ada ----------
@@ -1617,16 +1794,17 @@ def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
             # Lot barang Area Oke Sortir tidak diisi Admin: dilengkapi QC saat membuat COA
             q_luar = safe_int(sisip_map.get(i_row), 0) if not _ak.is_luar_rak(pn) else 0
             lot_luar = "-"
+            area_luar = clean_str(area_map.get(i_row)) or _plot.AREA_LUAR_RAK[0]
             k = (pn, cust.upper())
             if k not in agg:
                 agg[k] = {"pn": pn, "cust": cust, "pcs": 0, "cat": [], "kunci": [], "luar_items": []}
             agg[k]["pcs"] += pcs
             if q_luar > 0:
-                sudah_l = next((x for x in agg[k]["luar_items"] if x["lot"] == lot_luar), None)
+                sudah_l = next((x for x in agg[k]["luar_items"] if x["lot"] == lot_luar and x.get("area") == area_luar), None)
                 if sudah_l:
                     sudah_l["qty"] += q_luar
                 else:
-                    agg[k]["luar_items"].append({"lot": lot_luar, "qty": q_luar})
+                    agg[k]["luar_items"].append({"lot": lot_luar, "qty": q_luar, "area": area_luar})
             if clean_str(r.get("Catatan")):
                 agg[k]["cat"].append(clean_str(r.get("Catatan")))
             agg[k]["kunci"].append((r.get("_kunci"), clean_str(r.get("Dari CSD"))))
@@ -1756,10 +1934,10 @@ def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
                             cat += " | CSD: " + "; ".join(a["cat"])
                         for it_l in a["luar_items"]:
                             # Tag luar rak (dibaca LTOut2 & RQC) — satu tag per lot, format sama dengan input manual
-                            cat += " | " + buat_tag_luar_rak(it_l["qty"], a["sat"], it_l["lot"])
+                            cat += " | " + buat_tag_luar_rak(it_l["qty"], a["sat"], it_l["lot"], it_l.get("area", ""))
                         if a["luar"]:
                             # Botol: 100% dari area luar rak -> target rak 0 + tag luar rak (status langsung Siap Muat)
-                            cat += " | Area Botol | " + buat_tag_luar_rak(a["ball"], "ball", "-")
+                            cat += " | Area Botol | " + buat_tag_luar_rak(a["ball"], "ball", "-", "Area Botol")
                         j_op = upsert_jadwal_pengiriman_ppic(
                             jadwal_kirim=tgl_str, target_penerima=a["cust"], part_number=a["pn"], nama_produk=nm,
                             qty_pallet=0 if a["luar"] else a["p"], qty_pecahan=0 if a["luar"] else a["d"],
@@ -1771,7 +1949,7 @@ def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
                         det = (f"Jadwal: {tgl_str} | Penerima: {a['cust']} | "
                                + (f"Area Botol (luar rak): {a['ball']} ball ({a['pcs']:,} pcs)" if a["luar"] else
                                   f"Target Rak: {a['p']}P" + (f"+{a['d']}{a['sat']}" if a["d"] else "") + f" ({a['tgt_pcs']:,} pcs)"
-                                  + (" | Luar Rak: " + ", ".join(f"{x['qty']} {a['sat'].lower()} (Lot {x['lot']})" for x in a["luar_items"])
+                                  + (" | Luar Rak: " + ", ".join(f"{x['qty']} {a['sat'].lower()} @{x.get('area') or '-'}" for x in a["luar_items"])
                                      if a["luar_items"] else ""))
                                + " | Sumber: Jadwal CSD")
                         catat_log_mutasi("JADWAL OUTBOUND", "JADWAL", "0", nm, a["pn"], "-",
@@ -3980,7 +4158,7 @@ if menu_rx == MENU_RX[3]:
                                     f"No. Lot **opsional** (isi kalau tahu, format baku `1A1201221`); bila kosong, lot diisi operator di LTOut2 saat muat."
                                 )
                             df_init_luar = pd.DataFrame([
-                                {"Nama Penerima": None, "Lot Number": "", f"Jumlah ({satuan_plot.title()})": 0}
+                                {"Nama Penerima": None, "Area": _plot.AREA_LUAR_RAK[0], "Lot Number": "", f"Jumlah ({satuan_plot.title()})": 0}
                             ])
                             edited_luar = st.data_editor(
                                 df_init_luar,
@@ -3990,6 +4168,9 @@ if menu_rx == MENU_RX[3]:
                                         options=nama_cust_valid,
                                         width="large",
                                         help="Kosongkan bila hanya ada 1 customer (otomatis diarahkan ke customer tersebut).",
+                                    ),
+                                    "Area": st.column_config.SelectboxColumn(
+                                        "Area", options=_plot.AREA_LUAR_RAK, required=True,
                                     ),
                                     "Lot Number": st.column_config.TextColumn(
                                         "No. Lot (opsional, isi kalau tahu)",
@@ -4030,12 +4211,13 @@ if menu_rx == MENU_RX[3]:
                                     lot_l = cek_lot["lot"]
                                     lot_info_map[lot_l] = cek_lot["info"]
                                 # Baris dobel (customer & lot sama) digabung jadi satu sisipan
+                                area_l = clean_str(r_l.get("Area")) or _plot.AREA_LUAR_RAK[0]
                                 daftar_cust = luar_rak_map.setdefault(nm_l.upper(), [])
-                                sudah_ada = next((x for x in daftar_cust if x["lot"] == lot_l), None)
+                                sudah_ada = next((x for x in daftar_cust if x["lot"] == lot_l and x.get("area") == area_l), None)
                                 if sudah_ada:
                                     sudah_ada["qty"] += q_l
                                 else:
-                                    daftar_cust.append({"lot": lot_l, "qty": q_l})
+                                    daftar_cust.append({"lot": lot_l, "qty": q_l, "area": area_l})
 
                             if lot_info_map:
                                 st.caption(
@@ -4182,7 +4364,7 @@ if menu_rx == MENU_RX[3]:
                                         cat_parts.append(clean_str(catatan_ppic_input))
                                     # Tag luar rak (dibaca LTOut2 & RQC) — satu tag per lot
                                     for it_l in co["luar_items"]:
-                                        cat_parts.append(buat_tag_luar_rak(it_l["qty"], satuan_plot, it_l["lot"]))
+                                        cat_parts.append(buat_tag_luar_rak(it_l["qty"], satuan_plot, it_l["lot"], it_l.get("area", "")))
                                     cat_jadwal_final = " | ".join(cat_parts)
 
                                     j_op = upsert_jadwal_pengiriman_ppic(
@@ -4240,11 +4422,24 @@ if menu_rx == MENU_RX[3]:
 
         # --- MONITOR PROGRES & PEMBATALAN JADWAL PENGIRIMAN ---
         st.divider()
-        st.subheader("📊 Daftar & Progres Jadwal Pengiriman (`jadwal_pengiriman`)")
+        st.subheader("📊 Jadwal Pengiriman")
         df_jadwal_mon = load_jadwal_pengiriman_from_supabase()
         if df_jadwal_mon.empty:
             st.info("Belum ada catatan jadwal pengiriman di tabel `jadwal_pengiriman`.")
         else:
+            aktif_tgl = df_jadwal_mon[~df_jadwal_mon["Status"].str.upper().isin(["CANCELLED", "BATAL"])]
+            opsi_tgl_pv = sorted({j for j in aktif_tgl["Jadwal Kirim"].tolist() if j}, key=_tgl_kirim_key)
+            if opsi_tgl_pv:
+                hari_ini_pv = get_waktu_jkt().replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
+                idx_pv = next((i for i, j in enumerate(opsi_tgl_pv) if _tgl_kirim_key(j) >= hari_ini_pv), len(opsi_tgl_pv) - 1)
+                tgl_pv = st.selectbox("Tanggal kirim", opsi_tgl_pv, index=idx_pv, key="pivot_tgl_kirim")
+                df_m_pv = load_master_produk()
+                tab_pv, tab_plot = st.tabs(["🧮 Pivot", "🖼️ Gambar Plot RENCANA"])
+                with tab_pv:
+                    render_pivot_jadwal(df_jadwal_mon, tgl_pv, df_m_pv)
+                with tab_plot:
+                    render_plot_rencana(df_jadwal_mon, tgl_pv, df, df_m_pv)
+            st.markdown("##### 📋 Tabel detail")
             c_mon_f1, c_mon_f2 = st.columns([1.4, 2])
             with c_mon_f1:
                 tampil_semua_jadwal = st.checkbox(
