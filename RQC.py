@@ -1263,7 +1263,7 @@ def terapkan_approval_luar_rak(j_id, tag_lama: dict, qty_approve: int, pic: str,
     payload = {"catatan": _kunci_tag_baru(cat, tag_lama["raw"], tag_baru)}
     pesan_botol = ""
     if selisih and _ak.is_luar_rak(pn):
-        pesan_botol = " Barang ini tidak disimpan di rak, jadi sisanya tidak dialihkan ke rak."
+        pesan_botol = " Botol dimuat & dicatat sesuai jumlah yang di-approve (tidak dialihkan ke rak)."
     elif selisih and upp > 0:
         tgt_baru = max(0, tgt_lama + selisih)
         payload["qty_pallet"], payload["qty_pecahan"] = divmod(tgt_baru, upp)
@@ -1286,14 +1286,13 @@ def terapkan_approval_luar_rak(j_id, tag_lama: dict, qty_approve: int, pic: str,
 
 
 def render_approval_luar_rak(customer_rows: list, pic: str):
-    # Botol (Area Botol) langsung dimuat tanpa approval QC; transaksi OUT-nya tetap tercatat untuk COA
-    daftar = [(c, e) for c in customer_rows for e in _plot.baca_tag_luar_rak(c.get("Catatan"))
-              if not _plot.is_tag_botol(e) and not _ak.is_luar_rak(c.get("Part Number"))]
+    daftar = [(c, e) for c in customer_rows for e in _plot.baca_tag_luar_rak(c.get("Catatan"))]
     if not daftar:
         return
     with st.container(border=True):
         st.markdown("**📦 Approval Barang Luar Rak**")
-        st.caption("Jumlah yang di-approve boleh dimuat Outbound. Bila kurang dari jadwal, sisanya otomatis ditambahkan ke target rak.")
+        st.caption("Jumlah yang di-approve boleh dimuat Outbound. Bila kurang dari jadwal, sisanya otomatis ditambahkan "
+                   "ke target rak (botol: dimuat sesuai jumlah approve saja).")
         for i_l, (c, e) in enumerate(daftar):
             kunci = f"{c.get('id')}_{i_l}"
             lbl = (f"**{clean_str(c.get('Target Penerima'))}** · {e['area'] or 'Luar rak'}: "
@@ -1353,7 +1352,7 @@ def susun_blok_plot_approved(df_jadwal: pd.DataFrame, jk: str, df_rak: pd.DataFr
         luar = _plot.baca_tag_luar_rak(r.get("Catatan"))
         rows = []
         for e in luar:
-            if e["qc"] or _plot.is_tag_botol(e):
+            if e["qc"]:
                 rows.append((e["area"] or "Luar Rak", _plot.label_sumber_luar(e), _plot.fmt_qty(0, e["qty"], e["satuan"])))
             else:
                 rows.append((e["area"] or "Luar Rak", "⏳ belum approve", _plot.fmt_qty(0, e["qty"], e["satuan"])))
