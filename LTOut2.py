@@ -251,6 +251,18 @@ def kumpulkan_oke_sortir_customer(df_jadwal_sub: pd.DataFrame) -> list:
 JENIS_LOG_LUAR_RAK = "OUTBOUND PENGIRIMAN (LUAR RAK)"
 
 
+def tampilkan_catatan_qc(df_jadwal: pd.DataFrame, jk: str, cust: str):
+    """Instruksi muat dari QC untuk customer ini (dibaca sebelum memuat)."""
+    if df_jadwal is None or df_jadwal.empty or "Catatan" not in df_jadwal.columns:
+        return
+    sub = df_jadwal[(df_jadwal["Jadwal Kirim"] == jk) & (df_jadwal["Target Penerima"] == cust)
+                    & (~df_jadwal["Status"].astype(str).str.upper().isin(["CANCELLED", "BATAL"]))]
+    baris = [(core.clean_str(r["Nama Produk"]), _plot.baca_catatan_qc(r["Catatan"])) for _, r in sub.iterrows()]
+    baris = [b for b in baris if b[1]]
+    if baris:
+        st.warning("📝 **Catatan QC**\n\n" + "\n".join(f"- {nm}: **{isi}**" for nm, isi in baris))
+
+
 def simpan_verifikasi_qc_lisan(items: list, nama_qc: str, operator_name: str) -> int:
     """
     QC sudah memeriksa barang luar rak tetapi belum menekan Approve di aplikasi QC: operator mencatat nama QC-nya.
@@ -1533,6 +1545,10 @@ def alokasi_prioritas_pecahan_item(
     entries.sort(key=lambda e: e.get("urutan", (9999, e["row"].get("Tgl_Sort"), e["idx"])))
 
     for ent in entries:
+        # Beberapa palet pecahan (mis. 15 + 8 sak) bukan palet utuh: kelebihannya diambil sebagai pecahan
+        if unit_per_palet > 0 and ent["delta_u"] == 0 and ent["auto_p"] > ent["max_p"]:
+            ent["auto_d"] += (ent["auto_p"] - ent["max_p"]) * unit_per_palet
+            ent["auto_p"] = ent["max_p"]
         ent["auto_chk"] = (ent["auto_p"] > 0 or ent["auto_d"] > 0)
 
     return entries
@@ -2579,6 +2595,9 @@ if st.session_state.slide == 1:
                         f"{terkirim_txt}"
                     )
 
+                if not completed_mode:
+                    tampilkan_catatan_qc(df_jadwal_ppic, pilih_jadwal, cust_name)
+
                 if c_inf.get("flex") and not completed_mode:
                     st.caption(f"🚚 **{c_inf['flex']}** — qty perkiraan, tutup dengan tombol *Truk penuh* setelah muat.")
 
@@ -2668,6 +2687,7 @@ elif st.session_state.slide == 2:
 
     st.markdown("### 🚚 2. Picking List Pengeluaran Barang")
     st.info(f"📅 **Jadwal Kirim:** `{jk_aktif}`  \n🏢 **Customer:** **{cust_aktif}**")
+    tampilkan_catatan_qc(df_jadwal_ppic, jk_aktif, cust_aktif)
     hold_aktif_rows = _hold.muat_hold_aktif(supabase)
 
     wl_aktif = bangunkan_peta_whitelist_rqc(df_jadwal_ppic, jk_aktif, cust_aktif)
@@ -2719,11 +2739,14 @@ elif st.session_state.slide == 2:
                 "Muat sesuai jumlah berikut. Tidak perlu mengisi lot: lot barang Area Oke Sortir dilengkapi QC saat membuat COA. "
                 "Tercatat KELUAR saat Anda konfirmasi muat truk ini."
             )
+            kunci_hold_luar = _hold.kunci_hold(hold_aktif_rows)
             for i_os, os_it in enumerate(oke_sortir_customer):
                 sudah_os = os_it.get("Ref") in ref_luar_sudah
                 tunggu_qc_os = not sudah_os and not core.clean_str(os_it.get("QC"))
+                hold_os = not sudah_os and _hold.lot_dihold(os_it["Part Number"], os_it.get("Lot Number", ""), kunci_hold_luar)
                 status_os = (
                     "✅ sudah tercatat dimuat" if sudah_os
+                    else "🛑 lot HOLD — jangan dimuat" if hold_os
                     else ("⏳ tunggu verifikasi QC — jangan dimuat dulu" if tunggu_qc_os else "✔ approved QC, belum dimuat")
                 )
                 # Konversi palet (1 palet = N dus/sak) agar operator cukup mengisi Palet + Dus/Sak per lot
@@ -2749,8 +2772,8 @@ elif st.session_state.slide == 2:
                     + (f" — 📍 **{os_it['Area']}**" if core.clean_str(os_it.get("Area")) else "")
                     + f" — *{status_os}*"
                 )
-                if tunggu_qc_os:
-                    luar_tunggu_qc.append(os_it)
+                if tunggu_qc_os or hold_os:
+                    luar_tunggu_qc.append(dict(os_it, Hold=hold_os))
                     continue
                 it_os = dict(os_it)
                 if os_it.get("Mode") and not sudah_os and safe_int(os_it.get("Qty"), 0) > 0:
@@ -2773,7 +2796,9 @@ elif st.session_state.slide == 2:
                 it_os["Lot Number"] = lot_jadwal if lot_jadwal and lot_jadwal != "-" else "-"
                 oke_sortir_final.append(it_os)
 
-            if luar_tunggu_qc:
+            # Sampel mengikuti keputusan lotnya & lot HOLD tidak bisa dilewati lewat verifikasi lisan
+            bisa_lisan = [x for x in luar_tunggu_qc if not x["Hold"] and not _plot.is_tag_sampel({"area": x.get("Area")})]
+            if bisa_lisan:
                 st.markdown("**QC sudah periksa barangnya, tapi belum approve di aplikasi?**")
                 nama_qc_lisan = st.text_input("Nama QC yang memeriksa", key="verif_qc_nama")
                 cek_qc_lisan = st.checkbox("Sudah diverifikasi QC", key="verif_qc_cek")
@@ -2781,14 +2806,14 @@ elif st.session_state.slide == 2:
                     if not cek_qc_lisan or len(core.clean_str(nama_qc_lisan)) < 3:
                         st.error("Isi nama QC dan centang **Sudah diverifikasi QC** dulu.")
                     else:
-                        n_v = simpan_verifikasi_qc_lisan(luar_tunggu_qc, nama_qc_lisan, st.session_state.operator)
+                        n_v = simpan_verifikasi_qc_lisan(bisa_lisan, nama_qc_lisan, st.session_state.operator)
                         if n_v:
                             core.kirim_notif_telegram(
                                 "⚠️ <b>RMS · VERIFIKASI QC LISAN</b>\n"
                                 f"🏢 {core.escape_html(cust_aktif)} ({core.escape_html(jk_aktif)})\n"
                                 f"👤 QC: {core.escape_html(core.clean_str(nama_qc_lisan))} • dicatat operator "
                                 f"{core.escape_html(st.session_state.operator)}\n"
-                                + "\n".join(f"• {core.escape_html(x['Nama Produk'])}: {core.escape_html(x['Label'])}" for x in luar_tunggu_qc)
+                                + "\n".join(f"• {core.escape_html(x['Nama Produk'])}: {core.escape_html(x['Label'])}" for x in bisa_lisan)
                             )
                         for k_v in ("verif_qc_nama", "verif_qc_cek"):
                             st.session_state.pop(k_v, None)
