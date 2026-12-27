@@ -189,7 +189,7 @@ def extract_oke_sortir_entries(catatan_str: str) -> list:
         if m_detail:
             e_t = m_detail[0]
             label_clean = (
-                f"{e_t['qty']} {e_t['satuan'].title()}"
+                (f"{e_t['qty']} {e_t['satuan'].title()}" if not _plot.is_skip_luar(e_t) else "🚫 SKIP QC")
                 + (f" @{e_t['area']}" if e_t["area"] else "")
                 + (f" (Lot: {e_t['lot']})" if e_t["lot"] != "-" else "")
             )
@@ -249,6 +249,34 @@ def kumpulkan_oke_sortir_customer(df_jadwal_sub: pd.DataFrame) -> list:
 
 
 JENIS_LOG_LUAR_RAK = "OUTBOUND PENGIRIMAN (LUAR RAK)"
+
+
+def simpan_verifikasi_qc_lisan(items: list, nama_qc: str, operator_name: str) -> int:
+    """
+    QC sudah memeriksa barang luar rak tetapi belum menekan Approve di aplikasi QC: operator mencatat nama QC-nya.
+    Tag di jadwal menjadi approved sesuai jumlah jadwal dengan keterangan "lisan". Return jumlah barang yang tersimpan.
+    """
+    nama = re.sub(r"[\[\]|()]", " ", core.clean_str(nama_qc)).strip()
+    stempel = f"{nama} {datetime.now(ZONA_WIB).strftime('%d/%m %H:%M')} - lisan, dicatat {core.clean_str(operator_name)}"
+    n = 0
+    for it in items:
+        res = (supabase.table(TBL_JADWAL_PENGIRIMAN).select("id,catatan,qty_pallet,qty_pecahan,status")
+               .eq("id", it["Jadwal ID"]).execute())
+        row = (res.data or [{}])[0]
+        cat = core.clean_str(row.get("catatan"))
+        if it["Raw"] not in cat:
+            continue  # QC baru saja memutuskan sendiri di aplikasinya: keputusan QC yang berlaku
+        tag = _plot.baca_tag_luar_rak(it["Raw"])[0]
+        cat_baru = cat.replace(
+            it["Raw"], _plot.buat_tag_luar_rak(tag["qty"], tag["satuan"], tag["lot"], tag["area"], stempel), 1)
+        payload = {"catatan": cat_baru, "updated_at": datetime.now(timezone.utc).isoformat()}
+        tanpa_rak = not (safe_int(row.get("qty_pallet"), 0) or safe_int(row.get("qty_pecahan"), 0))
+        if (tanpa_rak and core.clean_str(row.get("status")).upper() not in ("COMPLETED", "CANCELLED", "BATAL")
+                and all(t["qc"] for t in _plot.baca_tag_luar_rak(cat_baru))):
+            payload["status"] = "QC_APPROVED"
+        supabase.table(TBL_JADWAL_PENGIRIMAN).update(payload).eq("id", it["Jadwal ID"]).execute()
+        n += 1
+    return n
 POLA_LOT_BAKU = re.compile(r'^[1-6][A-D][1-3]\d{6}$')
 
 
@@ -2070,11 +2098,14 @@ def selesaikan_luar_rak_termuat(jk_aktif: str, cust_aktif: str) -> list:
         for rj in (res_j.data or []):
             if core.clean_str(rj.get("status")).upper() in ("CANCELLED", "BATAL", "COMPLETED"):
                 continue
-            if safe_int(rj.get("qty_pallet"), 0) or safe_int(rj.get("qty_pecahan"), 0):
+            tgt_r = (safe_int(rj.get("qty_pallet"), 0), safe_int(rj.get("qty_pecahan"), 0))
+            real_r = (safe_int(rj.get("realisasi_pallet"), 0), safe_int(rj.get("realisasi_pecahan"), 0))
+            if any(tgt_r) and (tgt_r > real_r or _plot.baca_mode(rj.get("catatan", ""))):
                 continue
-            n_tag = len(extract_oke_sortir_entries(rj.get("catatan", "")))
-            refs = {f"REF:J{rj['id']}-T{i}" for i in range(1, n_tag + 1)}
-            if refs and refs <= cek_ref_luar_rak_tercatat(sorted(refs)):
+            tags = extract_oke_sortir_entries(rj.get("catatan", ""))
+            # Tag yang di-skip QC (jumlah 0) tidak dimuat, jadi tidak ditunggu
+            refs = {f"REF:J{rj['id']}-T{i}" for i, t in enumerate(tags, start=1) if not (t.get("qc") and t["qty"] <= 0)}
+            if tags and refs <= cek_ref_luar_rak_tercatat(sorted(refs)):
                 snap.append(copy.deepcopy(rj))
                 supabase.table(TBL_JADWAL_PENGIRIMAN).update({
                     "status": "COMPLETED", "updated_at": datetime.now(timezone.utc).isoformat(),
@@ -2693,7 +2724,7 @@ elif st.session_state.slide == 2:
                 tunggu_qc_os = not sudah_os and not core.clean_str(os_it.get("QC"))
                 status_os = (
                     "✅ sudah tercatat dimuat" if sudah_os
-                    else ("⏳ menunggu approval QC — jangan dimuat dulu" if tunggu_qc_os else "✔ approved QC, belum dimuat")
+                    else ("⏳ tunggu verifikasi QC — jangan dimuat dulu" if tunggu_qc_os else "✔ approved QC, belum dimuat")
                 )
                 # Konversi palet (1 palet = N dus/sak) agar operator cukup mengisi Palet + Dus/Sak per lot
                 upp_os = 0 if _ak.is_luar_rak(os_it["Part Number"]) else get_konversi_palet_item(
@@ -2706,6 +2737,11 @@ elif st.session_state.slide == 2:
                     p_q, d_q = divmod(int(q_unit), upp_os)
                     return (f"{p_q}P" if p_q else "") + (" + " if p_q and d_q else "") + (f"{d_q} {sat_os}" if d_q or not p_q else "")
 
+                if not tunggu_qc_os and safe_int(os_it.get("Qty"), 0) <= 0:
+                    st.markdown(f"- 🚫 **{os_it['Nama Produk']}** (`{os_it['Part Number']}`)"
+                                + (f" — 📍 {os_it['Area']}" if core.clean_str(os_it.get("Area")) else "")
+                                + ": **SKIP QC, jangan dimuat**")
+                    continue
                 st.markdown(
                     f"- **{os_it['Nama Produk']}** (`{os_it['Part Number']}`): "
                     f"**{os_it['Qty']} {os_it['Satuan'].title()}**"
@@ -2736,6 +2772,28 @@ elif st.session_state.slide == 2:
                 lot_jadwal = re.sub(r"\s+", "", core.clean_str(os_it.get("Lot Number"))).upper()
                 it_os["Lot Number"] = lot_jadwal if lot_jadwal and lot_jadwal != "-" else "-"
                 oke_sortir_final.append(it_os)
+
+            if luar_tunggu_qc:
+                st.markdown("**QC sudah periksa barangnya, tapi belum approve di aplikasi?**")
+                nama_qc_lisan = st.text_input("Nama QC yang memeriksa", key="verif_qc_nama")
+                cek_qc_lisan = st.checkbox("Sudah diverifikasi QC", key="verif_qc_cek")
+                if st.button("SIMPAN VERIFIKASI", use_container_width=True, key="btn_verif_qc"):
+                    if not cek_qc_lisan or len(core.clean_str(nama_qc_lisan)) < 3:
+                        st.error("Isi nama QC dan centang **Sudah diverifikasi QC** dulu.")
+                    else:
+                        n_v = simpan_verifikasi_qc_lisan(luar_tunggu_qc, nama_qc_lisan, st.session_state.operator)
+                        if n_v:
+                            core.kirim_notif_telegram(
+                                "⚠️ <b>RMS · VERIFIKASI QC LISAN</b>\n"
+                                f"🏢 {core.escape_html(cust_aktif)} ({core.escape_html(jk_aktif)})\n"
+                                f"👤 QC: {core.escape_html(core.clean_str(nama_qc_lisan))} • dicatat operator "
+                                f"{core.escape_html(st.session_state.operator)}\n"
+                                + "\n".join(f"• {core.escape_html(x['Nama Produk'])}: {core.escape_html(x['Label'])}" for x in luar_tunggu_qc)
+                            )
+                        for k_v in ("verif_qc_nama", "verif_qc_cek"):
+                            st.session_state.pop(k_v, None)
+                        st.toast("Verifikasi QC disimpan." if n_v else "QC baru saja memutuskan di aplikasinya.", icon="✅")
+                        st.rerun()
 
     kurang_produksi_list = []
     # Item yang masih punya palet di Rak A-G (apa pun status QC-nya) -> kekurangan = tunggu QC; selain itu stok rak habis
@@ -3002,16 +3060,23 @@ elif st.session_state.slide == 2:
     elif df_approved.empty:
         render_sisipan_produksi()
         if oke_sortir_customer:
-            st.success(
-                "✅ Tidak ada tarikan tambahan dari Rak Utama A–G. "
-                "Seluruh barang untuk pengiriman ini berasal dari **Luar Rak** di atas."
+            # Semua barang luar rak di-skip QC: tidak ada yang dimuat, operator cukup menutup jadwal
+            semua_skip = not luar_tunggu_qc and all(
+                core.clean_str(x.get("QC")) and safe_int(x.get("Qty"), 0) <= 0 for x in oke_sortir_customer
             )
+            if semua_skip:
+                st.warning("🚫 Semua barang di-skip QC. Tidak ada yang dimuat untuk customer ini.")
+            else:
+                st.success(
+                    "✅ Tidak ada tarikan tambahan dari Rak Utama A–G. "
+                    "Seluruh barang untuk pengiriman ini berasal dari **Luar Rak** di atas."
+                )
             for e_lr in err_luar_rak:
                 st.error(f"❌ {e_lr}")
             if luar_tunggu_qc:
                 st.warning("⏳ Barang luar rak belum di-approve QC. Tunggu approval QC sebelum dimuat.")
             if st.button(
-                "🏁 TANDAI BARANG LUAR RAK SELESAI DIMUAT",
+                "🏁 TUTUP JADWAL INI" if semua_skip else "🏁 TANDAI BARANG LUAR RAK SELESAI DIMUAT",
                 type="primary",
                 use_container_width=True,
                 disabled=bool(err_luar_rak) or bool(luar_tunggu_qc),
@@ -3036,9 +3101,10 @@ elif st.session_state.slide == 2:
                             f"👤 <b>Operator Outbound:</b> {core.escape_html(st.session_state.operator)}\n"
                             f"📦 <b>Barang dari Luar Rak:</b>\n" + "\n".join(sortir_tele_lines)
                         )
-                        core.kirim_notif_telegram(pesan_tele_os)
+                        if not semua_skip:
+                            core.kirim_notif_telegram(pesan_tele_os)
 
-                        msg_os = susun_pesan_muat(
+                        msg_os = f"🚫 Jadwal {cust_aktif} ({jk_aktif}) ditutup: semua di-skip QC" if semua_skip else susun_pesan_muat(
                             "📦 KELUAR dari Luar Rak", cust_aktif, jk_aktif,
                             [f"{x['Nama Produk']} ({x['Part Number']}) • Lot {x['Lot Number']} • {x['Qty']} {x['Satuan']}" for x in oke_sortir_final],
                             st.session_state.operator,
@@ -3057,7 +3123,8 @@ elif st.session_state.slide == 2:
                             "ec_items": [],
                             "oke_sortir_items": oke_sortir_final,
                         }
-                        st.toast(f"Muatan luar rak {cust_aktif} tercatat KELUAR.", icon="✅")
+                        st.toast(f"Jadwal {cust_aktif} ditutup, tidak ada barang dimuat." if semua_skip
+                                 else f"Muatan luar rak {cust_aktif} tercatat KELUAR.", icon="✅")
                         pindah_slide(3)
                         st.rerun()
                     except Exception as e_os:
@@ -3549,7 +3616,7 @@ elif st.session_state.slide == 2:
             unit_per_palet, isi_pal_pcs, pcs_per_unit = get_konversi_palet_item(pn_now, nama_item_hdr)
 
             cap_info = wl_aktif.get(pn_now)
-            item_oke_sortir = cap_info.get("oke_sortir", []) if cap_info else []
+            item_oke_sortir = [x for x in (cap_info.get("oke_sortir", []) if cap_info else []) if not _plot.is_skip_luar(x)]
             if cap_info:
                 sisa_target_p = cap_info["rem_p"]
                 sisa_target_d = cap_info["rem_d"]
