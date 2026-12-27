@@ -83,7 +83,7 @@ POLA_TAG_LUAR_RAK = re.compile(
     r"(?:\s*\|\s*QC:\s*([^\]|]*?))?\s*\]",
     flags=re.IGNORECASE,
 )
-AREA_LUAR_RAK = ["Area Oke Sortir", "Depan Lab QC", "Area Hold", "Area Botol"]
+AREA_LUAR_RAK = ["Area Oke Sortir", "Depan Lab QC", "Samping Lab QC", "Depan MC3", "Area Hold", "Area Botol"]
 
 
 def is_tag_botol(tag: dict) -> bool:
@@ -92,6 +92,15 @@ def is_tag_botol(tag: dict) -> bool:
 
 def label_sumber_luar(tag: dict) -> str:
     return "BOTOL" if is_tag_botol(tag) else "OKE SORTIR"
+
+
+def is_skip_luar(tag: dict) -> bool:
+    """QC memutuskan barang luar rak ini tidak ikut dikirim (approval dengan jumlah 0)."""
+    return bool(tag.get("qc")) and int(tag.get("qty") or 0) <= 0
+
+
+def tanda_qc_luar(tag: dict) -> str:
+    return "🚫 skip" if is_skip_luar(tag) else ("✅" if tag.get("qc") else "⏳")
 
 
 # Jenis qty jadwal: "" = pasti, SISA SPACE = perkiraan (isi sisa ruang truk), ALL STOK = semua stok dikirim
@@ -328,6 +337,52 @@ def _potong(draw, teks, font, maks) -> str:
     return teks + "…"
 
 
+def gabung_blok_per_produk(blok_list: list) -> list:
+    """
+    Blok dengan "kunci" sama (produk & keputusan QC sama) digabung: header semua customer di atas, satu daftar lokasi.
+    Baris boleh berisi elemen ke-4 {"unit", "upp", "sat"}: lokasi & lot yang sama dijumlahkan; tanpa itu cukup ditulis sekali.
+    """
+    grup, urut = {}, []
+    for i, b in enumerate(blok_list):
+        k = b.get("kunci") or ("_", i)
+        if k not in grup:
+            grup[k] = []
+            urut.append(k)
+        grup[k].append(b)
+    hasil = []
+    for k in urut:
+        isi = grup[k]
+        if len(isi) == 1:
+            hasil.append(isi[0])
+            continue
+        luar, rak, produksi, catatan = [], {}, None, []
+        for b in isi:
+            for r in b["baris"]:
+                info = r[3] if len(r) > 3 else {}
+                if info.get("jenis") == "luar":
+                    luar.append((r[0], f"{r[1]} ({b['customer']})", r[2]))
+                elif info.get("jenis") == "produksi":
+                    produksi = dict(info, unit=info["unit"] + (produksi["unit"] if produksi else 0))
+                elif (r[0], r[1]) not in rak:
+                    rak[(r[0], r[1])] = [r[2], dict(info)]
+                elif info.get("unit"):
+                    rak[(r[0], r[1])][1]["unit"] += info["unit"]
+            if b.get("catatan") and b["catatan"] not in catatan:
+                catatan.append(b["catatan"])
+
+        def _teks(q, info):
+            if not info.get("unit"):
+                return q
+            p, d = divmod(info["unit"], info["upp"]) if info.get("upp") else (0, info["unit"])
+            return fmt_qty(p, d, info.get("sat", ""))
+
+        baris = luar + [(lo, lt, _teks(q, info)) for (lo, lt), (q, info) in rak.items()]
+        if produksi:
+            baris.append(("Produksi", "HASIL PRODUKSI", _teks("", produksi)))
+        hasil.append(dict(isi[0], kepala=[(b["customer"], b["qty"]) for b in isi], baris=baris, catatan=catatan))
+    return hasil
+
+
 def gambar_plot_png(blok_list: list, judul: str, subjudul: str = "", cap: str = "", warna_cap=(0, 128, 0)) -> bytes:
     """
     blok_list: [{"customer", "qty", "produk", "warna_idx", "baris": [(lokasi, lot, qty)], "catatan": ""}]
@@ -339,8 +394,17 @@ def gambar_plot_png(blok_list: list, judul: str, subjudul: str = "", cap: str = 
     LB, TINGGI_H, TINGGI_R, PAD, JARAK = 700, 40, 34, 24, 22
     kol_w = (190, 300, 210)
 
+    blok_list = gabung_blok_per_produk(blok_list)
+
+    def kepala(b):
+        return b.get("kepala") or [(b["customer"], b["qty"])]
+
+    def daftar_catatan(b):
+        c = b.get("catatan")
+        return c if isinstance(c, list) else ([c] if c else [])
+
     def tinggi_blok(b):
-        return TINGGI_H * 2 + TINGGI_R * max(1, len(b["baris"])) + (TINGGI_R if b.get("catatan") else 0)
+        return TINGGI_H * (1 + len(kepala(b))) + TINGGI_R * (max(1, len(b["baris"])) + len(daftar_catatan(b)))
 
     kolom = [[], []]
     tinggi = [0, 0]
@@ -383,20 +447,21 @@ def gambar_plot_png(blok_list: list, judul: str, subjudul: str = "", cap: str = 
         yy = atas
         for b in isi_kolom:
             w_cust = int(LB * 0.68)
-            sel(x, yy, w_cust, TINGGI_H, b["customer"], WARNA_HEADER, f_head, True, "tengah")
-            sel(x + w_cust, yy, LB - w_cust, TINGGI_H, b["qty"], WARNA_HEADER, f_head, True, "tengah")
-            yy += TINGGI_H
+            for nama_c, qty_c in kepala(b):
+                sel(x, yy, w_cust, TINGGI_H, nama_c, WARNA_HEADER, f_head, True, "tengah")
+                sel(x + w_cust, yy, LB - w_cust, TINGGI_H, qty_c, WARNA_HEADER, f_head, True, "tengah")
+                yy += TINGGI_H
             sel(x, yy, LB, TINGGI_H, b["produk"], WARNA_HEADER, f_head, True, "tengah")
             yy += TINGGI_H
             warna = WARNA_BLOK[int(b.get("warna_idx", 0)) % len(WARNA_BLOK)]
             rows = b["baris"] or [("-", "Belum ada stok di rak", "-")]
-            for lok, lot, qty in rows:
+            for lok, lot, qty in (r[:3] for r in rows):
                 sel(x, yy, kol_w[0], TINGGI_R, lok, warna, f_isi)
                 sel(x + kol_w[0], yy, kol_w[1], TINGGI_R, lot, warna, f_isi, rata="tengah")
                 sel(x + kol_w[0] + kol_w[1], yy, LB - kol_w[0] - kol_w[1], TINGGI_R, qty, warna, f_isi, rata="tengah")
                 yy += TINGGI_R
-            if b.get("catatan"):
-                sel(x, yy, LB, TINGGI_R, b["catatan"], (255, 235, 235), f_kecil, warna_teks=(180, 0, 0))
+            for teks_c in daftar_catatan(b):
+                sel(x, yy, LB, TINGGI_R, teks_c, (255, 235, 235), f_kecil, warna_teks=(180, 0, 0))
                 yy += TINGGI_R
             yy += JARAK
 
