@@ -532,7 +532,7 @@ def format_ringkas_luar_rak(catatan_str: str) -> str:
         return "-"
     return ", ".join(
         f"{e['qty']} {e['satuan']}" + (f" @{e['area']}" if e.get('area') else "") + (f" (Lot {e['lot']})" if e['lot'] != "-" else "")
-        + (" ✅QC" if e.get("qc") else " ⏳QC")
+        + (f" {_plot.tanda_qc_luar(e)}" if _plot.is_skip_luar(e) else (" ✅QC" if e.get("qc") else " ⏳QC"))
         for e in entries
     )
 
@@ -1535,7 +1535,7 @@ def render_pivot_jadwal(df_jadwal: pd.DataFrame, jk: str, df_m: pd.DataFrame):
         total_pcs += tot_c
         for j, (r, inf) in enumerate(zip(rows, infos)):
             luar_txt = ", ".join(
-                f"{e['qty']} {_plot.satuan_label(e['satuan'])}" + (f" @{e['area']}" if e["area"] else "") + (" ✅" if e["qc"] else " ⏳")
+                f"{e['qty']} {_plot.satuan_label(e['satuan'])}" + (f" @{e['area']}" if e["area"] else "") + f" {_plot.tanda_qc_luar(e)}"
                 for e in inf["luar"]
             ) or "-"
             status = LABEL_STATUS_JADWAL.get(clean_str(r.get("Status")).upper(), clean_str(r.get("Status")))
@@ -1591,7 +1591,8 @@ def susun_blok_plot_rencana(df_jadwal: pd.DataFrame, jk: str, df_rak: pd.DataFra
             sisa_per_pn[pn] = [[x, x["unit"]] for x in stok]
         antre = sisa_per_pn[pn]
 
-        rows = [(e["area"] or "Luar Rak", _plot.label_sumber_luar(e), _plot.fmt_qty(0, e["qty"], e["satuan"])) for e in inf["luar"]]
+        rows = [(e["area"] or "Luar Rak", _plot.label_sumber_luar(e), _plot.fmt_qty(0, e["qty"], e["satuan"]), {"jenis": "luar"})
+                for e in inf["luar"]]
         # Sisa space / all stok: tampilkan stok sampai batas maksimal supaya QC bisa approve lebih
         butuh_wajib = inf["sisa_u"]
         butuh = max(0, _plot.batas_unit(inf["mode"], inf["tgt_u"]) - inf["real_u"]) if inf["mode"] else butuh_wajib
@@ -1618,10 +1619,11 @@ def susun_blok_plot_rencana(df_jadwal: pd.DataFrame, jk: str, df_rak: pd.DataFra
             catatan = ("Sisa space: muat paling akhir, isi sampai truk penuh" if inf["mode"] == _plot.MODE_SISA
                        else "All stok: kirim semua stok yang di-approve")
         elif butuh > tutup:
-            catatan = f"⚠ Stok rak kurang {_fmt_unit(butuh - tutup, inf['upp'], inf['sat'])} → muat fresh dari produksi"
+            catatan = f"⚠ {cust}: stok rak kurang {_fmt_unit(butuh - tutup, inf['upp'], inf['sat'])} → muat fresh dari produksi"
         nama = clean_str(r.get("Nama Produk")) or pn
         blok.append({
             "customer": cust.upper(),
+            "kunci": (pn, inf["mode"]),
             "qty": _plot.teks_order(inf["order_pcs"], inf["mode"]),
             "produk": nama.upper() + (f"  @{inf['upp']} {_plot.satuan_label(inf['sat'])}/P" if inf["upp"] else ""),
             "warna_idx": warna_pn[pn],
