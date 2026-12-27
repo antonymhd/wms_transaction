@@ -90,7 +90,16 @@ def is_tag_botol(tag: dict) -> bool:
     return "BOTOL" in str(tag.get("area") or "").upper() or str(tag.get("satuan") or "").lower() == "ball"
 
 
+AREA_SAMPEL = "Sampel QC"          # sak sampel dari lot rak: approve / skip-nya otomatis mengikuti lotnya
+
+
+def is_tag_sampel(tag: dict) -> bool:
+    return str(tag.get("area") or "").strip().upper() == AREA_SAMPEL.upper()
+
+
 def label_sumber_luar(tag: dict) -> str:
+    if is_tag_sampel(tag):
+        return f"SAMPEL {tag.get('lot') or ''}".strip()
     return "BOTOL" if is_tag_botol(tag) else "OKE SORTIR"
 
 
@@ -155,6 +164,26 @@ def buat_tag_luar_rak(qty_unit, satuan, lot="-", area="", qc="") -> str:
     if qc_c:
         teks += f" | QC: {qc_c}"
     return teks + "]"
+
+
+# Instruksi QC untuk operator, mis. [CATATAN QC: Muat di atas jam 14.00, Hati-hati penyok]
+_POLA_CATATAN_QC = re.compile(r"\s*\|?\s*\[CATATAN QC:\s*([^\]]*)\]", re.IGNORECASE)
+PILIHAN_CATATAN_QC = ["Hati-hati penyok", "Tanpa tukar guling", "Ada tukar guling"]
+CATATAN_BOTOL = "WIP MJS, muat di atas jam 14.00"
+
+
+def baca_catatan_qc(catatan: str) -> str:
+    m = _POLA_CATATAN_QC.findall(str(catatan or ""))
+    return m[-1].strip() if m else ""
+
+
+def pasang_catatan_qc(catatan: str, teks: str) -> str:
+    """Ganti (atau hapus bila teks kosong) catatan QC pada kolom catatan jadwal."""
+    dasar = _POLA_CATATAN_QC.sub("", str(catatan or "")).strip(" |")
+    t = re.sub(r"\s+", " ", re.sub(r"[\[\]|]", " ", str(teks or ""))).strip()[:120]
+    if not t:
+        return dasar
+    return f"{dasar} | [CATATAN QC: {t}]" if dasar else f"[CATATAN QC: {t}]"
 
 
 def baca_tag_luar_rak(catatan: str) -> list:
@@ -379,7 +408,12 @@ def gabung_blok_per_produk(blok_list: list) -> list:
         baris = luar + [(lo, lt, _teks(q, info)) for (lo, lt), (q, info) in rak.items()]
         if produksi:
             baris.append(("Produksi", "HASIL PRODUKSI", _teks("", produksi)))
-        hasil.append(dict(isi[0], kepala=[(b["customer"], b["qty"]) for b in isi], baris=baris, catatan=catatan))
+        cat_qc = {b.get("catatan_qc") or "" for b in isi}
+        if len(cat_qc) == 1:
+            cat_qc = cat_qc.pop()
+        else:
+            cat_qc = [f"{b['customer']}: {b['catatan_qc']}" for b in isi if b.get("catatan_qc")]
+        hasil.append(dict(isi[0], catatan_qc=cat_qc, kepala=[(b["customer"], b["qty"]) for b in isi], baris=baris, catatan=catatan))
     return hasil
 
 
@@ -399,12 +433,13 @@ def gambar_plot_png(blok_list: list, judul: str, subjudul: str = "", cap: str = 
     def kepala(b):
         return b.get("kepala") or [(b["customer"], b["qty"])]
 
-    def daftar_catatan(b):
-        c = b.get("catatan")
+    def daftar_catatan(b, nama="catatan"):
+        c = b.get(nama)
         return c if isinstance(c, list) else ([c] if c else [])
 
     def tinggi_blok(b):
-        return TINGGI_H * (1 + len(kepala(b))) + TINGGI_R * (max(1, len(b["baris"])) + len(daftar_catatan(b)))
+        return TINGGI_H * (1 + len(kepala(b))) + TINGGI_R * (max(1, len(b["baris"])) + len(daftar_catatan(b))
+                                                          + len(daftar_catatan(b, "catatan_qc")))
 
     kolom = [[], []]
     tinggi = [0, 0]
@@ -453,6 +488,9 @@ def gambar_plot_png(blok_list: list, judul: str, subjudul: str = "", cap: str = 
                 yy += TINGGI_H
             sel(x, yy, LB, TINGGI_H, b["produk"], WARNA_HEADER, f_head, True, "tengah")
             yy += TINGGI_H
+            for teks_c in daftar_catatan(b, "catatan_qc"):
+                sel(x, yy, LB, TINGGI_R, f"CATATAN QC: {teks_c}", "white", f_isi, True, "tengah", (200, 0, 0))
+                yy += TINGGI_R
             warna = WARNA_BLOK[int(b.get("warna_idx", 0)) % len(WARNA_BLOK)]
             rows = b["baris"] or [("-", "Belum ada stok di rak", "-")]
             for lok, lot, qty in (r[:3] for r in rows):
