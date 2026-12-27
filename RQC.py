@@ -1297,6 +1297,7 @@ def tambah_luar_rak_qc(j_id, qty: int, satuan: str, area: str, lot: str, pic: st
         pesan = " Jatah rak dikurangi sebanyak itu."
     update_jadwal_pengiriman_fields(j_id, payload)
     load_jadwal_aktif.clear()
+    tutup_undo_lama()
     return True, f"Oke sortir {qty} {satuan} ditambahkan." + pesan
 
 
@@ -1318,7 +1319,58 @@ def hapus_tambahan_luar_rak(row: dict, tag: dict, upp: int, pcs_s: int, mode_j: 
             payload["status"] = "PLOTTED"
     update_jadwal_pengiriman_fields(row["id"], payload)
     load_jadwal_aktif.clear()
+    tutup_undo_lama()
     return True, "Tambahan oke sortir dibatalkan."
+
+
+def tutup_undo_lama():
+    """Undo aksi sebelumnya ditutup: snapshot lamanya akan menimpa perubahan yang baru disimpan."""
+    st.session_state.update({"undo_rak_dict": {}, "undo_jadwal_rows": [], "action_status": None})
+
+
+def simpan_catatan_qc(ids: list, teks: str) -> int:
+    n = 0
+    for j_id in ids:
+        res = supabase.table(TBL_JADWAL_PENGIRIMAN).select("id,catatan").eq("id", j_id).execute()
+        if res.data:
+            update_jadwal_pengiriman_fields(j_id, {"catatan": _plot.pasang_catatan_qc(clean_str(res.data[0].get("catatan")), teks)})
+            n += 1
+    load_jadwal_aktif.clear()
+    tutup_undo_lama()
+    return n
+
+
+def render_catatan_qc(customer_rows: list):
+    """Instruksi muat dari QC, tampil di layar Outbound dan di gambar APPROVED."""
+    if not customer_rows:
+        return
+    pn = clean_str(customer_rows[0].get("Part Number")).upper()
+    kf = f"{pn}_{customer_rows[0].get('id')}"
+    ada = [(c.get("id"), clean_str(c.get("Target Penerima")), _plot.baca_catatan_qc(c.get("Catatan"))) for c in customer_rows]
+    with st.expander("📝 Catatan QC untuk operator" + (f" ({sum(1 for x in ada if x[2])})" if any(x[2] for x in ada) else "")):
+        for j_id, tp, isi in ada:
+            if isi:
+                c1, c2 = st.columns([3.2, 1])
+                c1.markdown(f"**{tp}**: {isi}")
+                if c2.button("Hapus", key=f"btn_hapus_catqc_{j_id}", use_container_width=True):
+                    simpan_catatan_qc([j_id], "")
+                    st.rerun()
+        nama = {j_id: tp for j_id, tp, _ in ada}
+        pilih = st.multiselect("Customer", list(nama), default=list(nama), format_func=lambda i: nama.get(i, "-"),
+                               key=f"catqc_cust_{kf}")
+        opsi = ([_plot.CATATAN_BOTOL] if _ak.is_luar_rak(pn) else []) + _plot.PILIHAN_CATATAN_QC
+        cepat = mobile_pills_multi("Pilih", opsi, default=[], key=f"catqc_cepat_{kf}") or []
+        lain = st.text_input("Catatan lain", key=f"catqc_teks_{kf}", max_chars=80)
+        if st.button("Simpan Catatan", type="primary", use_container_width=True, key=f"btn_simpan_catqc_{kf}"):
+            teks = ", ".join(list(cepat) + ([clean_str(lain)] if clean_str(lain) else []))
+            if not teks or not pilih:
+                st.error("Pilih customer dan isi catatannya dulu.")
+            else:
+                simpan_catatan_qc(pilih, teks)
+                for k in ("catqc_cepat_", "catqc_teks_", "catqc_cust_"):
+                    st.session_state.pop(f"{k}{kf}", None)
+                st.toast("Catatan QC disimpan.", icon="📝")
+                st.rerun()
 
 
 def render_tambah_luar_rak(customer_rows: list, pic: str):
@@ -1330,21 +1382,22 @@ def render_tambah_luar_rak(customer_rows: list, pic: str):
     upp = int(round(isi_p / pcs_s)) if isi_p > 0 and pcs_s > 0 else 0
     sat = clean_str(get_satuan_kemasan(pn)).lower() or "dus"
     opsi = {c.get("id"): clean_str(c.get("Target Penerima")) for c in customer_rows}
+    kf = f"{pn}_{customer_rows[0].get('id')}"
     with st.expander("➕ Tambah oke sortir (tidak ada di jadwal)"):
         c1, c2 = st.columns(2)
-        j_id = c1.selectbox("Customer", list(opsi), format_func=lambda i: opsi.get(i, "-"), key=f"tl_cust_{pn}")
-        area = c2.selectbox("Area", [a for a in _plot.AREA_LUAR_RAK if a != "Area Botol"], key=f"tl_area_{pn}")
+        j_id = c1.selectbox("Customer", list(opsi), format_func=lambda i: opsi.get(i, "-"), key=f"tl_cust_{kf}")
+        area = c2.selectbox("Area", [a for a in _plot.AREA_LUAR_RAK if a != "Area Botol"], key=f"tl_area_{kf}")
         c3, c4, c5 = st.columns(3)
-        q_p = c3.number_input("Palet", min_value=0, value=0, step=1, key=f"tl_plt_{pn}", disabled=upp <= 0)
-        q_d = c4.number_input(sat.title(), min_value=0, value=0, step=1, key=f"tl_dus_{pn}")
-        lot = c5.text_input("No. Lot (boleh kosong)", key=f"tl_lot_{pn}")
-        if st.button("Tambah & Approve", type="primary", use_container_width=True, key=f"btn_tambah_luar_{pn}"):
+        q_p = c3.number_input("Palet", min_value=0, value=0, step=1, key=f"tl_plt_{kf}", disabled=upp <= 0)
+        q_d = c4.number_input(sat.title(), min_value=0, value=0, step=1, key=f"tl_dus_{kf}")
+        lot = c5.text_input("No. Lot (boleh kosong)", key=f"tl_lot_{kf}")
+        if st.button("Tambah & Approve", type="primary", use_container_width=True, key=f"btn_tambah_luar_{kf}"):
             lot_c = re.sub(r"[\s\[\]|]+", "", clean_str(lot)).upper()
             ok, msg = tambah_luar_rak_qc(j_id, int(q_p) * upp + int(q_d), sat, area, lot_c or "-", pic)
             (st.toast if ok else st.error)(msg)
             if ok:
                 for k in ("tl_plt_", "tl_dus_", "tl_lot_"):
-                    st.session_state.pop(f"{k}{pn}", None)
+                    st.session_state.pop(f"{k}{kf}", None)
                 st.rerun()
 
 
@@ -1405,12 +1458,57 @@ def terapkan_approval_luar_rak(j_id, tag_lama: dict, qty_approve: int, pic: str,
         payload["status"] = "PLOTTED"                     # target rak baru muncul -> perlu approval lot rak
     update_jadwal_pengiriman_fields(j_id, payload)
     load_jadwal_aktif.clear()
+    tutup_undo_lama()
     if batal:
         return True, "Approval luar rak dibatalkan." + pesan_botol
     tambah = f" Sisa {selisih} {tag_lama['satuan']} ditambahkan ke target rak." if (selisih and not pesan_botol) else ""
     if q_ok <= 0:
         return True, "Luar rak di-skip, tidak ikut dikirim." + tambah
     return True, f"Luar rak di-approve {q_ok} {tag_lama['satuan']}." + tambah + pesan_botol
+
+
+def ikutkan_sampel_ke_lot(customer_rows: list, pic: str):
+    """
+    Sak sampel mengikuti keputusan lotnya: lot di-approve -> sampel ikut dikirim; lot di-skip -> sampel ikut di-skip
+    dan jumlahnya kembali ke target rak (diambil dari lot lain); lot netral -> sampel menunggu.
+    """
+    def _n(x):
+        return re.sub(r"\s+", "", clean_str(x)).upper()
+
+    for crow in customer_rows:
+        j_id = crow.get("id")
+        res = (supabase.table(TBL_JADWAL_PENGIRIMAN).select("id,catatan,approved_lots,skipped_lots").eq("id", j_id).execute())
+        if not res.data:
+            continue
+        row = res.data[0]
+        lots_ok = {_n(x.get("lot_number")) for x in parse_json_list(row.get("approved_lots"))}
+        lots_skip = {_n(x.get("lot_number")) for x in parse_json_list(row.get("skipped_lots"))}
+        for i, tag in enumerate(_plot.baca_tag_luar_rak(row.get("catatan"))):
+            if not _plot.is_tag_sampel(tag):
+                continue
+            mau = "ok" if _n(tag["lot"]) in lots_ok else ("skip" if _n(tag["lot"]) in lots_skip else "")
+            kini = "" if not tag["qc"] else ("skip" if _plot.is_skip_luar(tag) else "ok")
+            if mau == kini:
+                continue
+            if kini:
+                ok, _ = terapkan_approval_luar_rak(j_id, tag, tag["qty"], pic, batal=True)
+                if not ok:
+                    continue  # sudah dimuat Outbound
+                baru = supabase.table(TBL_JADWAL_PENGIRIMAN).select("catatan").eq("id", j_id).execute()
+                tag = _plot.baca_tag_luar_rak((baru.data or [{}])[0].get("catatan"))[i]
+            if mau:
+                terapkan_approval_luar_rak(j_id, tag, tag["qty"] if mau == "ok" else 0, pic)
+
+
+def pilihan_catatan_botol(pn: str, kf: str) -> list:
+    """Botol: 'muat di atas jam 14.00' sudah tercentang; catatan lain dicentang QC bila perlu."""
+    if not _ak.is_luar_rak(pn):
+        return []
+    dipilih = []
+    for i, teks in enumerate([_plot.CATATAN_BOTOL] + _plot.PILIHAN_CATATAN_QC):
+        if st.checkbox(teks, value=(i == 0), key=f"cat_botol_{kf}_{i}"):
+            dipilih.append(teks)
+    return dipilih
 
 
 def render_approval_luar_rak(customer_rows: list, pic: str):
@@ -1421,8 +1519,15 @@ def render_approval_luar_rak(customer_rows: list, pic: str):
         st.markdown("**📦 Approval Barang Luar Rak**")
         st.caption("Approve = ikut dikirim sesuai jumlah. Skip = tidak ikut dikirim. Kekurangannya otomatis diambil dari rak "
                    "(kecuali botol).")
+        belum_putus = any(not e["qc"] for _, e in daftar)
+        cat_botol = pilihan_catatan_botol(clean_str(customer_rows[0].get("Part Number")).upper(),
+                                          str(customer_rows[0].get("id"))) if belum_putus else []
         for i_l, (c, e) in enumerate(daftar):
             kunci = f"{c.get('id')}_{i_l}"
+            if _plot.is_tag_sampel(e):
+                st.markdown(f"{_plot.tanda_qc_luar(e)} **{clean_str(c.get('Target Penerima'))}** · 🧪 Sampel lot **{e['lot']}**"
+                            + (f": **{e['qty']} {e['satuan']}**" if e["qty"] else "") + " — mengikuti keputusan lotnya")
+                continue
             mode_e = _plot.baca_mode(c.get("Catatan"))
             lbl = (f"**{clean_str(c.get('Target Penerima'))}** · {e['area'] or 'Luar rak'}: "
                    f"**{e['qty']} {e['satuan']}**"
@@ -1451,6 +1556,10 @@ def render_approval_luar_rak(customer_rows: list, pic: str):
                 if klik_app or klik_skip:
                     ok, msg = terapkan_approval_luar_rak(c.get("id"), e, 0 if klik_skip else int(q), pic)
                     (st.toast if ok else st.error)(msg)
+                    if ok and klik_app and int(q) > 0 and cat_botol:
+                        lama = [x.strip() for x in _plot.baca_catatan_qc(c.get("Catatan")).split(",") if x.strip()]
+                        catatan_baru = ", ".join(dict.fromkeys(lama + [y.strip() for x in cat_botol for y in x.split(",")]))
+                        simpan_catatan_qc([c.get("id")], catatan_baru)
                     if ok:
                         st.rerun()
 
@@ -1490,6 +1599,8 @@ def susun_blok_plot_approved(df_jadwal: pd.DataFrame, jk: str, df_rak: pd.DataFr
         luar = _plot.baca_tag_luar_rak(r.get("Catatan"))
         rows = []
         for e in luar:
+            if _plot.is_tag_sampel(e) and _plot.is_skip_luar(e):
+                continue
             if _plot.is_skip_luar(e):
                 rows.append((e["area"] or "Luar Rak", f"TANPA {_plot.label_sumber_luar(e)}", "-", {"jenis": "luar"}))
             elif e["qc"]:
@@ -1542,6 +1653,7 @@ def susun_blok_plot_approved(df_jadwal: pd.DataFrame, jk: str, df_rak: pd.DataFr
             "kunci": (pn, mode_b, tuple(sorted(lots_ok))),  # lot approved berbeda antar customer -> blok terpisah
             "produk": nama.upper() + (f"  @{upp} {_plot.satuan_label(sat)}/P" if upp else ""),
             "warna_idx": warna_pn[pn], "baris": rows, "catatan": catatan,
+            "catatan_qc": _plot.baca_catatan_qc(r.get("Catatan")),
         })
     return blok
 
@@ -1805,7 +1917,7 @@ def terapkan_sampling_qc(jk: str, pn: str, nm_produk: str, crow: dict, lot: str,
     ket_sampel = f"Sampel QC {n_unit} {sat.lower()} lot {lot_c} rak {kol}-{bar} ({pic_stamp}, {waktu})"
     if clean_str(no_bppb):
         ket_sampel += f" BPPB {clean_str(no_bppb)}"
-    tag = f"[OKE SORTIR: {n_unit} {sat.lower()} | Lot: {lot_c}]"
+    tag = _plot.buat_tag_luar_rak(n_unit, sat, lot_c, _plot.AREA_SAMPEL)
     cat_baru = f"{clean_str(rj.get('catatan'))} | {ket_sampel} | {tag}".strip(" |")
     update_jadwal_pengiriman_fields(j_id, {
         "qty_pallet": new_p,
@@ -1829,6 +1941,7 @@ def terapkan_sampling_qc(jk: str, pn: str, nm_produk: str, crow: dict, lot: str,
         f"Untuk: <b>{cust}</b> ({jk}) — ikut dimuat, termasuk qty order\n"
         f"PIC: {pic_stamp}" + (f"\nBPPB: {clean_str(no_bppb)}" if clean_str(no_bppb) else "")
     )
+    ikutkan_sampel_ke_lot([crow], pic_stamp)
     return {kol: backup}, [copy.deepcopy(crow)]
 
 
@@ -1940,7 +2053,7 @@ def terapkan_aksi_venn_lot(
         total_pcs=lot_obj["Total Pcs"],
         operator_name=pic_stamp,
     )
-
+    ikutkan_sampel_ke_lot(customer_rows, pic_stamp)
     return snap_rak, snap_jadwal_sebelum
 
 
@@ -2079,6 +2192,7 @@ def terapkan_approve_semua_lot(
             total_pcs=0,
             operator_name=pic_stamp,
         )
+        ikutkan_sampel_ke_lot(customer_rows, pic_stamp)
     return snap_rak, snap_jadwal_sebelum, len(lot_tersentuh)
 
 
@@ -2129,6 +2243,7 @@ def terapkan_reset_semua_lot(
             total_pcs=0,
             operator_name=pic_stamp,
         )
+        ikutkan_sampel_ke_lot(customer_rows, pic_stamp)
     return snap_rak, snap_jadwal_sebelum, len(lot_tersentuh)
 
 
@@ -2613,6 +2728,7 @@ else:
 
     render_approval_luar_rak(customer_rows, pic_audit_stamp)
     render_tambah_luar_rak(customer_rows, pic_audit_stamp)
+    render_catatan_qc(customer_rows)
 
     # Cek GABUNGAN semua customer item ini (lot yang sama tidak dihitung dobel)
     kurang_total_item = hitung_kekurangan_total_item(
@@ -2785,23 +2901,22 @@ else:
     # ----------------------------------------------------------
     # 🧪 SAMPLING QC (TERMASUK QTY ORDER CUSTOMER)
     # ----------------------------------------------------------
-    cust_ada_approve = [tp for tp in all_customer_names if cust_cov_map[tp]["approved_lot_names"]]
-    if cust_ada_approve:
+    if all_customer_names and all_lot_fifo and not _ak.is_luar_rak(sel_pn):
         with st.expander(f"🧪 Ambil Sampel QC ({sat_item.lower()} utuh, termasuk qty order customer)", expanded=False):
             st.caption(
-                f"Sampel dari lot yang sudah di-approve. Stok palet berkurang, target muat rak customer berkurang, "
-                f"dan sampel menjadi barang **wajib muat** di LTOut2 sehingga tetap terhitung di laporan & COA."
+                "Sampel tetap terhitung dalam order. Setelah dicek, cukup putuskan lotnya: lot di-approve = sampel ikut "
+                "dikirim, lot di-skip = sampel tidak ikut dan diganti dari lot lain."
             )
             ks = f"{sel_jk}_{sel_pn}"
             c_s1, c_s2 = st.columns(2)
             with c_s1:
-                cust_s = st.selectbox("Customer:", cust_ada_approve, key=f"smp_cust_{ks}")
+                cust_s = st.selectbox("Customer:", all_customer_names, key=f"smp_cust_{ks}")
             lot_opsi = [
-                lt for lt in cust_cov_map[cust_s]["approved_lot_names"]
-                if lt in lot_pool_map and not lot_pool_map[lt]["Is Campur"]
+                lo["Lot Number"] for lo in all_lot_fifo
+                if not lo["Is Campur"] and lo["Lot Number"] not in cust_cov_map[cust_s]["skipped_lot_names"]
             ]
             with c_s2:
-                lot_s = st.selectbox("Lot (sudah di-approve):", lot_opsi or ["-"], key=f"smp_lot_{ks}_{cust_s}")
+                lot_s = st.selectbox("Lot:", lot_opsi or ["-"], key=f"smp_lot_{ks}_{cust_s}")
             slot_opsi = slot_sampling_tersedia(df_rak_all, sel_pn, lot_s) if lot_opsi else []
             if not slot_opsi:
                 st.info("Tidak ada palet lot ini yang bisa diambil sampel (palet campur / isi terlalu sedikit).")
@@ -2813,7 +2928,7 @@ else:
                 c_s3, c_s4 = st.columns([3, 1])
                 with c_s3:
                     pilih_slot = st.selectbox("Palet yang diambil sampelnya:", list(lbl_slot), key=f"smp_slot_{ks}_{lot_s}")
-                slot_s = lbl_slot[pilih_slot]
+                slot_s = lbl_slot.get(pilih_slot) or slot_opsi[0]
                 with c_s4:
                     n_s = st.number_input(f"Jumlah ({sat_item})", min_value=1, max_value=max(1, slot_s["unit"] - 1),
                                           value=1, step=1, key=f"smp_n_{ks}_{pilih_slot}")
@@ -2844,7 +2959,7 @@ else:
                                     f"**SAMPEL QC** • {nm_item} (`{sel_pn}`)  \n"
                                     f"🧪 {n_s} {sat_item.lower()} lot {lot_s} dari rak {slot_s['kol']}-{slot_s['bar']} "
                                     f"(palet ke-{slot_s['plt']})  \n"
-                                    f"🏢 Untuk: **{cust_s}** • 📅 Jadwal {sel_jk} • wajib ikut dimuat di LTOut2"
+                                    f"🏢 Untuk: **{cust_s}** • 📅 Jadwal {sel_jk} • mengikuti keputusan lotnya"
                                 ),
                                 'action_status': 'DONE',
                             })
