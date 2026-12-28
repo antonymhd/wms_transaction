@@ -1009,7 +1009,9 @@ def render_peringatan_coa(cek: dict):
                                              placeholder="Alasan (wajib)")
                     if b3.button("Batalkan COA", key=f"btn_batal_coa_{c['id']}", disabled=not clean_str(alasan_h),
                                  use_container_width=True):
-                        batalkan_coa(c["certificate_no"], f"Pengiriman dibatalkan: {clean_str(alasan_h)}")
+                        oleh_h = clean_str(st.session_state.get("rqc_nama"))
+                        batalkan_coa(c["certificate_no"], f"Pengiriman dibatalkan: {clean_str(alasan_h)}"
+                                     + (f" (oleh {oleh_h})" if oleh_h else ""))
                         coa_aktif_untuk_cek.clear()
                         st.toast(f"COA {c['certificate_no']} dibatalkan.", icon="🗑️")
                         st.rerun()
@@ -1322,49 +1324,55 @@ if rows_for_coa:
         except Exception as e_ls:
             files_master, err_storage = [], str(e_ls)
 
-        with st.expander(f"⚙️ Kelola File Master COA (QC) — {len(files_master)} file tersimpan", expanded=not files_master):
-            if err_storage:
-                st.error(
-                    f"Tidak bisa membaca bucket Storage `{BUCKET_COA_MASTER}`. Pastikan bucket & policy sudah dibuat "
-                    f"(lihat SQL setup). Detail: {err_storage}"
+        # Di Aplikasi QC hanya Admin QC yang boleh mengunggah / menghapus file master
+        boleh_kelola_master = (not st.session_state.get("_qc_app_shell")
+                               or st.session_state.get("rqc_role_key") == "admin_qc")
+        if boleh_kelola_master:
+            with st.expander(f"⚙️ Kelola File Master COA (QC) — {len(files_master)} file tersimpan", expanded=not files_master):
+                if err_storage:
+                    st.error(
+                        f"Tidak bisa membaca bucket Storage `{BUCKET_COA_MASTER}`. Pastikan bucket & policy sudah dibuat "
+                        f"(lihat SQL setup). Detail: {err_storage}"
+                    )
+                if files_master:
+                    st.dataframe(
+                        pd.DataFrame([{"File Master": f["name"], "Ukuran (KB)": f["size_kb"], "Diperbarui": f["versi"][:19].replace("T", " ")} for f in files_master]),
+                        hide_index=True, use_container_width=True,
+                    )
+                up_files = st.file_uploader(
+                    "Unggah / ganti file master COA (.xlsx). Nama file sama = menggantikan versi lama.",
+                    type=["xlsx"], accept_multiple_files=True, key="up_master_coa",
                 )
-            if files_master:
-                st.dataframe(
-                    pd.DataFrame([{"File Master": f["name"], "Ukuran (KB)": f["size_kb"], "Diperbarui": f["versi"][:19].replace("T", " ")} for f in files_master]),
-                    hide_index=True, use_container_width=True,
-                )
-            up_files = st.file_uploader(
-                "Unggah / ganti file master COA (.xlsx). Nama file sama = menggantikan versi lama.",
-                type=["xlsx"], accept_multiple_files=True, key="up_master_coa",
-            )
-            if up_files and st.button("⬆️ Simpan ke Supabase Storage", type="primary", key="btn_up_master_coa"):
-                for uf in up_files:
-                    data_up = uf.getvalue()
-                    try:
-                        lst_cek = ce.daftar_sheet_coa(data_up)
-                        n_ok = sum(1 for x in lst_cek if x["didukung"])
-                        if n_ok == 0:
-                            st.error(f"❌ `{uf.name}`: tidak ditemukan sheet COA standar yang aktif (visible). Tidak diunggah.")
-                            continue
-                        nm_simpan = nama_file_aman(uf.name)
-                        unggah_master_coa(nm_simpan, data_up)
-                        st.success(f"✅ `{nm_simpan}` tersimpan — {n_ok} sheet COA siap pakai (dari {len(lst_cek)} sheet aktif).")
-                    except Exception as e_up:
-                        st.error(f"❌ Gagal mengunggah `{uf.name}`: {e_up}")
-            if files_master:
-                c_del1, c_del2 = st.columns([3, 1])
-                with c_del1:
-                    f_hapus = st.selectbox("Hapus file master:", ["-"] + [f["name"] for f in files_master], key="sel_hapus_master_coa")
-                with c_del2:
-                    st.write("")
-                    st.write("")
-                    if st.button("🗑️ Hapus", key="btn_hapus_master_coa", disabled=(f_hapus == "-"), use_container_width=True):
+                if up_files and st.button("⬆️ Simpan ke Supabase Storage", type="primary", key="btn_up_master_coa"):
+                    for uf in up_files:
+                        data_up = uf.getvalue()
                         try:
-                            hapus_master_coa(f_hapus)
-                            st.success(f"`{f_hapus}` dihapus.")
-                            st.rerun()
-                        except Exception as e_del:
-                            st.error(f"Gagal menghapus: {e_del}")
+                            lst_cek = ce.daftar_sheet_coa(data_up)
+                            n_ok = sum(1 for x in lst_cek if x["didukung"])
+                            if n_ok == 0:
+                                st.error(f"❌ `{uf.name}`: tidak ditemukan sheet COA standar yang aktif (visible). Tidak diunggah.")
+                                continue
+                            nm_simpan = nama_file_aman(uf.name)
+                            unggah_master_coa(nm_simpan, data_up)
+                            st.success(f"✅ `{nm_simpan}` tersimpan — {n_ok} sheet COA siap pakai (dari {len(lst_cek)} sheet aktif).")
+                        except Exception as e_up:
+                            st.error(f"❌ Gagal mengunggah `{uf.name}`: {e_up}")
+                if files_master:
+                    c_del1, c_del2 = st.columns([3, 1])
+                    with c_del1:
+                        f_hapus = st.selectbox("Hapus file master:", ["-"] + [f["name"] for f in files_master], key="sel_hapus_master_coa")
+                    with c_del2:
+                        st.write("")
+                        st.write("")
+                        if st.button("🗑️ Hapus", key="btn_hapus_master_coa", disabled=(f_hapus == "-"), use_container_width=True):
+                            try:
+                                hapus_master_coa(f_hapus)
+                                st.success(f"`{f_hapus}` dihapus.")
+                                st.rerun()
+                            except Exception as e_del:
+                                st.error(f"Gagal menghapus: {e_del}")
+        elif err_storage:
+            st.error(f"Tidak bisa membaca file master COA. Lapor Admin QC. Detail: {err_storage}")
 
         if not ce.cari_libreoffice():
             st.error(
@@ -1377,7 +1385,8 @@ if rows_for_coa:
         parts_coa = sorted({clean_str(x.get('Part Number')).upper() for x in rows_for_coa})
         custs_coa = sorted({clean_str(x.get('Customer')) for x in rows_for_coa})
         if not files_master:
-            st.info("Unggah minimal 1 file master COA di panel ⚙️ di atas untuk mulai mencetak COA resmi.")
+            st.info("Unggah minimal 1 file master COA di panel ⚙️ di atas untuk mulai mencetak COA resmi."
+                    if boleh_kelola_master else "File master COA belum ada. Minta Admin QC mengunggahnya.")
         elif len(parts_coa) != 1 or len(custs_coa) != 1:
             st.warning("COA resmi dibuat untuk **1 produk & 1 customer**. Pilih baris dari satu produk dan satu customer saja.")
         else:
@@ -1531,8 +1540,8 @@ if rows_for_coa:
                             )
                         with c_i3:
                             note_coa = st.text_input("Note (opsional, untuk semua COA)", key=f"coa_note_{ks}")
-                        nama_pembuat = ""
-                        if riwayat_ok:
+                        nama_pembuat = clean_str(st.session_state.get("rqc_nama"))  # nama dari login Aplikasi QC
+                        if riwayat_ok and not nama_pembuat:
                             nama_pembuat = st.text_input(
                                 "Nama pembuat COA * (untuk pendataan, tidak tercetak di COA)",
                                 value=st.session_state.get("coa_nama_pembuat", ""),
