@@ -238,7 +238,7 @@ if st.session_state.get("rqc_role_key") == "admin_qc":
                             supabase.table(TBL_COA_RIWAYAT).insert(baru).execute()
                             supabase.table(TBL_COA_RIWAYAT).update({
                                 "status": "DIKOREKSI", "diganti_oleh": nb,
-                                "alasan_batal": f"Koreksi nomor (Admin QC): {alasan_kor.strip()}",
+                                "alasan_batal": f"Koreksi nomor ({st.session_state.get('rqc_nama') or 'Admin QC'}): {alasan_kor.strip()}",
                                 "dibatalkan_at": datetime.now(timezone.utc).isoformat(),
                             }).eq("id", int(rek["id"])).execute()
                             ambil_riwayat.clear()
