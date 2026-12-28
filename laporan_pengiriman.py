@@ -1,5 +1,6 @@
 import streamlit as st
 import aturan_kemasan as _ak
+import plot_jadwal as _plot
 import pandas as pd
 from supabase import create_client, Client
 import io
@@ -118,8 +119,16 @@ def hapus_master_coa(nama: str):
     list_master_coa.clear()
 
 
+def nama_dasar_customer(nama: str) -> str:
+    """'TSP Pandaan 261226' / 'TRMS Kletek 2' -> nama customer tanpa tanggal kirim & nomor truk (untuk cetakan & ingatan format COA)."""
+    n = clean_str(nama)
+    for _ in range(2):
+        n = re.sub(r'\s+(?:\d{6}|\d{1,2})$', '', n)
+    return n
+
+
 def kunci_customer(nama: str) -> str:
-    return re.sub(r'\s+', ' ', clean_str(nama)).upper()
+    return re.sub(r'\s+', ' ', nama_dasar_customer(nama)).upper()
 
 
 @st.cache_data(ttl=600, show_spinner=False)
@@ -503,6 +512,30 @@ def cek_status_sisipan(ids: list) -> dict:
         return {}
 
 
+def lisan_belum_sah(rows: list) -> list:
+    """Verifikasi QC lisan (order tambahan) untuk pengiriman ini yang belum disahkan di aplikasi QC -> COA terkunci."""
+    kunci = {}
+    for r in rows or []:
+        kunci.setdefault((clean_str(r.get("Customer")).upper(), clean_str(r.get("Part Number")).upper()), set()).add(clean_str(r.get("Tanggal Kirim"))[:10])
+    if not kunci:
+        return []
+    try:
+        data = supabase.table("jadwal_pengiriman").select("*").ilike("catatan", "%[LISAN:%").order("id", desc=True).limit(200).execute().data or []
+    except Exception:
+        return []
+    hasil = []
+    for j in data:
+        info = _plot.baca_lisan(j.get("catatan"))
+        tgl_set = kunci.get((clean_str(j.get("target_penerima")).upper(), clean_str(j.get("part_number")).upper()))
+        if not info or not tgl_set or clean_str(j.get("status")).upper() in ("CANCELLED", "BATAL"):
+            continue
+        tgl_j = pd.to_datetime(clean_str(j.get("jadwal_kirim")), format="%d-%m-%Y", errors="coerce")
+        dekat = [t for t in (pd.to_datetime(x, errors="coerce") for x in tgl_set) if pd.isna(t) or pd.isna(tgl_j) or abs((t - tgl_j).days) <= 2]
+        if dekat:
+            hasil.append(info)
+    return hasil
+
+
 def _kunci_transaksi(waktu_wib_str: str, lokasi: str, pn: str, lot: str) -> tuple:
     return (clean_str(waktu_wib_str), clean_str(lokasi).upper(), clean_str(pn).upper(), clean_str(lot) or "-")
 
@@ -534,6 +567,34 @@ def ambil_kunci_outbound_direversal(start_utc: str) -> set:
     except Exception:
         pass
     return kunci
+
+
+def tanggal_pengiriman(customer: str, detail: str, tgl_muat: str) -> str:
+    """
+    Tanggal kirim (yyyy-mm-dd) mengikuti penamaan, bukan jam muat: tanggal di belakang nama ("TSP Pandaan 261226"),
+    lalu jadwal di Outbound ("Jadwal 28-12-2026"), terakhir tanggal muat.
+    """
+    m = re.search(r'\s(\d{2})(\d{2})(\d{2})$', clean_str(customer))
+    if m:
+        try:
+            tgl_n = date(2000 + int(m.group(3)), int(m.group(2)), int(m.group(1)))
+            if not tgl_muat or abs((tgl_n - date.fromisoformat(tgl_muat)).days) <= 60:
+                return tgl_n.isoformat()
+        except ValueError:
+            pass
+    m = re.search(r'Jadwal\s+(\d{2})-(\d{2})-(\d{4})', clean_str(detail))
+    if m:
+        return f"{m.group(3)}-{m.group(2)}-{m.group(1)}"
+    return tgl_muat
+
+
+def ambil_pengiriman(tgl_mulai, tgl_selesai) -> list:
+    """Pengiriman yang tanggal kirim ATAU tanggal muatnya di rentang ini, lengkap walau muatnya berjam-jam / lewat tengah malam."""
+    logs = fetch_pengiriman_logs(tgl_mulai - timedelta(days=2), tgl_selesai + timedelta(days=5))
+    kunci = lambda h: (h['Tanggal Kirim'], h['Customer'], h['Part Number'])
+    a, z = tgl_mulai.isoformat(), tgl_selesai.isoformat()
+    masuk = {kunci(h) for h in logs if a <= h['Tanggal Kirim'] <= z or a <= h['Tanggal Muat'] <= z}
+    return [h for h in logs if kunci(h) in masuk]
 
 
 def fetch_pengiriman_logs(tgl_mulai, tgl_selesai) -> list:
@@ -607,7 +668,8 @@ def fetch_pengiriman_logs(tgl_mulai, tgl_selesai) -> list:
         hasil.append({
             'id': r.get('id'),
             'ts_epoch': ts_epoch,
-            'Tanggal Kirim': tgl_str,
+            'Tanggal Kirim': tanggal_pengiriman(tujuan, detail, tgl_str),
+            'Tanggal Muat': tgl_str,
             'Jam Outbound': jam_str,
             'Customer': tujuan,
             # Dokumen resmi memakai kode & nama asli (tanpa siasat varian palet 1P=xxB / 1P=xxS);
@@ -625,7 +687,12 @@ def fetch_pengiriman_logs(tgl_mulai, tgl_selesai) -> list:
             'Keterangan Log': clean_str(r.get('keterangan')),
             'Jenis Transaksi': clean_str(r.get('jenis_transaksi')),
         })
-    return terapkan_batal_muat(hasil, semua, df_master)
+    # 'Batal muat' tercatat sebagai barang MASUK kembali ke rak, jadi dibaca terpisah
+    res_b = (
+        supabase.table(TBL_LOG_MUTASI).select("*").eq("arus", "MASUK").ilike("jenis_transaksi", "BATAL MUAT%")
+        .gte("waktu_transaksi", start_utc).limit(5000).execute()
+    )
+    return terapkan_batal_muat(hasil, res_b.data or [], df_master)
 
 
 def terapkan_batal_muat(hasil: list, semua_log: list, df_master: pd.DataFrame) -> list:
@@ -637,7 +704,8 @@ def terapkan_batal_muat(hasil: list, semua_log: list, df_master: pd.DataFrame) -
     for r in semua_log:
         if clean_str(r.get('arus')).upper() != "MASUK":
             continue
-        if "BATAL MUAT" not in clean_str(r.get('jenis_transaksi')).upper():
+        jenis_b = clean_str(r.get('jenis_transaksi')).upper()
+        if "BATAL MUAT" not in jenis_b or "DIREVERSAL" in jenis_b:
             continue
         dt_b = pd.to_datetime(r.get('waktu_transaksi'), utc=True, errors='coerce')
         tujuan_b = clean_str(r.get('tujuan_kategori'))
@@ -645,6 +713,7 @@ def terapkan_batal_muat(hasil: list, semua_log: list, df_master: pd.DataFrame) -
         batal_list.append({
             'ts': (dt_b + timedelta(hours=7)).timestamp() if pd.notna(dt_b) else float('inf'),
             'cust': cust_b,
+            'tgl': tanggal_pengiriman(cust_b, r.get('detail_sistem'), ""),
             'pn': clean_str(r.get('part_number')).upper(),
             'lot': clean_str(r.get('lot_number')) or "-",
             'pcs': safe_int(r.get('total_pcs'), 0),
@@ -659,6 +728,7 @@ def terapkan_batal_muat(hasil: list, semua_log: list, df_master: pd.DataFrame) -
             [
                 h for h in hasil
                 if clean_str(h.get('Customer')) == b['cust']
+                and (not b['tgl'] or h.get('Tanggal Kirim') == b['tgl'])
                 and clean_str(h.get('Part Number Asli')).upper() == b['pn']
                 and clean_str(h.get('Lot Number')) == b['lot']
                 and h.get('ts_epoch', 0) <= b['ts']
@@ -684,29 +754,14 @@ def terapkan_batal_muat(hasil: list, semua_log: list, df_master: pd.DataFrame) -
     return [h for h in hasil if h.get('Total Pcs', 0) > 0]
 
 
-def assign_rit_pengiriman(df_logs: pd.DataFrame, gap_menit: int = 30) -> pd.DataFrame:
+def tandai_pengiriman(df_logs: pd.DataFrame) -> pd.DataFrame:
     """
-    Memisahkan pengiriman ke Customer & Produk yang sama dalam 1 hari menjadi Rit/Trip terpisah
-    (Rit #1, Rit #2, dst.) apabila selisih waktu eksekusi outbound melebihi `gap_menit`.
+    1 pengiriman = nama customer + tanggal kirim + produk, berapa jam pun muatnya. Truk kedua di hari yang sama
+    dibedakan lewat namanya sejak di jadwal (mis. "CS2 Sukabumi 1", "CS2 Sukabumi 2").
+    Kolom Rit dipertahankan ("Rit #1") hanya agar kunci COA yang sudah pernah dibuat tetap cocok.
     """
     df = df_logs.sort_values('ts_epoch', ascending=True).copy()
-    rit_labels = {}
-
-    for (tgl_k, cust_k, pn_k), grp in df.groupby(['Tanggal Kirim', 'Customer', 'Part Number'], sort=False):
-        grp_sorted = grp.sort_values('ts_epoch', ascending=True)
-        rit_no = 1
-        prev_ts = None
-        for idx, row in grp_sorted.iterrows():
-            cur_ts = float(row['ts_epoch'])
-            # Sisipan hasil produksi menutup kekurangan truk yang sedang dimuat -> selalu ikut rit sebelumnya
-            # (produksi bisa datang > jeda rit setelah muat rak; tetap 1 truk = 1 rit = 1 set COA)
-            sisipan_prod = "PRODUKSI LANGSUNG" in clean_str(row.get('Jenis Transaksi')).upper()
-            if prev_ts is not None and (cur_ts - prev_ts) > (gap_menit * 60) and not sisipan_prod:
-                rit_no += 1
-            rit_labels[idx] = f"Rit #{rit_no}"
-            prev_ts = cur_ts
-
-    df['Rit'] = df.index.map(rit_labels)
+    df['Rit'] = "Rit #1"
     return df
 
 
@@ -902,7 +957,7 @@ def coa_aktif_untuk_cek(hari: int = 60) -> list:
 
 @st.cache_data(ttl=300, show_spinner=False)
 def _logs_pengiriman_cek(tgl_1: date, tgl_2: date) -> list:
-    return fetch_pengiriman_logs(tgl_1, tgl_2)
+    return ambil_pengiriman(tgl_1, tgl_2)
 
 
 def _urai_kunci_kirim(ks: str) -> tuple:
@@ -913,7 +968,7 @@ def _urai_kunci_kirim(ks: str) -> tuple:
     return tgl, cust, rit, pn
 
 
-def periksa_coa_vs_pengiriman(gap_menit: int) -> dict:
+def periksa_coa_vs_pengiriman() -> dict:
     """
     Bandingkan COA AKTIF dengan data pengiriman SEKARANG (setelah UNDO / reversal, termasuk yang dilakukan
     berhari-hari kemudian). Return {"hilang": [rekaman COA], "berubah": {kunci_kirim: info}}.
@@ -923,10 +978,10 @@ def periksa_coa_vs_pengiriman(gap_menit: int) -> dict:
         return {"hilang": [], "berubah": {}}
     tgls = sorted({c["kunci_kirim"][:10] for c in coas})
     logs = _logs_pengiriman_cek(date.fromisoformat(tgls[0]), date.fromisoformat(tgls[-1]))
-    df_cek = assign_rit_pengiriman(pd.DataFrame(logs), gap_menit=int(gap_menit)) if logs else pd.DataFrame()
+    df_cek = tandai_pengiriman(pd.DataFrame(logs)) if logs else pd.DataFrame()
     df_master_cek = load_master_produk()
 
-    isi_kirim = {}
+    isi_kirim, tgl_muat = {}, {}
     if not df_cek.empty:
         for (tgl_c, cust_c, rit_c, pn_c), grp_c in df_cek.groupby(['Tanggal Kirim', 'Customer', 'Rit', 'Part Number'], sort=False):
             br = generate_coa_breakdown(grp_c.to_dict('records'), df_master_cek)
@@ -934,7 +989,9 @@ def periksa_coa_vs_pengiriman(gap_menit: int) -> dict:
             lots_c = lots_mentah - {"", "-"}
             qty_c = int(br['Delivery Quantity (Pcs)'].sum()) if not br.empty else 0
             # Barang luar rak tanpa lot (lot dilengkapi QC di COA): tandai agar lot COA tidak dianggap berubah
-            isi_kirim[f"{tgl_c}_{cust_c}_{rit_c}_{pn_c}"] = (lots_c, qty_c, bool(lots_mentah & {"", "-"}))
+            ks_c = f"{tgl_c}_{cust_c}_{rit_c}_{pn_c}"
+            isi_kirim[ks_c] = (lots_c, qty_c, bool(lots_mentah & {"", "-"}))
+            tgl_muat[ks_c] = set(grp_c['Tanggal Muat']) | {tgl_c}
 
     per_kunci = {}
     for c in coas:
@@ -950,11 +1007,11 @@ def periksa_coa_vs_pengiriman(gap_menit: int) -> dict:
     for ks, rows in per_kunci.items():
         lots_coa = {l.strip() for r in rows for l in clean_str(r.get("lot")).split(",")} - {"", "-"}
         qty_coa = sum(safe_int(r.get("qty_pcs"), 0) for r in rows)
-        # Jeda rit di layar bisa berbeda dengan saat COA dibuat (rit terpecah / tergabung): bandingkan juga dengan
-        # rit lain dan gabungan semua rit di tanggal, customer & produk yang sama.
-        tgl_k, cust_k, _rit_k, pn_k = _urai_kunci_kirim(ks)
+        # COA lama memakai tanggal muat & pemisahan rit menurut jeda waktu: dicocokkan ke pengiriman yang sama
+        # (customer + produk) lewat tanggal kirim atau tanggal muatnya.
+        tgl_k, cust_k, rit_k, pn_k = _urai_kunci_kirim(ks)
         alt = [v for k, v in isi_kirim.items()
-               if (lambda u: (u[0], u[1], u[3]) == (tgl_k, cust_k, pn_k))(_urai_kunci_kirim(k))]
+               if (lambda u: (u[1], u[3]) == (cust_k, pn_k) and tgl_k in tgl_muat[k])(_urai_kunci_kirim(k))]
         if not alt:
             hilang.extend(rows)
             continue
@@ -962,6 +1019,8 @@ def periksa_coa_vs_pengiriman(gap_menit: int) -> dict:
         kandidat = ([isi_kirim[ks]] if ks in isi_kirim else []) + alt + [gabungan]
         if any(_cocok(a, lots_coa, qty_coa) for a in kandidat):
             continue
+        if rit_k != "Rit #1" and any(lots_coa <= a[0] and qty_coa <= a[1] for a in alt):
+            continue   # COA lama untuk sebagian muatan (rit terpecah): isinya masih ada di pengiriman
         skrg = isi_kirim.get(ks) or max(alt, key=lambda a: len(a[0] & lots_coa))
         if not _cocok(skrg, lots_coa, qty_coa):
             berubah[ks] = {
@@ -1040,15 +1099,13 @@ st.caption("Rekap jadwal pengiriman Customer yang telah selesai dieksekusi Outbo
 hari_ini_wib = get_waktu_jkt().date()
 
 with st.container(border=True):
-    f_col1, f_col2, f_col3, f_col4, f_col5 = st.columns([1.0, 1.0, 1.4, 0.9, 0.9])
+    f_col1, f_col2, f_col3, f_col5 = st.columns([1.0, 1.0, 1.8, 0.9])
     with f_col1:
         tgl_awal = st.date_input("Dari Tanggal Kirim", value=hari_ini_wib, max_value=hari_ini_wib)
     with f_col2:
         tgl_akhir = st.date_input("Sampai Tanggal Kirim", value=hari_ini_wib, min_value=tgl_awal, max_value=hari_ini_wib)
     with f_col3:
         cari_teks = st.text_input("Filter Customer / Produk / Lot", placeholder="Ketik nama customer / item...")
-    with f_col4:
-        gap_rit_menit = st.number_input("Jeda Rit (Menit)", min_value=5, max_value=240, value=30, step=5)
     with f_col5:
         st.write("")
         st.write("")
@@ -1056,7 +1113,7 @@ with st.container(border=True):
 
 if btn_muat or 'pengiriman_logs_cache' not in st.session_state or st.session_state.get('pengiriman_range') != (tgl_awal, tgl_akhir):
     with st.spinner("Mengambil data pengiriman Customer dari Supabase..."):
-        st.session_state['pengiriman_logs_cache'] = fetch_pengiriman_logs(tgl_awal, tgl_akhir)
+        st.session_state['pengiriman_logs_cache'] = ambil_pengiriman(tgl_awal, tgl_akhir)
         st.session_state['pengiriman_range'] = (tgl_awal, tgl_akhir)
 
 raw_logs = st.session_state.get('pengiriman_logs_cache', [])
@@ -1067,7 +1124,7 @@ if btn_muat:
 cek_coa = {"hilang": [], "berubah": {}}
 if riwayat_coa_siap()[0]:
     try:
-        cek_coa = periksa_coa_vs_pengiriman(int(gap_rit_menit))
+        cek_coa = periksa_coa_vs_pengiriman()
     except Exception as e_cek:
         st.caption(f"⚠️ Pemeriksaan COA vs pengiriman gagal: {e_cek}")
 render_peringatan_coa(cek_coa)
@@ -1076,7 +1133,7 @@ if not raw_logs:
     st.info("Belum ada jadwal pengiriman Customer yang selesai Outbound pada rentang tanggal tersebut.")
     st.stop()
 
-df_all = assign_rit_pengiriman(pd.DataFrame(raw_logs), gap_menit=int(gap_rit_menit))
+df_all = tandai_pengiriman(pd.DataFrame(raw_logs))
 
 # Dibatasi per PIC (sama dengan Approval QC): PIC hanya melihat kategori produk miliknya, Admin QC melihat semua.
 kategori_pic = list(st.session_state.get("rqc_allowed_categories") or [])
@@ -1108,7 +1165,7 @@ if df_filtered.empty:
     st.stop()
 
 # ==========================================================
-# 4. TABEL REKAP PENGIRIMAN PER JADWAL & RIT
+# 4. TABEL REKAP PENGIRIMAN (NAMA CUSTOMER + TANGGAL KIRIM + PRODUK)
 # ==========================================================
 st.subheader("1. Daftar Jadwal Pengiriman Customer Selesai Outbound")
 
@@ -1123,13 +1180,15 @@ for (tgl_k, cust_k, rit_k, pn_k, nama_k), grp in df_filtered.groupby(
     pcs_luar = int(grp.loc[grp['Sumber'] == "Luar Rak", 'Total Pcs'].sum())
     pcs_produksi = int(grp.loc[grp['Sumber'] == "Produksi Langsung", 'Total Pcs'].sum())
     jml_lot_unik = grp['Lot Number'].nunique()
-    jam_awal = grp['Jam Outbound'].min()
-    jam_akhir = grp['Jam Outbound'].max()
+    grp_u = grp.sort_values('ts_epoch')
+    teks_w = lambda r: (r['Jam Outbound'][:5] if r['Tanggal Muat'] == tgl_k else f"{r['Tanggal Muat'][8:]}/{r['Tanggal Muat'][5:7]} {r['Jam Outbound'][:5]}")
+    jam_awal, jam_akhir = teks_w(grp_u.iloc[0]), teks_w(grp_u.iloc[-1])
     rentang_jam = jam_awal if jam_awal == jam_akhir else f"{jam_awal} - {jam_akhir}"
 
     grouped_list.append({
         'Tanggal Kirim': tgl_k,
         'Rit': rit_k,
+        '_ts': float(grp['ts_epoch'].max()),
         'Waktu Outbound': rentang_jam,
         'Customer': cust_k,
         'Part Number': pn_k,
@@ -1143,10 +1202,10 @@ for (tgl_k, cust_k, rit_k, pn_k, nama_k), grp in df_filtered.groupby(
         'Baris Rak Diambil': ", ".join(sorted(grp['Lokasi Asal'].unique()))
     })
 
-df_rekap_kirim = pd.DataFrame(grouped_list).sort_values(['Tanggal Kirim', 'Waktu Outbound'], ascending=[False, False]).reset_index(drop=True)
+df_rekap_kirim = pd.DataFrame(grouped_list).sort_values('_ts', ascending=False).reset_index(drop=True)
 
 m1, m2, m3 = st.columns(3)
-m1.metric("Total Rit / Jadwal Terkirim", f"{len(df_rekap_kirim)} Pengiriman")
+m1.metric("Total Terkirim", f"{len(df_rekap_kirim)} Pengiriman")
 m2.metric("Total Pallet Utuh Terkirim", f"{int(df_rekap_kirim['Pallet Utuh'].sum()):,} Pallet")
 m3.metric("Grand Total Terkirim", f"{int(df_rekap_kirim['Total Terkirim (Pcs)'].sum()):,} Pcs")
 
@@ -1155,6 +1214,8 @@ st.dataframe(
     hide_index=True,
     use_container_width=True,
     column_config={
+        'Rit': None,
+        '_ts': None,
         'Total Terkirim (Pcs)': st.column_config.NumberColumn("Total Terkirim (Pcs)", format="%d"),
         'Dari Luar Rak (Pcs)': st.column_config.NumberColumn("Dari Luar Rak (Pcs)", format="%d", help="Bagian dari Total Terkirim yang berasal dari barang treatment/sortir di luar racking."),
         'Dari Produksi (Pcs)': st.column_config.NumberColumn("Dari Produksi (Pcs)", format="%d", help="Bagian dari Total Terkirim yang berasal dari Sisipan Hasil Produksi Baru (langsung muat dari produksi)."),
@@ -1163,7 +1224,7 @@ st.dataframe(
 )
 
 # ==========================================================
-# 5. TARIK DATA UNTUK COA (PER RIT / PILIH MANUAL PER BARIS)
+# 5. TARIK DATA UNTUK COA (PER PENGIRIMAN / PILIH MANUAL PER BARIS)
 # ==========================================================
 st.divider()
 st.subheader("2. Pilih Pengiriman untuk COA (QC)")
@@ -1171,8 +1232,8 @@ st.subheader("2. Pilih Pengiriman untuk COA (QC)")
 mode_tarik_coa = st.radio(
     "Mode Penarikan COA:",
     [
-        "📦 Per Jadwal / Rit Pengiriman (Otomatis)",
-        "☑️ Pilih Manual per Baris Mutasi Rak (Untuk 2 Truk Muat Bersamaan)"
+        "📦 Per Pengiriman (Otomatis)",
+        "☑️ Pilih Manual per Baris (2 truk dengan nama customer yang sama)"
     ],
     horizontal=True,
     key="mode_tarik_coa"
@@ -1185,13 +1246,13 @@ if mode_tarik_coa.startswith("📦"):
     opsi_pengiriman = []
     for _, r in df_rekap_kirim.iterrows():
         lbl = (
-            f"[{r['Tanggal Kirim']} • {r['Rit']} ({r['Waktu Outbound']})] {r['Customer']} — "
+            f"[{r['Tanggal Kirim']} • {r['Waktu Outbound']}] {r['Customer']} — "
             f"{r['Nama Produk']} ({r['Part Number']}) | Total: {r['Total Terkirim (Pcs)']:,} pcs"
         )
         opsi_pengiriman.append((lbl, r))
 
     pilih_lbl = st.selectbox(
-        "Pilih Jadwal / Rit Pengiriman Customer:",
+        "Pilih Pengiriman Customer:",
         options=[x[0] for x in opsi_pengiriman],
         key="sel_jadwal_coa"
     )
@@ -1215,7 +1276,7 @@ if mode_tarik_coa.startswith("📦"):
 
     coa_header_info = {
         'Customer': sel_meta['Customer'],
-        'Tanggal': f"{sel_meta['Tanggal Kirim']} ({sel_meta['Rit']})",
+        'Tanggal': f"{sel_meta['Tanggal Kirim']} ({sel_meta['Waktu Outbound']})",
         'Produk': sel_meta['Nama Produk'],
         'Part Number': sel_meta['Part Number'],
         'KeySuffix': f"{sel_meta['Tanggal Kirim']}_{sel_meta['Customer']}_{sel_meta['Rit']}_{sel_meta['Part Number']}"
@@ -1271,13 +1332,13 @@ if rows_for_coa:
     with st.container(border=True):
         h_c1, h_c2, h_c3, h_c4 = st.columns(4)
         h_c1.markdown(f"**Customer:**\n\n{coa_header_info['Customer']}")
-        h_c2.markdown(f"**Tanggal / Rit Kirim:**\n\n{coa_header_info['Tanggal']}")
+        h_c2.markdown(f"**Tanggal Kirim:**\n\n{coa_header_info['Tanggal']}")
         h_c3.markdown(f"**Produk / Part Number:**\n\n{coa_header_info['Produk']} (`{coa_header_info['Part Number']}`)")
         h_c4.markdown(f"**Total Delivery Quantity:**\n\n**{int(df_coa['Delivery Quantity (Pcs)'].sum()):,} pcs**")
 
         with st.expander("🔍 Lihat Detail Sumber Log Outbound (Audit Trail Rak)"):
             df_src_audit = pd.DataFrame(rows_for_coa)[
-                ['Tanggal Kirim', 'Jam Outbound', 'Rit', 'Sumber', 'Lokasi Asal', 'Lot Number', 'Pallet Utuh', 'Pecahan (Dus/Sak)', 'Total Pcs', 'Detail Sistem']
+                ['Tanggal Muat', 'Jam Outbound', 'Sumber', 'Lokasi Asal', 'Lot Number', 'Pallet Utuh', 'Pecahan (Dus/Sak)', 'Total Pcs', 'Detail Sistem']
             ]
             st.dataframe(df_src_audit, hide_index=True, use_container_width=True)
 
@@ -1303,7 +1364,16 @@ if rows_for_coa:
     st.divider()
     st.subheader("3. Cetak COA Resmi (Format Master QC)")
 
-    if sisipan_belum_qc:
+    lisan_belum = lisan_belum_sah(rows_for_coa)
+    if lisan_belum:
+        st.error(
+            "🔒 **COA terkunci.** Barang ini dimuat dengan pemeriksaan QC langsung yang belum disahkan: "
+            + ", ".join(f"**{x['qc']}** ({x['oleh']}, {x['waktu']})" for x in lisan_belum)
+            + ". Sahkan dulu di menu **✅ Approval QC**."
+        )
+        if st.session_state.get("_qc_app_shell") and hasattr(st, "page_link"):
+            st.page_link("RQC.py", label="➡️ Buka Approval QC")
+    elif sisipan_belum_qc:
         st.error(
             "🔒 **COA terkunci.** Pengiriman ini memuat Sisipan Hasil Produksi yang belum di-approve QC: "
             + ", ".join(f"Lot `{clean_str(v.get('lot_number'))}`" for v in sisipan_belum_qc)
@@ -1520,10 +1590,12 @@ if rows_for_coa:
                     grup_tanggal = list(grup_tanggal) + [("TAMBAHAN", [])] * int(n_tambah)
                     with st.form(key=f"form_coa_{ks}_{sheet_pilih['sheet']}", border=False):
                         # ---------- Isian bersama (berlaku untuk semua COA pengiriman ini) ----------
-                        tgl_kirim_opsi = sorted({clean_str(x.get('Tanggal Kirim')) for x in rows_for_coa if clean_str(x.get('Tanggal Kirim'))}, reverse=True)
+                        tgl_kirim_opsi = sorted({
+                            tanggal_pengiriman(x.get('Customer'), "", clean_str(x.get('Tanggal Muat')))
+                            for x in rows_for_coa if clean_str(x.get('Tanggal Muat'))}, reverse=True)
                         c_i1, c_i2, c_i3 = st.columns([1.4, 0.8, 1.2])
                         with c_i1:
-                            cust_default = clean_str(isian_master.get("customer")) or cust_coa
+                            cust_default = clean_str(isian_master.get("customer")) or nama_dasar_customer(cust_coa)
                             cust_cetak = st.text_input(
                                 "Customer Name (tercetak)", value=cust_default,
                                 help="Default memakai nama resmi yang sudah tertulis di master (bila ada), selain itu nama dari data kirim.",
