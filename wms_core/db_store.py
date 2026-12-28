@@ -634,6 +634,65 @@ def tulis_baris_log(rows: list, percobaan: int = 3) -> bool:
         return False
 
 
+JENIS_TANDA_TERISI, JENIS_TANDA_LEPAS = "TANDA RAK TERISI", "TANDA RAK DILEPAS"
+HARI_TANDA_TERISI = 14
+
+
+def _tulis_tanda_rak(jenis: str, kolom: str, baris: int, produk: str, palet: int, detail: str, operator: str):
+    kol, b = clean_str(kolom).upper(), _safe_int_val(baris, 0)
+    supabase.table(DB_LOG_MUTASI).insert({
+        "waktu_transaksi": datetime.now(timezone.utc).isoformat(), "arus": "KOREKSI", "jenis_transaksi": jenis,
+        "lokasi_rak": f"{kol}-{b}", "kolom": kol, "baris": b, "part_number": "-", "nama_produk": clean_str(produk) or "-", "lot_number": "-",
+        "mutasi_pallet": 0, "mutasi_pecahan": 0, "mutasi_eceran": 0, "total_pcs": 0,
+        "tujuan_kategori": "BELUM DIINPUT" if jenis == JENIS_TANDA_TERISI else "TANDA DILEPAS",
+        "detail_sistem": f"Perkiraan: {_safe_int_val(palet, 0)} palet | {detail}".strip(" |"),
+        "operator": clean_str(operator) or "Operator", "keterangan": clean_str(detail) or "-",
+    }).execute()
+    lorong_ditandai.clear()
+
+
+def tandai_rak_terisi(kolom, baris, barang, palet, sisi, tgl_datang, operator):
+    """Barang sudah naik rak tetapi belum bisa diinput (part number belum terdaftar): lorong tidak ditawarkan ke Inbound."""
+    _tulis_tanda_rak(JENIS_TANDA_TERISI, kolom, baris, barang, palet, f"Masuk dari: {sisi} | Datang: {tgl_datang}", operator)
+
+
+def lepas_tanda_rak(kolom, baris, operator):
+    _tulis_tanda_rak(JENIS_TANDA_LEPAS, kolom, baris, "-", 0, "Tanda dilepas", operator)
+
+
+@st.cache_data(ttl=20, show_spinner=False)
+def lorong_ditandai() -> dict:
+    """
+    {"F-14": {"barang", "palet", "detail", "operator", "waktu"}} lorong yang masih ditandai terisi.
+    Tanda hilang sendiri begitu barang bongkaran diinput ke lorong itu, atau dilepas.
+    """
+    try:
+        sejak = (datetime.now(timezone.utc) - timedelta(days=HARI_TANDA_TERISI)).isoformat()
+        rows = (supabase.table(DB_LOG_MUTASI).select("*").in_("jenis_transaksi", [JENIS_TANDA_TERISI, JENIS_TANDA_LEPAS])
+                .gte("waktu_transaksi", sejak).order("waktu_transaksi", desc=False).limit(500).execute().data or [])
+        aktif = {}
+        for r in rows:
+            loc = clean_str(r.get("lokasi_rak"))
+            aktif.pop(loc, None)
+            if clean_str(r.get("jenis_transaksi")) == JENIS_TANDA_TERISI:
+                m = re.search(r"Perkiraan:\s*(\d+)", clean_str(r.get("detail_sistem")))
+                aktif[loc] = {"barang": clean_str(r.get("nama_produk")), "palet": int(m.group(1)) if m else 0,
+                              "detail": clean_str(r.get("keterangan")), "operator": clean_str(r.get("operator")),
+                              "waktu": clean_str(r.get("waktu_transaksi")), "kolom": clean_str(r.get("kolom")), "baris": _safe_int_val(r.get("baris"), 0)}
+        if not aktif:
+            return {}
+        awal = min(x["waktu"] for x in aktif.values())
+        masuk = (supabase.table(DB_LOG_MUTASI).select("lokasi_rak,lot_number,waktu_transaksi").eq("arus", "MASUK")
+                 .gte("waktu_transaksi", awal).ilike("lot_number", "%ngkaran%").order("waktu_transaksi", desc=True).limit(1000).execute().data or [])
+        for r in masuk:
+            loc = clean_str(r.get("lokasi_rak"))
+            if loc in aktif and _parse_dt_wib(r.get("waktu_transaksi")) > _parse_dt_wib(aktif[loc]["waktu"]):
+                aktif.pop(loc)
+        return aktif
+    except Exception:
+        return {}
+
+
 def catat_log_mutasi(jenis, kolom, baris, produk, part_num, no_lot, pallet_utuh, pecahan, eceran, keterangan: str = ""):
     row = buat_baris_log(jenis, kolom, baris, produk, part_num, no_lot, pallet_utuh, pecahan, eceran, keterangan)
     if not tulis_baris_log([row]):
