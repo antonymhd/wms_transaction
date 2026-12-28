@@ -1664,6 +1664,7 @@ def render_inbound_rekomendasi_admin(reset_key: int):
     """Inbound admin: isi item, lot bebas (tanpa kunci shift), sistem merekomendasikan rak seperti LTIn."""
     try:
         from wms_core.algorithms import hitung_kandidat_rak_inbound
+        from wms_core.db_store import lorong_ditandai
     except Exception as e_imp:
         st.error(f"❌ Modul rekomendasi (wms_core) gagal dimuat: {e_imp}. Gunakan mode 📍 Pilih Rak Manual.")
         return
@@ -1767,8 +1768,10 @@ def render_inbound_rekomendasi_admin(reset_key: int):
         st.warning(f"⚠️ Pecahan {qty_d} {sat} ≥ 1 palet penuh ({unit_per_plt}). Sebaiknya dihitung sebagai palet utuh.")
 
     c_s1, c_s2 = st.columns([1, 2])
-    sisi = c_s1.radio("Masuk dari", ["BELAKANG", "DEPAN"], horizontal=True, key=f"rk_sisi_{reset_key}",
-                      help="BELAKANG = sisi masuk normal. DEPAN = push-back dari sisi pintu keluar.")
+    is_bk = meta_jenis["kode"] == "BONGKARAN"  # bongkaran di lapangan masuk dari depan
+    sisi = c_s1.radio("Masuk dari", ["BELAKANG", "DEPAN"], index=1 if is_bk else 0, horizontal=True,
+                      key=f"rk_sisi_{'bk_' if is_bk else ''}{reset_key}",
+                      help="BELAKANG = sisi masuk normal. DEPAN = push-back dari sisi pintu keluar (bongkaran plant lain).")
     catatan = clean_str(c_s2.text_input("Catatan Rak (Opsional)", key=f"rk_cat_{reset_key}"))
 
     ada_pecahan = qty_d > 0 or qty_e > 0
@@ -1806,6 +1809,7 @@ def render_inbound_rekomendasi_admin(reset_key: int):
         cache_rek["data"], in_produk, in_part,
         sisi_masuk=sisi, target_lot=in_lot,
         mode_fifo_retur=meta_jenis["fifo_retur"], qty_butuh=total_slot,
+        mode_bongkaran=meta_jenis["kode"] == "BONGKARAN", lorong_ditutup=lorong_ditandai(),
     )
     if df_kand is None or df_kand.empty:
         st.error("❌ Tidak ada rak yang memenuhi aturan untuk item ini. Gunakan mode 📍 Pilih Rak Manual jika fisik masih muat.")
@@ -2059,9 +2063,29 @@ else:
     # Tidak ada aksi yang bisa di-UNDO: id log yang terkumpul tidak dipakai lagi
     st.session_state['_log_ids_aksi'] = []
 
+def render_rak_belum_diinput():
+    """Rak yang ditandai operator: barang bongkaran sudah naik, part number / inputnya belum ada."""
+    try:
+        from wms_core.db_store import lepas_tanda_rak, lorong_ditandai
+        tanda = lorong_ditandai()
+    except Exception:
+        return
+    if not tanda:
+        return
+    with st.expander(f"📌 {len(tanda)} rak terisi, belum diinput", expanded=False):
+        st.caption("Tanda hilang sendiri setelah barang bongkarannya diinput ke rak itu.")
+        for loc, x in tanda.items():
+            c1, c2 = st.columns([5, 1])
+            c1.markdown(f"**{x['baris']}{x['kolom']}** · {x['barang']} · ±{x['palet']} palet · {x['detail']} · oleh {x['operator']}")
+            if c2.button("Lepas", key=f"lepas_tanda_{loc}", use_container_width=True):
+                lepas_tanda_rak(x["kolom"], x["baris"], "Admin")
+                st.rerun()
+
+
 # Wadah ini SELALU ada (walau kosong) supaya posisi st.tabs di bawahnya tidak bergeser saat notifikasi
 # muncul/hilang. Kalau bergeser, Streamlit membuka lagi tab pertama setiap kali selesai simpan.
 with st.container():
+    render_rak_belum_diinput()
     if st.session_state['action_status'] == 'DONE' and st.session_state.get('undo_dict'):
         with st.container(border=True):
             st.success(f"✅ **Sukses:** {st.session_state['action_msg']}")
@@ -2131,7 +2155,7 @@ with tab1:
 
     mode_inbound_admin = st.radio(
         "Mode Inbound",
-        ["🎯 Rekomendasi Sistem (seperti LTIn)", "📍 Pilih Rak Manual"],
+        ["🎯 Rekomendasi Sistem", "📍 Pilih Rak Manual"],
         horizontal=True, key="in_mode_admin",
         help="Rekomendasi: isi barang & lot dulu, sistem memilih rak. Manual: pilih rak sendiri dulu (untuk koreksi / kondisi khusus).",
     )
@@ -2250,7 +2274,9 @@ with tab1:
                         in_eceran = st.number_input("Eceran (Pcs)", min_value=0, step=1, value=0, key=f"in_eceran_input_{reset_key}")
 
                 in_catatan_ops = st.text_input("Catatan Rak (Opsional)", placeholder="Cth: Titipan Produksi / Retur", key=f"in_cat_input_{reset_key}")
-                in_dari_depan = st.checkbox("📥 Masukkan dari DEPAN Rak (Push-back)", key=f"in_pushback_{reset_key}")
+                is_bk_man = clean_str(in_lot).upper().startswith(("BONGKARAN", "BNGKARAN"))  # bongkaran masuk dari depan
+                in_dari_depan = st.checkbox("📥 Masukkan dari DEPAN Rak (Push-back)", value=is_bk_man,
+                                            key=f"in_pushback_{'bk_' if is_bk_man else ''}{reset_key}")
 
                 # Opsi opsional jika di rak tujuan sudah ada palet pecahan & ingin digabung
                 kandidat_pecahan_rak = []
