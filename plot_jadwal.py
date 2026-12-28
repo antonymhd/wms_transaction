@@ -305,6 +305,10 @@ def stok_rak_item(records: list, pn: str, upp: int, boleh=None) -> list:
         for x in baris:
             x["urut"] = (x["terhalang"], x["lokasi"])
     baris.sort(key=lambda x: x["urut"])
+    # 1 lorong = 1 sisi ambil (sama dengan instruksi Outbound): mengikuti lot yang pertama diambil di lorong itu
+    sisi_lorong = {}
+    for x in baris:
+        x["sisi"] = sisi_lorong.setdefault(x["lokasi"], x["sisi"])
     return baris
 
 
