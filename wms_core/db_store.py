@@ -2,6 +2,7 @@
 import copy
 import json
 import re
+import time
 from datetime import datetime, timedelta, timezone
 import pandas as pd
 import streamlit as st
@@ -564,7 +565,8 @@ def update_qc_slot_terplot(
     return kolom_terdampak
 
 
-def catat_log_mutasi(jenis, kolom, baris, produk, part_num, no_lot, pallet_utuh, pecahan, eceran, keterangan: str = ""):
+def buat_baris_log(jenis, kolom, baris, produk, part_num, no_lot, pallet_utuh, pecahan, eceran, keterangan: str = "") -> dict:
+    """Menyusun 1 baris log mutasi (belum ditulis ke database)."""
     kol_str = clean_str(kolom)
     bar_int = _safe_int_val(baris, 0)
     if bar_int > 0:
@@ -583,7 +585,7 @@ def catat_log_mutasi(jenis, kolom, baris, produk, part_num, no_lot, pallet_utuh,
 
     op_name = clean_str(st.session_state.get("operator")) or "Operator Lapangan"
     ec_int = _safe_int_val(eceran, 0)
-    row_log = {
+    return {
         "waktu_transaksi": datetime.now(timezone.utc).isoformat(),
         "arus": arus,
         "jenis_transaksi": str(jenis),
@@ -602,10 +604,142 @@ def catat_log_mutasi(jenis, kolom, baris, produk, part_num, no_lot, pallet_utuh,
         "operator": op_name,
         "keterangan": str(keterangan),
     }
+
+
+def _log_sudah_ada(rows: list) -> bool:
+    """True bila baris log ini (operator + waktu persis) sudah ada di database."""
+    waktu = [r["waktu_transaksi"] for r in rows]
+    res = (
+        supabase.table(DB_LOG_MUTASI).select("id")
+        .eq("operator", rows[0]["operator"]).in_("waktu_transaksi", waktu).execute()
+    )
+    return len(res.data or []) > 0
+
+
+def tulis_baris_log(rows: list, percobaan: int = 3) -> bool:
+    """Menulis semua baris log sekaligus (semua masuk atau tidak sama sekali). Gagal -> dicoba lagi tanpa menulis dobel."""
+    if not rows:
+        return True
+    for ke in range(percobaan):
+        try:
+            if ke > 0 and _log_sudah_ada(rows):
+                return True
+            supabase.table(DB_LOG_MUTASI).insert(rows).execute()
+            return True
+        except Exception:
+            time.sleep(0.6 * (ke + 1))
     try:
-        supabase.table(DB_LOG_MUTASI).insert(row_log).execute()
+        return _log_sudah_ada(rows)
     except Exception:
-        pass
+        return False
+
+
+def catat_log_mutasi(jenis, kolom, baris, produk, part_num, no_lot, pallet_utuh, pecahan, eceran, keterangan: str = ""):
+    row = buat_baris_log(jenis, kolom, baris, produk, part_num, no_lot, pallet_utuh, pecahan, eceran, keterangan)
+    if not tulis_baris_log([row]):
+        st.toast("⚠️ Stok sudah tersimpan tetapi LOG gagal ditulis. Lapor administrator.", icon="⚠️")
+
+
+# ----------------------------------------------------------
+# JURNAL SIMPAN INBOUND: catatan "sedang menyimpan" ditulis SEBELUM stok berubah dan dihapus setelah log masuk.
+# Bila proses terputus di tengah (sinyal, refresh, ketuk dua kali), aplikasi memeriksa rak lalu melengkapi log sendiri.
+# ----------------------------------------------------------
+def _id_jurnal(operator_name: str) -> str:
+    return f"JURNAL_INBOUND_{clean_str(operator_name)}"
+
+
+def _isi_produk_lorong(kolom: str, baris: int, part_num: str) -> list:
+    pn = clean_str(part_num).upper()
+    return sorted(
+        f"{clean_str(d.get('Lot Number'))}|{clean_str(d.get('Keterangan')) or 'Utuh'}"
+        for d in ambil_isi_lorong(kolom, baris) if clean_str(d.get("Part Number")).upper() == pn
+    )
+
+
+def mulai_jurnal_inbound(operator_name: str, rows_log: list, sidik: str = ""):
+    """Dipanggil tepat sebelum stok disimpan. Error dibiarkan naik: stok belum berubah, operator bisa mengulang."""
+    lorong = {}
+    for r in rows_log:
+        kunci = f"{r['lokasi_rak']}|{r['part_number']}"
+        if kunci not in lorong:
+            lorong[kunci] = _isi_produk_lorong(r["kolom"], r["baris"], r["part_number"])
+    _upsert_json_doc(DB_DRAFT_INBOUND, _id_jurnal(operator_name), {
+        "jurnal": True, "mulai": datetime.now(timezone.utc).isoformat(), "sidik": sidik,
+        "sebelum": lorong, "rows": rows_log,
+    })
+
+
+def tutup_jurnal_inbound(operator_name: str):
+    try:
+        supabase.table(DB_DRAFT_INBOUND).delete().in_("doc_id", [_id_jurnal(operator_name)]).execute()
+    except Exception:
+        pass  # jurnal tersisa tidak berbahaya: pemeriksaan berikutnya melihat log sudah ada
+
+
+def pulihkan_jurnal_inbound(operator_name: str):
+    """
+    Memeriksa simpanan inbound yang terputus. Return None bila tidak ada, atau
+    {"status": "TUNGGU" | "MASUK" | "SEBAGIAN" | "BELUM" | "LOG_GAGAL", "jam", "masuk": [teks], "belum": [teks]}.
+    """
+    if not clean_str(operator_name):
+        return None
+    data = _read_json_doc(DB_DRAFT_INBOUND, [_id_jurnal(operator_name)])
+    if not data or not data[0].get("rows"):
+        return None
+    j = data[0]
+    rows = j["rows"]
+    if _log_sudah_ada(rows):
+        tutup_jurnal_inbound(operator_name)
+        return None  # tersimpan lengkap, hanya jurnalnya yang belum terhapus
+    mulai = pd.to_datetime(j.get("mulai"), utc=True, errors="coerce")
+    if not pd.isna(mulai) and (datetime.now(timezone.utc) - mulai.to_pydatetime()).total_seconds() < 15:
+        return {"status": "TUNGGU"}
+
+    berubah = {}
+    for kunci, isi_lama in (j.get("sebelum") or {}).items():
+        lok, pn = kunci.split("|", 1)
+        kol, bar = lok.split("-", 1)
+        berubah[kunci] = _isi_produk_lorong(kol, int(bar), pn) != list(isi_lama or [])
+    masuk = [r for r in rows if berubah.get(f"{r['lokasi_rak']}|{r['part_number']}")]
+    belum = [r for r in rows if r not in masuk]
+
+    def _teks(r):
+        jml = f"{r['mutasi_pallet']} palet" + (f" + {r['mutasi_pecahan']} pecahan" if r["mutasi_pecahan"] else "")
+        return f"{r['nama_produk']} • Lot {r['lot_number']} • {jml} → Rak {r['lokasi_rak']}"
+
+    hasil = {
+        "jam": (mulai + timedelta(hours=7)).strftime("%H:%M") if not pd.isna(mulai) else "-",
+        "masuk": [_teks(r) for r in masuk], "belum": [_teks(r) for r in belum],
+    }
+    if masuk:
+        for r in masuk:
+            r["detail_sistem"] = f"{r['detail_sistem']} | Log dilengkapi otomatis (simpan terputus)"
+            r["keterangan"] = r["detail_sistem"]
+        if not tulis_baris_log(masuk):
+            return {**hasil, "status": "LOG_GAGAL"}
+    tutup_jurnal_inbound(operator_name)
+    return {**hasil, "status": "BELUM" if not masuk else ("SEBAGIAN" if belum else "MASUK")}
+
+
+def lot_sudah_di_lorong(in_cart: list) -> list:
+    """
+    Pengaman kedua, melihat ISI RAK (bukan log): lot yang sama sudah ada di lorong tujuan dengan jumlah >= yang akan
+    disimpan. Berlaku juga bila yang menginput sebelumnya orang lain / admin.
+    """
+    hasil = []
+    for it in in_cart or []:
+        pn, lot = clean_str(it.get("pilih_part")).upper(), clean_str(it.get("in_lot")).upper()
+        for al in it.get("alokasi_terpilih") or []:
+            q = _safe_int_val(al.get("qty_p"), 0)
+            if q <= 0:
+                continue
+            ada = sum(
+                1 for d in ambil_isi_lorong(al["Kolom"], al["Baris"])
+                if clean_str(d.get("Part Number")).upper() == pn and clean_str(d.get("Lot Number")).upper() == lot
+            )
+            if ada >= q:
+                hasil.append(f"Lot **{lot}** sudah ada **{ada} palet** di rak **{al['Kolom']}-{al['Baris']}**")
+    return hasil
 
 
 def cari_inbound_serupa(operator_name: str, in_cart: list, menit: int = 15):
