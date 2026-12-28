@@ -266,10 +266,10 @@ elif st.session_state.mode_transaksi == "WIP":
 
         with st.spinner("🔍 Memindai posisi lorong depan & belakang..."):
             semua_data = core.get_all_racking_data()
-            df_rekap = core.cari_lokasi_stok_hibrida(semua_data, st.session_state.item, utamakan_retur_wip=True)
+            df_rekap = core.cari_lokasi_stok_hibrida(semua_data, st.session_state.item, exclude_staging=True, utamakan_retur_wip=True)
 
             if df_rekap.empty:
-                st.error("❌ Stok WIP untuk item ini tidak ditemukan di seluruh rak!")
+                st.error("❌ Stok WIP untuk item ini tidak ditemukan di rak A sampai G!")
             else:
                 for idx, row in df_rekap.iterrows():
                     sisi_akses = row.get('SisiAkses', 'DEPAN')
