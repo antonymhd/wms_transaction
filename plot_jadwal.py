@@ -226,7 +226,7 @@ def _parse_ket(ket) -> tuple:
     return 0, (int(m.group(1)) if m else 0)
 
 
-def _sisi_ambil(lorong: list, grup: list) -> tuple:
+def _sisi_ambil(lorong: list, grup: list, terbalik: bool = False) -> tuple:
     """Sama dengan tentukan_sisi_ambil: (sisi, jumlah palet penghalang)."""
     grup = sorted(grup)
     if not grup:
@@ -235,7 +235,7 @@ def _sisi_ambil(lorong: list, grup: list) -> tuple:
     campur = len({pn for _, pn in lorong}) >= 2
     depan = sum(1 for p, _ in lorong if p < grup[0] and p not in sg)
     belakang = sum(1 for p, _ in lorong if p > grup[-1] and p not in sg)
-    if campur and belakang < depan:
+    if (terbalik and not campur) or (campur and belakang < depan):
         return "BELAKANG", belakang
     return "DEPAN", depan
 
@@ -263,6 +263,7 @@ def stok_rak_item(records: list, pn: str, upp: int, boleh=None) -> list:
     baris = []
     for (k, b), isi in lorong.items():
         peta = [(pk, p) for pk, p, _ in isi]
+        terbalik = _ambil.lorong_terbalik([(pk, r.get("Lot Number")) for pk, _, r in isi])
         grup = {}
         for pk, p, r in isi:
             if p != pn_c or (boleh is not None and not boleh(r)):
@@ -277,7 +278,7 @@ def stok_rak_item(records: list, pn: str, upp: int, boleh=None) -> list:
                 g["catatan"].add(str(r.get("Catatan")).strip())
             g["nama"] = g["nama"] or str(r.get("Nama Produk") or "")
         for lot, g in grup.items():
-            sisi, halang = _sisi_ambil(peta, g["pk"])
+            sisi, halang = _sisi_ambil(peta, g["pk"], terbalik)
             unit = g["palet"] * max(upp, 0) + g["pecahan"]
             if unit <= 0 and g["palet"] <= 0:
                 continue
@@ -310,6 +311,119 @@ def stok_rak_item(records: list, pn: str, upp: int, boleh=None) -> list:
     for x in baris:
         x["sisi"] = sisi_lorong.setdefault(x["lokasi"], x["sisi"])
     return baris
+
+
+# ----------------------------------------------------------------------------------------------
+# MUAT TAMBAHAN (order yang masuk setelah jadwal dibuat) & VERIFIKASI QC LISAN
+#   [TAMBAHAN: CSD Rina | Op Agung | 28/12 22:10]      -> order tambahan, dibuat dari Outbound / Admin
+#   [LISAN: Dewi | Op Agung | 28/12 22:15]             -> QC memeriksa langsung, COA terkunci
+#   [LISAN SAH: Dewi | Rina (QC Outgoing) 29/12 07:00] -> sudah disahkan di aplikasi QC
+# ----------------------------------------------------------------------------------------------
+_POLA_TAMBAHAN = re.compile(r"\[TAMBAHAN:\s*([^\]]*)\]", re.IGNORECASE)
+_POLA_LISAN = re.compile(r"\[LISAN:\s*([^\]]*)\]", re.IGNORECASE)
+
+
+def _isi_tag(*bagian) -> str:
+    return " | ".join(re.sub(r"\s+", " ", re.sub(r"[\[\]|]", " ", str(x or ""))).strip() or "-" for x in bagian)
+
+
+def buat_tag_tambahan(csd: str, pembuat: str, waktu: str) -> str:
+    return f"[TAMBAHAN: {_isi_tag('CSD ' + str(csd or '-').strip(), pembuat, waktu)}]"
+
+
+def baca_tambahan(catatan: str) -> dict:
+    """{} bila bukan order tambahan; selain itu {'csd', 'oleh', 'waktu'} dari tag terakhir."""
+    m = _POLA_TAMBAHAN.findall(str(catatan or ""))
+    if not m:
+        return {}
+    b = [x.strip() for x in m[-1].split("|")] + ["", "", ""]
+    return {"csd": re.sub(r"^CSD\s*", "", b[0]).strip(" -"), "oleh": b[1], "waktu": b[2]}
+
+
+def buat_tag_lisan(qc: str, operator: str, waktu: str) -> str:
+    return f"[LISAN: {_isi_tag(qc, 'Op ' + str(operator), waktu)}]"
+
+
+def baca_lisan(catatan: str) -> dict:
+    """Verifikasi lisan yang BELUM disahkan QC di aplikasi: {'qc', 'oleh', 'waktu'} atau {}."""
+    m = _POLA_LISAN.findall(str(catatan or ""))
+    if not m:
+        return {}
+    b = [x.strip() for x in m[-1].split("|")] + ["", "", ""]
+    return {"qc": b[0], "oleh": b[1], "waktu": b[2]}
+
+
+def sahkan_lisan(catatan: str, pic: str) -> str:
+    return _POLA_LISAN.sub(lambda m: f"[LISAN SAH: {_isi_tag(m.group(1).split('|')[0], pic)}]", str(catatan or ""))
+
+
+def nama_truk_berikutnya(nama: str, sudah: list) -> str:
+    """Truk tambahan setelah jadwal pertama tersimpan: "CS2 Sukabumi" sudah ada -> "CS2 Sukabumi 2"."""
+    dasar = re.sub(r"\s+\d{1,2}$", "", str(nama or "").strip())
+    pakai = [1]
+    for x in sudah:
+        m = re.fullmatch(re.escape(dasar) + r"(?:\s+(\d{1,2}))?", str(x or "").strip(), flags=re.IGNORECASE)
+        if m:
+            pakai.append(int(m.group(1) or 1))
+    return f"{dasar} {max(pakai) + 1}"
+
+
+def lot_dipesan_lain(jadwal: list, pn: str, upp: int, stok_lot: dict, kecuali=(), sejak=None) -> tuple:
+    """
+    Bagian lot yang sudah di-approve QC untuk customer lain tetapi belum dimuat.
+    jadwal: [{id, pn, cust, tgl (date|None), status, qty_p, qty_d, real_p, real_d, approved: [lot, ...]}]
+    Return ({lot: unit}, {lot: [customer]}).
+    """
+    sisa, dipesan, milik = dict(stok_lot), {}, {}
+    for j in sorted(jadwal, key=lambda x: (str(x.get("tgl") or "9999"), x.get("id") or 0)):
+        if j.get("id") in kecuali or str(j.get("pn")).upper() != str(pn).upper():
+            continue
+        if str(j.get("status")).upper() in ("COMPLETED", "CANCELLED", "BATAL", "IN_STAGING"):
+            continue
+        if sejak and j.get("tgl") and j["tgl"] < sejak:
+            continue
+        butuh = (int(j.get("qty_p") or 0) - int(j.get("real_p") or 0)) * upp + int(j.get("qty_d") or 0) - int(j.get("real_d") or 0)
+        for lot in j.get("approved") or []:
+            if butuh <= 0:
+                break
+            ambil = min(butuh, sisa.get(lot, 0))
+            if ambil > 0:
+                sisa[lot] -= ambil
+                butuh -= ambil
+                dipesan[lot] = dipesan.get(lot, 0) + ambil
+                milik.setdefault(lot, [])
+                if j.get("cust") not in milik[lot]:
+                    milik[lot].append(j.get("cust"))
+    return dipesan, milik
+
+
+def saran_rak(records: list, pn: str, upp: int, butuh: int, jadwal: list = (), kecuali=(), sejak=None, boleh=None, lewati_lot=()) -> dict:
+    """
+    Rak yang disarankan untuk order tambahan, urutan ambil sama dengan Outbound. Lot yang sudah disiapkan untuk
+    customer lain dilewati; dipakai hanya bila stok lain tidak cukup (ditandai).
+    Return {"baris": [{lokasi, sisi, lot, unit, dipakai_juga: [cust]}], "lots": [...], "kurang": unit}
+    """
+    baris = [x for x in stok_rak_item(records, pn, upp, boleh) if x["lot"] not in set(lewati_lot)]
+    stok_lot = {}
+    for x in baris:
+        stok_lot[x["lot"]] = stok_lot.get(x["lot"], 0) + x["unit"]
+    dipesan, milik = lot_dipesan_lain(list(jadwal), pn, upp, stok_lot, kecuali, sejak)
+    hasil, sisa_butuh, tertahan = [], int(butuh or 0), []
+    for x in baris:
+        tahan = min(x["unit"], dipesan.get(x["lot"], 0))
+        if tahan:
+            dipesan[x["lot"]] -= tahan
+            tertahan.append((x, tahan))
+        ambil = min(sisa_butuh, x["unit"] - tahan)
+        if ambil > 0:
+            hasil.append({"lokasi": x["lokasi"], "sisi": x["sisi"], "lot": x["lot"], "unit": ambil, "dipakai_juga": []})
+            sisa_butuh -= ambil
+    for x, tahan in tertahan:
+        ambil = min(sisa_butuh, tahan)
+        if ambil > 0:
+            hasil.append({"lokasi": x["lokasi"], "sisi": x["sisi"], "lot": x["lot"], "unit": ambil, "dipakai_juga": milik.get(x["lot"], [])})
+            sisa_butuh -= ambil
+    return {"baris": hasil, "lots": list(dict.fromkeys(h["lot"] for h in hasil)), "kurang": sisa_butuh}
 
 
 def pilih_baris_rencana(baris: list, butuh_unit: int, cadangan: int = 2) -> list:
