@@ -1673,7 +1673,7 @@ def render_plot_approved(df_jadwal: pd.DataFrame, df_rak: pd.DataFrame, daftar_t
             else:
                 st.session_state["plot_approved_png"] = (jk, _plot.gambar_plot_png(
                     blok, f"PLOT PENGAMBILAN — Kirim {jk}",
-                    "Qty = jumlah yang diambil • Acuan ambil tetap aplikasi Outbound",
+                    "Qty = jumlah yang diambil • BL = ambil dari belakang, tanpa BL = dari depan • Acuan: aplikasi Outbound",
                     f"APPROVED QC • {pic} • {get_waktu_jkt().strftime('%d-%m-%Y %H:%M')} WIB", (0, 128, 0),
                 ))
         hasil = st.session_state.get("plot_approved_png")
@@ -2103,21 +2103,24 @@ def rekomendasi_lot_urutan_ambil(df_rak: pd.DataFrame, pn: str, customer_rows: l
             "uid": f"{kol}-{int(bar)}|{lot_c}", "lokasi": f"{kol}-{int(bar)}",
             "posisi": pallets[0] if sisi["sisi"] == "DEPAN" else -pallets[-1],
             "terhalang": int(sisi["terhalang"]), "lot": lot_c, "tgl_sort": parse_lot_date(lot_c),
-            "palet": p_tot, "pecahan": d_tot,
+            "palet": p_tot, "pecahan": d_tot, "sisi": sisi["sisi"],
         })
     hasil = _ambil.alokasi_blok_produksi(baris, target_u, upp)
+    # Di dalam lorong: urut posisi palet dari sisi ambil (bukan abjad lot), sama dengan urutan di Outbound
+    info = {b["uid"]: b for b in baris}
     diambil = sorted(
         ((h["urutan_blok"], uid, h) for uid, h in hasil.items()),
-        key=lambda x: (x[0], x[1]),
+        key=lambda x: (x[0], info[x[1]]["posisi"]),
     )
-    lots, per_lorong = [], {}
+    lots, per_lorong, sisi_lorong = [], {}, {}
     for _, uid, h in diambil:
         lok, lot_c = uid.split("|", 1)
         if lot_c not in lots:
             lots.append(lot_c)
-        q = f"{h['ambil_p']}P" + (f"+{h['ambil_d']} {sat}" if h["ambil_d"] else "")
+        q = " + ".join(([f"{h['ambil_p']}P"] if h["ambil_p"] else []) + ([f"{h['ambil_d']} {sat}"] if h["ambil_d"] else []))
+        sisi_lorong.setdefault(lok, info[uid]["sisi"])  # 1 lorong = 1 sisi, mengikuti lot yang pertama diambil
         per_lorong.setdefault((h["urutan_lorong"], lok), []).append(f"{lot_c} ({q})")
-    teks = [f"{no}. Rak {lok}: " + ", ".join(isi) for (no, lok), isi in sorted(per_lorong.items())]
+    teks = [f"{no}. Rak {lok}, ambil dari **{sisi_lorong[lok]}**: " + ", ".join(isi) for (no, lok), isi in sorted(per_lorong.items())]
     total_ambil = sum(h["ambil_p"] * upp + h["ambil_d"] for h in hasil.values())
     return {"lots": lots, "baris": teks, "kurang": max(0, wajib_u - total_ambil), "satuan": sat}
 
@@ -2761,7 +2764,7 @@ else:
             )
         ]
         with st.container(border=True):
-            st.markdown("**🎯 Approve Sesuai Urutan Ambil** — lot yang akan diambil operator LTOut2")
+            st.markdown("**🎯 Approve Sesuai Urutan Ambil** — lot yang akan diambil operator Outbound")
             st.caption(
                 "Per lorong, dihabiskan satu periode produksi yang bersambung (shift 1-2-3, boleh lintas hari). "
                 "Bila lot di lorong melompat ke mass production berikutnya, pindah ke rak dengan lot tertua."
