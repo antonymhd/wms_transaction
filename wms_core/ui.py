@@ -20,7 +20,13 @@ from .db_store import (
     jalankan_undo_lorong,
     siapkan_undo_lorong,
     tandai_log_dibatalkan,
+    buat_baris_log,
     catat_log_mutasi,
+    lot_sudah_di_lorong,
+    mulai_jurnal_inbound,
+    pulihkan_jurnal_inbound,
+    tulis_baris_log,
+    tutup_jurnal_inbound,
     get_all_racking_data,
     get_df_master_terfilter,
     get_jadwal_pengiriman,
@@ -292,6 +298,7 @@ def render_header_dan_undo(app_title, accent_color, prefix_app, mode_badge="", r
             st.rerun()
         st.markdown("</div>", unsafe_allow_html=True)
 
+    _periksa_simpan_terputus(prefix_app)
     info_simpan = st.session_state.pop("_inb_info_simpan", None)
     if info_simpan:
         st.warning(info_simpan)
@@ -728,6 +735,58 @@ def render_pemilihan_produk(df_master: pd.DataFrame, allow_back_to_slide1: bool 
         else:
             for idx, row in df_item.iterrows():
                 _tombol_item(idx, row)
+
+
+def _periksa_simpan_terputus(prefix_app: str):
+    """
+    Simpan inbound yang terputus (sinyal, refresh, ketuk dua kali) diperiksa ke rak: sudah masuk -> log dilengkapi &
+    form dikosongkan; belum masuk -> operator diberi tahu untuk mengulang. Operator tidak perlu menebak.
+    """
+    op = clean_str(st.session_state.get("operator"))
+    if not op or prefix_app not in {"IN", "IN2"}:
+        return
+    if not st.session_state.get("_inb_proses") and st.session_state.get("_inb_jurnal_dicek") == op:
+        return
+    hasil = None
+    try:
+        with st.spinner("Memeriksa simpanan terakhir..."):
+            for _ in range(7):
+                hasil = pulihkan_jurnal_inbound(op)
+                if not hasil or hasil["status"] != "TUNGGU":
+                    break
+                time.sleep(3)
+    except Exception:
+        return  # database tidak terjangkau: diperiksa lagi pada klik berikutnya
+    if hasil and hasil["status"] == "TUNGGU":
+        st.warning("⏳ Simpanan terakhir masih diproses. Tunggu sebentar, jangan input ulang.")
+        st.stop()
+    if hasil and hasil["status"] == "LOG_GAGAL":
+        st.session_state["_inb_proses"] = True
+        st.warning("⏳ Barang SUDAH MASUK RAK, catatan log belum tersimpan. Jangan input ulang.")
+        st.button("🔄 PERIKSA LAGI", type="primary", use_container_width=True, key=f"btn_cek_log_{prefix_app}")
+        st.stop()
+    st.session_state["_inb_jurnal_dicek"] = op
+    st.session_state["_inb_proses"] = False
+    if not hasil:
+        return
+    daftar = lambda x: "".join(f"\n- {t}" for t in x)
+    if hasil["status"] == "BELUM":
+        st.session_state["_inb_kunci_simpan"] = None
+        st.session_state["_inb_info_simpan"] = (
+            f"❌ Simpanan pukul {hasil['jam']} **BELUM masuk rak** (terputus). Silakan simpan ulang:" + daftar(hasil["belum"])
+        )
+        return
+    info = f"✅ Simpanan pukul {hasil['jam']} **SUDAH MASUK RAK**. Jangan input ulang:" + daftar(hasil["masuk"])
+    if hasil["belum"]:
+        info += "\n\n❌ Yang ini **BELUM masuk**, input lagi:" + daftar(hasil["belum"])
+    info += "\n\nAda yang salah? Lapor administrator (UNDO tidak tersedia untuk simpanan ini)."
+    kirim_notif_telegram(
+        "🛟 <b>RMS · SIMPAN TERPUTUS DIPULIHKAN</b>\n"
+        f"👤 {escape_html(op)} • pukul {hasil['jam']}\n" + "\n".join(escape_html(t) for t in hasil["masuk"])
+    )
+    _selesaikan_form_inbound(prefix_app, None, info=info)
+    st.session_state["mode_transaksi"] = None
+    st.rerun()
 
 
 def _selesaikan_form_inbound(prefix_app: str, reset_keys=None, info: str = ""):
@@ -2106,6 +2165,7 @@ def render_alur_inbound_terpadu(
             )
             serupa = cari_inbound_serupa(st.session_state.operator, in_cart)
             konfirmasi_beda = False
+            ada_di_rak = False
             if serupa:
                 with st.container(border=True):
                     st.success(
@@ -2131,7 +2191,19 @@ def render_alur_inbound_terpadu(
                              key=f"btn_buka_kunci_inb_{prefix_app}"):
                     st.session_state["_inb_kunci_simpan"] = None
                     st.rerun()
-            terkunci = (bool(serupa) and not konfirmasi_beda) or (baru_dikirim and not serupa)
+            if not serupa and not baru_dikirim:
+                # Pengaman isi rak: tetap bekerja walaupun log simpanan sebelumnya tidak ada
+                cek_rak = st.session_state.get("_inb_cek_rak") or {}
+                if cek_rak.get("sig") != draft_sig_s7 or (time.time() - float(cek_rak.get("waktu", 0))) > 30:
+                    try:
+                        cek_rak = {"sig": draft_sig_s7, "waktu": time.time(), "ada": lot_sudah_di_lorong(in_cart)}
+                    except Exception:
+                        cek_rak = {"sig": draft_sig_s7, "waktu": 0, "ada": []}
+                    st.session_state["_inb_cek_rak"] = cek_rak
+                if cek_rak["ada"]:
+                    st.warning("⚠️ " + "  \n".join(cek_rak["ada"]) + ".  \nCek dulu, mungkin **sudah pernah diinput**.")
+                    ada_di_rak = not st.checkbox("Ini palet BERBEDA (tambahan)", key=f"chk_rak_beda_{prefix_app}_{draft_sig_s7}")
+            terkunci = (bool(serupa) and not konfirmasi_beda) or (baru_dikirim and not serupa) or ada_di_rak
             if terkunci and auto_simpan_rek:
                 auto_simpan_rek = False  # transaksi identik baru saja dikirim -> jangan simpan otomatis lagi
             if konfirmasi_beda and serupa:
@@ -2197,13 +2269,7 @@ def render_alur_inbound_terpadu(
                         if (st.session_state.get("undo_record") or {}).get("status") == "DONE":
                             tutup_undo_firestore(prefix_app, st.session_state.operator, "CLOSED")
                         log_sejak_undo = datetime.now(timezone.utc).isoformat()
-                        backup_kolom = proses_inbound_batch_transaction(transaction, doc_refs_dict, batch_payload)
-                        sudah_tersimpan = True
-                        lorong_undo_inb = siapkan_undo_lorong(
-                            backup_kolom,
-                            [(al["Kolom"], al["Baris"]) for b_it in batch_payload for al in b_it["alokasi_list"]],
-                        )
-
+                        baris_log = []
                         blok_tele_items = []
                         ringkasan_undo_items = []
 
@@ -2255,7 +2321,7 @@ def render_alur_inbound_terpadu(
                                         f"{teks_ket_al} | Campur 2 Lot: "
                                         f"{pc_log['lot_lama']}={pc_log['qty_lama']} + {pc_log['lot_baru']}={pc_log['qty_baru']}"
                                     )
-                                    catat_log_mutasi(
+                                    baris_log.append(buat_baris_log(
                                         jenis_log_item,
                                         al["Kolom"],
                                         al["Baris"],
@@ -2266,14 +2332,14 @@ def render_alur_inbound_terpadu(
                                         tot_unit_cmp if is_pec_cmp else 0,
                                         0,
                                         ket_log_cmp,
-                                    )
+                                    ))
                                     info_campur_tele = (
                                         f"🔀 <b>Palet Campur:</b> <code>{escape_html(pc_log['lot_number'])}</code> "
                                         f"({pc_log['qty_lama']} + {pc_log['qty_baru']} {satuan_c}) di {al['Kolom']}-{al['Baris']}\n"
                                     )
 
                                 if al["qty_p"] > 0 or al["qty_c"] > 0:
-                                    catat_log_mutasi(
+                                    baris_log.append(buat_baris_log(
                                         jenis_log_item,
                                         al["Kolom"],
                                         al["Baris"],
@@ -2284,7 +2350,7 @@ def render_alur_inbound_terpadu(
                                         al["qty_c"],
                                         0,
                                         teks_ket_al,
-                                    )
+                                    ))
 
                                 cmp_str = "1P Campur+" if pc_log else ""
                                 p_str = f"+{al['qty_c']}{satuan_c}" if al["qty_c"] > 0 else ""
@@ -2310,6 +2376,20 @@ def render_alur_inbound_terpadu(
                                 f"📦 {it_data['item']}{tag_undo} ({part_aktif}) • Lot {lot_aktif} • "
                                 f"{tot_p_akt} Plt{pecahan_tele}{camp_tele_qty} → Rak {lokasi_gabungan} ({sisi_str})"
                             )
+
+                        # Jurnal dulu, lalu stok, lalu log: bila terputus di mana pun, aplikasi bisa memulihkan sendiri
+                        st.session_state["_inb_proses"] = True
+                        mulai_jurnal_inbound(st.session_state.operator, baris_log, draft_sig_s7)
+                        backup_kolom = proses_inbound_batch_transaction(transaction, doc_refs_dict, batch_payload)
+                        sudah_tersimpan = True
+                        log_ok = tulis_baris_log(baris_log)
+                        if log_ok:
+                            tutup_jurnal_inbound(st.session_state.operator)
+                            st.session_state["_inb_proses"] = False
+                        lorong_undo_inb = siapkan_undo_lorong(
+                            backup_kolom,
+                            [(al["Kolom"], al["Baris"]) for b_it in batch_payload for al in b_it["alokasi_list"]],
+                        )
 
                         pesan_tele = (
                             f"📥 <b>{judul_tele}</b>\n"
@@ -2351,7 +2431,14 @@ def render_alur_inbound_terpadu(
                                 "UNDO tidak tersedia untuk transaksi ini. JANGAN input ulang; bila ada yang salah, lapor Admin."
                             ))
                             st.rerun()
+                        if type(err) is not ValueError:  # jawaban server rusak/terputus, bukan validasi -> periksa ke rak
+                            st.session_state["_inb_proses"] = True
+                            st.error("❌ Koneksi terputus saat menyimpan. Tekan tombol di bawah untuk memeriksa.")
+                            st.button("🔄 PERIKSA SIMPANAN", type="primary", use_container_width=True, key=f"btn_periksa_v_{prefix_app}")
+                            st.stop()
                         st.session_state["_inb_kunci_simpan"] = None  # gagal -> boleh kirim ulang
+                        tutup_jurnal_inbound(st.session_state.operator)
+                        st.session_state["_inb_proses"] = False
                         st.error(f"❌ Validasi Kapasitas: {err}")
                     except Exception as err:
                         if sudah_tersimpan:
@@ -2360,8 +2447,11 @@ def render_alur_inbound_terpadu(
                                 "UNDO tidak tersedia untuk transaksi ini. JANGAN input ulang; bila ada yang salah, lapor Admin."
                             ))
                             st.rerun()
-                        st.session_state["_inb_kunci_simpan"] = None
-                        st.error(f"❌ Kesalahan Sistem: {err}")
+                        # Stok mungkin sudah tersimpan sebagian/seluruhnya (jawaban server terputus) -> diperiksa ke rak lewat jurnal
+                        st.session_state["_inb_proses"] = True
+                        st.error("❌ Koneksi terputus saat menyimpan. Tekan tombol di bawah untuk memeriksa.")
+                        st.caption(f"Detail: {err}")
+                        st.button("🔄 PERIKSA SIMPANAN", type="primary", use_container_width=True, key=f"btn_periksa_{prefix_app}")
 
 
 def render_alur_pengambilan_terpadu(
