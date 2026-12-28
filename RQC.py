@@ -28,6 +28,7 @@ DEFAULT_SESSION_STATE = {
     'rqc_authenticated': False,
     'rqc_role_key': "",
     'rqc_role_label': "",
+    'rqc_nama': "",  # nama orang yang login (hanya QC Delivery & QC Outgoing; dicatat di approval, hold, COA)
     'rqc_allowed_categories': [],
     'rqc_slide': 1,
     'selected_jk': "",
@@ -198,12 +199,14 @@ RQC_ROLE_DEFINITIONS = {
         "categories": ["Cup Natural", "Cup Color", "Cup Printing", "All Preform"],
         "badge": "🚚 Semua Kategori",
         "opsional": True,
+        "wajib_nama": True,  # orangnya berganti tiap shift -> nama diisi setiap masuk
     },
     "qc_outgoing": {
         "label": "QC Outgoing Production",
         "categories": ["Cup Natural", "Cup Color", "Cup Printing", "All Preform"],
         "badge": "🏭 Semua Kategori",
         "opsional": True,
+        "wajib_nama": True,
     },
 }
 
@@ -1654,8 +1657,19 @@ def susun_blok_plot_approved(df_jadwal: pd.DataFrame, jk: str, df_rak: pd.DataFr
             "produk": nama.upper() + (f"  @{upp} {_plot.satuan_label(sat)}/P" if upp else ""),
             "warna_idx": warna_pn[pn], "baris": rows, "catatan": catatan,
             "catatan_qc": _plot.baca_catatan_qc(r.get("Catatan")),
+            "pn": pn, "kategori": clean_str(r.get("Kategori")),
+            "belum": catatan.startswith("TUNGGU VERIFIKASI") or any(b[1] == "TUNGGU VERIFIKASI QC" for b in rows),
         })
     return blok
+
+
+def teks_belum_selesai_qc(blok: list) -> str:
+    """'Preform (2 item), Cup Printing (1 item)' untuk item yang keputusannya belum lengkap; kosong bila sudah semua."""
+    per_kat = {}
+    for b in blok:
+        if b["belum"]:
+            per_kat.setdefault(b["kategori"].replace("All ", "") or "Lainnya", set()).add(b["pn"])
+    return ", ".join(f"{k} ({len(v)} item)" for k, v in per_kat.items())
 
 
 def render_plot_approved(df_jadwal: pd.DataFrame, df_rak: pd.DataFrame, daftar_tgl: list, pic: str):
@@ -1664,9 +1678,14 @@ def render_plot_approved(df_jadwal: pd.DataFrame, df_rak: pd.DataFrame, daftar_t
             st.info("Belum ada jadwal aktif.")
             return
         jk = st.selectbox("Tanggal kirim", daftar_tgl, key="plot_app_tgl")
-        st.caption("Isi gambar: luar rak yang di-approve, lalu lokasi & lot rak yang di-approve dengan jumlah yang diambil.")
+        st.caption("Dikirim ke grup oleh QC Delivery atau QC Outgoing, setelah semua item selesai.")
+        blok = susun_blok_plot_approved(df_jadwal, jk, df_rak)
+        belum = teks_belum_selesai_qc(blok)
+        if belum:
+            st.warning(f"⏳ **Belum selesai:** {belum}")
+        elif blok:
+            st.success("✅ Semua item sudah diputuskan QC. Gambar siap dikirim.")
         if st.button("🖼️ Buat Gambar APPROVED", type="primary", use_container_width=True, key="btn_plot_approved"):
-            blok = susun_blok_plot_approved(df_jadwal, jk, df_rak)
             if not blok:
                 st.session_state.pop("plot_approved_png", None)
                 st.warning("Tidak ada jadwal aktif di tanggal ini.")
@@ -1674,7 +1693,8 @@ def render_plot_approved(df_jadwal: pd.DataFrame, df_rak: pd.DataFrame, daftar_t
                 st.session_state["plot_approved_png"] = (jk, _plot.gambar_plot_png(
                     blok, f"PLOT PENGAMBILAN — Kirim {jk}",
                     "Qty = jumlah yang diambil • BL = ambil dari belakang, tanpa BL = dari depan • Acuan: aplikasi Outbound",
-                    f"APPROVED QC • {pic} • {get_waktu_jkt().strftime('%d-%m-%Y %H:%M')} WIB", (0, 128, 0),
+                    f"{'BELUM LENGKAP' if belum else 'APPROVED QC'} • {pic} • {get_waktu_jkt().strftime('%d-%m-%Y %H:%M')} WIB",
+                    (200, 90, 0) if belum else (0, 128, 0),
                 ))
         hasil = st.session_state.get("plot_approved_png")
         if hasil and hasil[0] == jk:
@@ -2257,16 +2277,20 @@ ROLES_CONFIG = get_rqc_roles_config()
 
 if not st.session_state.get('rqc_authenticated', False):
     st.markdown("<h2 style='margin-top:0; padding-top:0.2rem;'>🛡️ RQC — Release QC</h2>", unsafe_allow_html=True)
-    st.caption("Pilih divisi PIC QC dan masukkan PIN 4 digit.")
+    # Peran di luar form supaya kolom nama langsung muncul begitu QC Delivery / QC Outgoing dipilih
+    role_keys = list(ROLES_CONFIG.keys())
+    pilih_role_key = st.selectbox(
+        "Peran:",
+        options=role_keys,
+        format_func=lambda k: f"{ROLES_CONFIG[k]['label']} ({ROLES_CONFIG[k]['badge']})",
+        key="login_rqc_role_sel"
+    )
+    wajib_nama = bool(ROLES_CONFIG[pilih_role_key].get("wajib_nama"))
 
     with st.form("form_rqc_login", border=True, clear_on_submit=False):
-        role_keys = list(ROLES_CONFIG.keys())
-        pilih_role_key = st.selectbox(
-            "Divisi PIC RQC:",
-            options=role_keys,
-            format_func=lambda k: f"{ROLES_CONFIG[k]['label']} ({ROLES_CONFIG[k]['badge']})",
-            key="login_rqc_role_sel"
-        )
+        nama_input = ""
+        if wajib_nama:
+            nama_input = st.text_input("Nama Anda:", placeholder="mis. Rina", max_chars=30, key="login_rqc_nama")
         pin_input = st.text_input(
             "PIN 4 Digit:",
             type="password",
@@ -2282,14 +2306,19 @@ if not st.session_state.get('rqc_authenticated', False):
 
     if btn_rqc_login:
         pin_clean = clean_str(pin_input)
+        # Hanya huruf, spasi, titik, petik, strip: karakter seperti | ] , merusak format cap QC di jadwal & rak
+        nama_clean = " ".join(re.sub(r"[^A-Za-zÀ-ÿ .'\-]", " ", str(nama_input or "")).split()).title()
         expected_pin = ROLES_CONFIG[pilih_role_key]["pin"]
-        if len(pin_clean) != 4 or not pin_clean.isdigit():
+        if wajib_nama and len(re.sub(r"[^A-Za-zÀ-ÿ]", "", nama_clean)) < 3:
+            st.error("❌ Isi nama Anda, minimal 3 huruf.")
+        elif len(pin_clean) != 4 or not pin_clean.isdigit():
             st.error("❌ PIN harus 4 digit angka.")
         elif hmac.compare_digest(pin_clean, expected_pin):
             role_obj = ROLES_CONFIG[pilih_role_key]
             st.session_state['rqc_authenticated'] = True
             st.session_state['rqc_role_key'] = pilih_role_key
             st.session_state['rqc_role_label'] = role_obj['label']
+            st.session_state['rqc_nama'] = nama_clean
             st.session_state['rqc_allowed_categories'] = role_obj['categories']
             st.session_state['rqc_slide'] = 1
             st.session_state['action_status'] = None
@@ -2304,13 +2333,14 @@ if not st.session_state.get('rqc_authenticated', False):
 active_role_key = st.session_state['rqc_role_key']
 active_role_info = ROLES_CONFIG.get(active_role_key, ROLES_CONFIG['admin_qc'])
 allowed_categories = st.session_state['rqc_allowed_categories']
-pic_audit_stamp = active_role_info['label']
+nama_login = clean_str(st.session_state.get('rqc_nama'))
+pic_audit_stamp = f"{nama_login} ({active_role_info['label']})" if nama_login else active_role_info['label']
 
 st.markdown(
     f"<h3 style='margin-top:0; padding-top:0.2rem;'>🛡️ Release QC <span class='rqc-badge bg-blue'>{active_role_info['badge']}</span></h3>",
     unsafe_allow_html=True,
 )
-st.caption(f"Operator aktif: **{active_role_info['label']}**")
+st.caption(f"Login: **{pic_audit_stamp}**")
 if active_role_key == "admin_qc" and st.session_state.get("_lat_prev"):
     _lp = st.session_state["_lat_prev"]
     _tot = max(_lp["akhir"] - _lp["mulai"], _lp["db"])
@@ -2393,6 +2423,11 @@ elif st.session_state['action_status'] == 'UNDONE':
 # 7B. ANTREAN APPROVAL QC SUSULAN — SISIPAN HASIL PRODUKSI
 # ==========================================================
 sisipan_menunggu, err_sisipan_tbl = load_sisipan_menunggu_qc()
+# PIC hanya melihat & meng-approve sisipan produk kategorinya (sama dengan jadwal)
+sisipan_menunggu = [
+    r_sp for r_sp in sisipan_menunggu
+    if klasifikasi_kategori_palet(r_sp.get("part_number"), r_sp.get("nama_produk")) in allowed_categories
+]
 if sisipan_menunggu:
     with st.container(border=True):
         st.markdown(
