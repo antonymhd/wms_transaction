@@ -697,8 +697,9 @@ def kirim_notif_telegram(pesan_html: str) -> bool:
 # - Lorong campur (>=2 jenis item / Part Number): ditoleransi diambil dari sisi yang
 #   penghalangnya paling sedikit, termasuk BELAKANG (LIFO), selama masa transisi
 #   menuju 1 lorong = 1 jenis item. Jika sama banyak, DEPAN didahulukan.
-def tentukan_sisi_ambil(pallet_lorong: list, pallet_grup: list) -> dict:
+def tentukan_sisi_ambil(pallet_lorong: list, pallet_grup: list, terbalik: bool = False) -> dict:
     """
+    terbalik      : aturan_ambil.lorong_terbalik -> lorong 1 jenis bongkaran yang diisi dari depan (terlama di BELAKANG)
     pallet_lorong : [(pallet_ke, part_number), ...] seluruh slot terisi di 1 lorong (Kolom-Baris)
     pallet_grup   : [pallet_ke, ...] slot milik item/lot yang akan diambil
     Return: {"sisi", "terhalang", "lorong_campur", "label"}
@@ -713,7 +714,7 @@ def tentukan_sisi_ambil(pallet_lorong: list, pallet_grup: list) -> dict:
     blok_depan = sum(1 for p, _ in lorong if p < min_g and p not in set_grup)
     blok_belakang = sum(1 for p, _ in lorong if p > max_g and p not in set_grup)
 
-    if lorong_campur and blok_belakang < blok_depan:
+    if (terbalik and not lorong_campur) or (lorong_campur and blok_belakang < blok_depan):
         sisi, terhalang = "BELAKANG", blok_belakang
     else:
         sisi, terhalang = "DEPAN", blok_depan
@@ -723,7 +724,8 @@ def tentukan_sisi_ambil(pallet_lorong: list, pallet_grup: list) -> dict:
         if lorong_campur and terhalang > 0:
             label += " (Lorong Campur)"
     else:
-        label = "BELAKANG (Lorong Campur)" if terhalang == 0 else f"BELAKANG — Terhalang {terhalang} Plt (Lorong Campur)"
+        ket = "Lorong Campur" if lorong_campur else "Terlama di belakang"
+        label = f"BELAKANG ({ket})" if terhalang == 0 else f"BELAKANG — Terhalang {terhalang} Plt ({ket})"
     return {"sisi": sisi, "terhalang": terhalang, "lorong_campur": lorong_campur, "label": label}
 
 
