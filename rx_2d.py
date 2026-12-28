@@ -1647,7 +1647,7 @@ def render_plot_rencana(df_jadwal: pd.DataFrame, jk: str, df_rak: pd.DataFrame, 
         else:
             st.session_state["plot_rencana_png"] = (jk, _plot.gambar_plot_png(
                 blok, f"PLOT PENGAMBILAN — Kirim {jk}",
-                f"Dibuat Admin {get_waktu_jkt().strftime('%d-%m-%Y %H:%M')} WIB • Acuan ambil tetap aplikasi Outbound",
+                f"Dibuat Admin {get_waktu_jkt().strftime('%d-%m-%Y %H:%M')} WIB • BL = ambil dari belakang, tanpa BL = dari depan • Acuan: aplikasi Outbound",
                 "RENCANA • belum approval QC", (200, 120, 0),
             ))
     hasil = st.session_state.get("plot_rencana_png")
@@ -3972,8 +3972,8 @@ if menu_rx == MENU_RX[3]:
 
         st.caption(
             "Admin menjadwalkan **Tanggal Kirim**, **Item Produk**, serta **Daftar Customer & Kebutuhan Qty**. "
-            "Setiap customer otomatis disimpan sebagai baris target terpisah di `jadwal_pengiriman` agar **RQC** dapat memetakan "
-            "Diagram Venn Lot per customer dan **LTOut2** membatasi pengeluaran sesuai permintaan masing-masing."
+            "Setiap customer otomatis disimpan sebagai baris target terpisah di `jadwal_pengiriman` agar **QC** dapat memetakan "
+            "Diagram Venn Lot per customer dan **Outbound** membatasi pengeluaran sesuai permintaan masing-masing."
         )
 
         render_tempel_jadwal_csd(df)
@@ -4185,7 +4185,7 @@ if menu_rx == MENU_RX[3]:
                     value=False,
                     help=(
                         "Centang jika sebagian kiriman diambil dari barang di luar racking. "
-                        "Jumlahnya otomatis mengurangi tarikan dari rak, dan LTOut2 akan menampilkan "
+                        "Jumlahnya otomatis mengurangi tarikan dari rak, dan Outbound akan menampilkan "
                         "instruksi 'Wajib muat dari Area Oke Sortir'."
                     ),
                     key="plot_chk_luar_rak"
@@ -4207,7 +4207,7 @@ if menu_rx == MENU_RX[3]:
                                 st.caption(
                                     f"📐 `1 {satuan_plot} = {pcs_satuan_master:,} pcs` • "
                                     f"`1 Palet = {isi_pallet_master // pcs_satuan_master} {satuan_plot}`. "
-                                    f"No. Lot **opsional** (isi kalau tahu, format baku `1A1201221`); bila kosong, lot diisi operator di LTOut2 saat muat."
+                                    f"No. Lot **opsional** (isi kalau tahu, format baku `1A1201221`); bila kosong, lot diisi operator Outbound saat muat."
                                 )
                             df_init_luar = pd.DataFrame([
                                 {"Nama Penerima": None, "Area": _plot.AREA_LUAR_RAK[0], "Lot Number": "", f"Jumlah ({satuan_plot.title()})": 0}
