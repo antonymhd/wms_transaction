@@ -49,14 +49,16 @@ def boleh_lepas(pn, nama) -> bool:
 
 
 st.title("🛑 Hold Lot di Rak")
-aktor = st.text_input(
-    "Nama Anda (dicatat di riwayat hold)", value=st.session_state.get("hold_nama_qc", ""),
-    placeholder="mis. Rina", key="hold_nama_qc_input",
-).strip()
+aktor = str(st.session_state.get("rqc_nama") or "").strip()  # QC Delivery & QC Outgoing: nama dari login
 if not aktor:
-    st.info("Isi nama Anda dulu.")
-    st.stop()
-st.session_state["hold_nama_qc"] = aktor
+    aktor = st.text_input(
+        "Nama Anda (dicatat di riwayat hold)", value=st.session_state.get("hold_nama_qc", ""),
+        placeholder="mis. Rina", key="hold_nama_qc_input",
+    ).strip()
+    if not aktor:
+        st.info("Isi nama Anda dulu.")
+        st.stop()
+    st.session_state["hold_nama_qc"] = aktor
 
 _hold.render_menu_hold(
     supabase, aktor=f"{aktor} ({peran_label})", peran=peran_label,
