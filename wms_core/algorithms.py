@@ -4,6 +4,7 @@ import math
 import re
 import pandas as pd
 
+import aturan_ambil as _ambil
 import aturan_kemasan as _ak
 
 from .config import BARIS_RAK_UTAMA
@@ -18,6 +19,7 @@ from .rules import (
     get_kolom_valid_baris,
     has_tag_bayangan,
     hitung_zone_penalty,
+    is_zona_jdo,
     jenis_zona_produk,
     kunci_posisi_tingkat,
     TINGKAT_BAWAH,
@@ -117,6 +119,113 @@ def _lot_punya_irisan(lot_a: str, lot_b: str) -> bool:
 ZONA_TERAKHIR = {"CUP": 3, "PREFORM": 2, "JDO": 3, "LAIN": 1}
 
 
+def _is_palet_bongkaran(p: dict) -> bool:
+    pn, lot = clean_str(p.get("Part Number")).upper(), clean_str(p.get("Lot Number")).upper()
+    return lot.startswith(("BONGKARAN", "BNGKARAN")) or (bool(pn) and not pn.startswith("MJS"))
+
+
+def _zona_bongkaran(k: str, b: int, jenis: str) -> int:
+    """
+    Urutan lorong bongkaran plant lain (makin kecil makin dulu):
+      CAP     : F5-16 -> E1-4 -> G17-28 -> E/F di bawahnya -> A-D
+      CUP     : G17-28 -> E1-4 -> F5-16 (tempat utama JDO, terakhir) -> E/F di bawahnya -> A-D
+      PREFORM : A-D baris 1-16 -> A-D baris 17-28 -> E/F -> level teratas
+    """
+    bawah, teratas = k in TINGKAT_BAWAH, is_zona_jdo(k, b)
+    if jenis == "PREFORM":
+        return 3 if teratas else ((0 if b <= 16 else 1) if bawah else 2)
+    if teratas:
+        urut = {"F": 0, "E": 1, "G": 2} if jenis != "CUP" else {"G": 0, "E": 1, "F": 2}
+        return urut.get(k, 2)
+    return 3 if not bawah else (4 if b >= 17 else 5)
+
+
+def kandidat_rak_bongkaran(semua_data, target_item, part_num, sisi_masuk="DEPAN", target_lot="", qty_butuh=0,
+                           lorong_ditutup=None) -> pd.DataFrame:
+    """
+    1. Lorong yang ujungnya item sejenis (preform: hanya A-D, lalu lorong kosong A-D, baru E/F).
+    2. Cap / cup: gabung ke lorong berisi 1 jenis bongkaran lain (maks 2 jenis: masing-masing punya 1 sisi ambil),
+       bila muat semua; bila tidak ada, lorong kosong. Preform: lorong kosong dulu, gabung hanya bila tidak ada yang kosong.
+    3. Zona mengikuti _zona_bongkaran.
+    """
+    tutup = set(lorong_ditutup or ())
+    part = clean_str(part_num).upper()
+    keluarga = _ak.kode_keluarga(part) or clean_str(target_item).upper()
+    jenis = jenis_zona_produk(target_item, part)
+    if jenis == "JDO":
+        jenis = "CUP"
+    sak = _ak.is_satuan_sak(part)
+    depan = clean_str(sisi_masuk).upper() == "DEPAN"
+    tgl_baru = _ambil.tanggal_bongkaran(target_lot)
+    slot_map = {}
+    for d in semua_data or []:
+        if clean_str(d.get("Part Number")):
+            slot_map.setdefault((clean_str(d.get("Kolom")).upper(), _safe_int_val(d.get("Baris"), 0)), []).append(d)
+    kandidat = []
+    for b in BARIS_RAK_UTAMA:
+        for k in get_kolom_valid_baris(b):
+            loc = f"{k}-{b}"
+            if loc in tutup or not is_rak_valid_untuk_produk(k, b, part):
+                continue
+            isi = sorted(slot_map.get((k, b), []), key=lambda x: _safe_int_val(x.get("Pallet Ke"), 0))
+            kap_sak, kap_dus = _kapasitas_baris(b)
+            maks = kap_sak if sak else kap_dus
+            ada_sak = any(_ak.is_satuan_sak(clean_str(p.get("Part Number")).upper()) for p in isi)
+            terpakai = sum(1.0 / (kap_sak if _ak.is_satuan_sak(clean_str(p.get("Part Number")).upper()) else kap_dus) for p in isi)
+            sisa = int(math.floor(max(0.0, 1.0001 - terpakai) * maks))
+            if sisa <= 0 or ((sak or ada_sak) and sisa <= 1):
+                continue
+            zona = _zona_bongkaran(k, b, jenis)
+            muat = qty_butuh <= 0 or sisa >= qty_butuh
+            kel = [_ak.kode_keluarga(p.get("Part Number")) or clean_str(p.get("Nama Produk")).upper() for p in isi]
+            ket_bl = ""
+            if not isi:
+                kelas, status, info = "kosong", "⚪ Lorong Kosong", f"Kosong (Kapasitas {maks} Pallet)"
+            elif (kel[0] if depan else kel[-1]) == keluarga and len(set(kel)) <= 2:
+                if depan and not all(_is_palet_bongkaran(p) for p, kx in zip(isi, kel) if kx == keluarga):
+                    continue  # lorong produksi sendiri: bagian depan milik lot terlama, tidak boleh tertutup
+                ujung = isi[0] if depan else isi[-1]
+                # Urutan tanggal datang harus tetap searah, supaya yang terlama selalu di satu ujung
+                tgl_isi = [_ambil.tanggal_bongkaran(p.get("Lot Number")) for p, kx in zip(isi, kel) if kx == keluarga]
+                urut = tgl_isi if depan else tgl_isi[::-1]
+                searah = bool(tgl_baru) and all(urut) and tgl_baru >= urut[0] and all(x >= y for x, y in zip(urut, urut[1:]))
+                kelas = "sejenis"
+                status = "🟢 Gabung Item Sejenis" + ("" if searah or not tgl_baru else " ⚠️ cek urutan tanggal datang")
+                info = f"{kel.count(keluarga)} palet sejenis di ujung {'depan' if depan else 'belakang'} (Lot {clean_str(ujung.get('Lot Number')) or '-'})"
+                ket_bl = 0 if searah else 1
+            elif len(set(kel)) == 1 and all(_is_palet_bongkaran(p) for p in isi):
+                kelas, status = "gabung", "🟠 Gabung Bongkaran (jadi 2 jenis)"
+                info = f"{len(isi)} palet {clean_str(isi[0].get('Nama Produk'))[:40]}"
+            else:
+                continue
+            if kelas == "sejenis" and not muat and ket_bl:
+                urutan = (5, zona, 0, 0)
+            elif jenis == "PREFORM":
+                # Berat: A-D dulu (sejenis, lalu kosong), baru naik ke E/F; gabung 2 jenis sebelum terpaksa ke level teratas
+                urutan = {"sejenis": (0 if zona <= 1 and muat else 2, 0 if muat else 1, zona, ket_bl or 0),
+                          "kosong": (1, zona, 0, 0) if zona <= 1 else ((2, 2, zona, 0) if zona == 2 else (4, zona, 0, 0)),
+                          "gabung": (3 if muat and zona <= 2 else 4, zona, 1, 0)}[kelas]
+            elif kelas == "sejenis":
+                urutan = (0, 0 if muat else 1, zona, ket_bl or 0)
+            else:
+                urutan = (1, zona, (0 if muat else 2) if kelas == "gabung" else 1, 0)
+            if not muat:
+                info += f" | sisa {sisa} slot"
+            if jenis == "PREFORM" and k not in TINGKAT_BAWAH:
+                status += " ⚠️ Preform di tingkat atas (hati-hati, berat)"
+            kandidat.append({
+                "Loc": loc, "Kolom": k, "Baris": b, "UrutTingkat": kunci_posisi_tingkat(k, b, target_item, part), "Priority": urutan[0],
+                "ZonePenalty": zona, "Status": status, "IsiEksisting": info, "UsedCap": terpakai,
+                "SubSort": urutan + (sisa if kelas == "gabung" else 0, ord(k), b), "MaxTarget": maks, "SisaSlot": sisa, "Sambung": 0,
+                "TidakMuat": 0 if muat else 1, "UrutSambung": 1,
+            })
+    df = pd.DataFrame(kandidat)
+    if not df.empty:
+        df = df.sort_values("SubSort").reset_index(drop=True)
+    df.attrs["lanjutan_dilewati"] = []
+    return df
+
+
 def hitung_kandidat_rak_inbound(
     semua_data,
     target_item,
@@ -126,6 +235,8 @@ def hitung_kandidat_rak_inbound(
     mode_fifo_retur: bool = False,
     qty_butuh: int = 0,
     mode_retur_wip: bool = False,
+    mode_bongkaran: bool = False,
+    lorong_ditutup=None,
 ) -> pd.DataFrame:
     """
     Urutan rekomendasi (Priority -> SubSort):
@@ -143,6 +254,9 @@ def hitung_kandidat_rak_inbound(
           3 = lorong kosong. OK Treatment & Bongkaran tetap memakai aturan umur lot.
     """
     qty_butuh = max(0, int(qty_butuh or 0))
+    lorong_ditutup = set(lorong_ditutup or ())   # ditandai operator: terisi, belum diinput
+    if mode_bongkaran:
+        return kandidat_rak_bongkaran(semua_data, target_item, part_num, sisi_masuk, target_lot, qty_butuh, lorong_ditutup)
     slot_map = {
         f"{k}-{b}": []
         for b in BARIS_RAK_UTAMA
@@ -201,6 +315,10 @@ def hitung_kandidat_rak_inbound(
         k, b_str = loc.split("-")
         b = int(b_str)
 
+        if loc in lorong_ditutup:
+            if loc in lorong_lanjutan:
+                lanjutan_dilewati.append((loc, "ditandai terisi, barangnya belum diinput"))
+            continue
         if not is_rak_valid_untuk_produk(k, b, part_clean):
             if loc in lorong_lanjutan:
                 lanjutan_dilewati.append((loc, "lorong ini tidak diizinkan untuk item ini"))
