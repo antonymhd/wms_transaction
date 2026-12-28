@@ -330,11 +330,14 @@ def parse_json_list(val) -> list:
 
 def badge_mode_qty(catatan: str) -> str:
     mode = _plot.baca_mode(catatan)
+    tb = _plot.baca_tambahan(catatan)
+    label_tb = (f" <span class='rqc-badge' style='background:#7C3AED;color:#fff'>TAMBAHAN</span> "
+                f"<small>{tb['oleh']}, {tb['waktu']}" + (f", CSD {tb['csd']}" if tb["csd"] else "") + "</small>") if tb else ""
     if not mode:
-        return ""
+        return label_tb
     teks = ("🚚 Sisa space: perkiraan, boleh approve sampai 2x" if mode == _plot.MODE_SISA
             else "🚚 All stok: approve semua lot yang layak")
-    return f" <b style='color:#B45309'>{teks}</b>"
+    return label_tb + f" <b style='color:#B45309'>{teks}</b>"
 
 
 def extract_oke_sortir_tags(catatan_str: str) -> list:
@@ -916,6 +919,30 @@ def approve_sisipan_produksi(rows: list, pic_stamp: str) -> int:
     return n_ok
 
 
+@st.cache_data(ttl=15)
+def load_lisan_menunggu() -> list:
+    """Jadwal dengan verifikasi QC lisan yang belum disahkan, termasuk yang sudah selesai dimuat."""
+    try:
+        res = (supabase.table(TBL_JADWAL_PENGIRIMAN).select("*").ilike("catatan", "%[LISAN:%").order("id", desc=True).limit(100).execute())
+        return [r for r in (res.data or []) if clean_str(r.get("status")).upper() not in ("CANCELLED", "BATAL") and _plot.baca_lisan(r.get("catatan"))]
+    except Exception:
+        return []
+
+
+def sahkan_lisan_rqc(row: dict, pic_stamp: str):
+    res = supabase.table(TBL_JADWAL_PENGIRIMAN).select("id,catatan").eq("id", row["id"]).execute()
+    cat = clean_str((res.data or [{}])[0].get("catatan"))
+    cap = f"{pic_stamp} {get_waktu_jkt().strftime('%d/%m %H:%M')}"
+    supabase.table(TBL_JADWAL_PENGIRIMAN).update({"catatan": _plot.sahkan_lisan(cat, cap)}).eq("id", row["id"]).execute()
+    catat_log_mutasi(
+        "APPROVAL QC (LISAN DISAHKAN)", "RQC", "0", clean_str(row.get("nama_produk")), clean_str(row.get("part_number")), "-", 0, 0, 0,
+        keterangan=f"Verifikasi lisan {_plot.baca_lisan(cat).get('qc', '-')} disahkan {pic_stamp}",
+        tujuan_kategori=f"APPROVE QC: {clean_str(row.get('target_penerima'))}", detail_sistem=clean_str(row.get("jadwal_kirim")),
+        total_pcs=0, operator_name=pic_stamp)
+    load_lisan_menunggu.clear()
+    clear_cache_jadwal()
+
+
 def tampilkan_tautan_cetak_coa(key_suffix: str = ""):
     """Tombol ke menu Laporan & COA (hanya aktif bila RQC dibuka lewat Aplikasi QC / qc_app.py)."""
     if st.session_state.get("_qc_app_shell") and hasattr(st, "page_link"):
@@ -923,7 +950,7 @@ def tampilkan_tautan_cetak_coa(key_suffix: str = ""):
 
 
 # Aturan sisi ambil (selaras wms_core): lorong 1 item -> DEPAN (FIFO); lorong campur -> sisi penghalang tersedikit
-def tentukan_sisi_ambil(pallet_lorong: list, pallet_grup: list) -> dict:
+def tentukan_sisi_ambil(pallet_lorong: list, pallet_grup: list, terbalik: bool = False) -> dict:
     lorong = [(safe_int(p, 0), clean_str(pn).upper()) for p, pn in (pallet_lorong or []) if clean_str(pn)]
     grup = sorted(safe_int(p, 0) for p in (pallet_grup or []))
     if not grup:
@@ -933,14 +960,15 @@ def tentukan_sisi_ambil(pallet_lorong: list, pallet_grup: list) -> dict:
     lorong_campur = len({pn for _, pn in lorong}) >= 2
     blok_depan = sum(1 for p, _ in lorong if p < min_g and p not in set_grup)
     blok_belakang = sum(1 for p, _ in lorong if p > max_g and p not in set_grup)
-    if lorong_campur and blok_belakang < blok_depan:
+    if (terbalik and not lorong_campur) or (lorong_campur and blok_belakang < blok_depan):
         sisi, terhalang = "BELAKANG", blok_belakang
     else:
         sisi, terhalang = "DEPAN", blok_depan
     if sisi == "DEPAN":
         label = "DEPAN (Siap Ambil)" if terhalang == 0 else f"DEPAN — Terhalang {terhalang} Plt"
     else:
-        label = "BELAKANG (Lorong Campur)" if terhalang == 0 else f"BELAKANG — Terhalang {terhalang} Plt (Lorong Campur)"
+        ket = "Lorong Campur" if lorong_campur else "Terlama di belakang"
+        label = f"BELAKANG ({ket})" if terhalang == 0 else f"BELAKANG — Terhalang {terhalang} Plt ({ket})"
     return {"sisi": sisi, "terhalang": terhalang, "lorong_campur": lorong_campur, "label": label}
 
 
@@ -967,6 +995,11 @@ def agregasi_stok_bebas_per_lot(df_rak: pd.DataFrame, pn: str) -> list:
 
     lorong_map = {
         key: list(zip(g_l['Pallet Ke'].tolist(), g_l['Part Number'].tolist()))
+        for key, g_l in df_rak[df_rak['Part Number'] != ""].groupby(['Kolom', 'Baris'])
+    }
+    # Lorong bongkaran yang diisi dari depan: terlama di belakang
+    lorong_terbalik = {
+        key: _ambil.lorong_terbalik(list(zip(g_l['Pallet Ke'].tolist(), g_l['Lot Number'].tolist())))
         for key, g_l in df_rak[df_rak['Part Number'] != ""].groupby(['Kolom', 'Baris'])
     }
 
@@ -1006,7 +1039,7 @@ def agregasi_stok_bebas_per_lot(df_rak: pd.DataFrame, pn: str) -> list:
 
             pallets = sorted(grp_loc['Pallet Ke'].tolist())
             plt_range = f"{pallets[0]}–{pallets[-1]}" if len(pallets) > 1 else str(pallets[0])
-            info_sisi = tentukan_sisi_ambil(lorong_map.get((kol, bar), []), pallets)
+            info_sisi = tentukan_sisi_ambil(lorong_map.get((kol, bar), []), pallets, lorong_terbalik.get((kol, bar), False))
             terhalang = int(info_sisi['terhalang'])
             min_terhalang = min(min_terhalang, terhalang)
 
@@ -1876,7 +1909,8 @@ def slot_sampling_tersedia(df_rak: pd.DataFrame, pn: str, lot: str) -> list:
             continue
         kol, bar, plt = clean_str(r['Kolom']).upper(), safe_int(r['Baris']), safe_int(r['Pallet Ke'])
         lorong = df_rak[(df_rak['Kolom'] == kol) & (df_rak['Baris'] == bar) & (df_rak['Part Number'] != "")]
-        akses = tentukan_sisi_ambil(list(zip(lorong['Pallet Ke'], lorong['Part Number'])), [plt])
+        akses = tentukan_sisi_ambil(list(zip(lorong['Pallet Ke'], lorong['Part Number'])), [plt],
+                                    _ambil.lorong_terbalik(list(zip(lorong['Pallet Ke'], lorong['Lot Number']))))
         hasil.append({"kol": kol, "bar": bar, "plt": plt, "unit": unit, "akses": akses["label"],
                       "terhalang": int(akses["terhalang"])})
     hasil.sort(key=lambda x: (x["terhalang"], x["kol"], x["bar"], x["plt"]))
@@ -2077,7 +2111,18 @@ def terapkan_aksi_venn_lot(
     return snap_rak, snap_jadwal_sebelum
 
 
-def rekomendasi_lot_urutan_ambil(df_rak: pd.DataFrame, pn: str, customer_rows: list, skip_lots: set) -> dict:
+def _jadwal_tanggal_lain(df_j: pd.DataFrame, jk: str) -> list:
+    """Jadwal tanggal lain yang masih terbuka, untuk tahu lot mana yang sudah disiapkan bagi customer lain."""
+    hasil = []
+    for _, r in df_j[df_j['Jadwal Kirim'] != jk].iterrows():
+        tgl = pd.to_datetime(r['Jadwal Kirim'], format="%d-%m-%Y", errors="coerce")
+        hasil.append({"id": r.get("id"), "pn": r['Part Number'], "cust": r['Target Penerima'], "tgl": tgl.date() if pd.notna(tgl) else None,
+                      "status": r['Status'], "qty_p": r['Qty_Pallet'], "qty_d": r['Qty_Pecahan'], "real_p": r.get('Realisasi_Pallet', 0),
+                      "real_d": r.get('Realisasi_Pecahan', 0), "approved": [clean_str(x.get("lot_number")) for x in parse_json_list(r.get("approved_lots"))]})
+    return hasil
+
+
+def rekomendasi_lot_urutan_ambil(df_rak: pd.DataFrame, pn: str, customer_rows: list, skip_lots: set, jadwal_lain: list = None) -> dict:
     """
     Lot yang AKAN diambil LTOut2 untuk menutup order semua customer item ini (aturan_ambil.py:
     blok produksi bersambung per lorong, FIFO). Return {"lots": [...urut ambil], "baris": [teks], "kurang": unit, "satuan"}.
@@ -2086,7 +2131,7 @@ def rekomendasi_lot_urutan_ambil(df_rak: pd.DataFrame, pn: str, customer_rows: l
     isi_p, pcs_s = get_master_konversi(pn_c)
     upp = int(round(isi_p / pcs_s)) if isi_p > 0 and pcs_s > 0 else 0
     sat = get_satuan_kemasan(pn_c)
-    kosong = {"lots": [], "baris": [], "kurang": 0, "satuan": sat}
+    kosong = {"lots": [], "baris": [], "kurang": 0, "satuan": sat, "berbagi": ""}
     if upp <= 0 or df_rak.empty:
         return kosong
     target_u, wajib_u = 0, 0
@@ -2104,6 +2149,11 @@ def rekomendasi_lot_urutan_ambil(df_rak: pd.DataFrame, pn: str, customer_rows: l
         key: list(zip(g_l['Pallet Ke'].tolist(), g_l['Part Number'].tolist()))
         for key, g_l in df_rak[df_rak['Part Number'] != ""].groupby(['Kolom', 'Baris'])
     }
+    # Lorong bongkaran yang diisi dari depan: terlama di belakang
+    lorong_terbalik = {
+        key: _ambil.lorong_terbalik(list(zip(g_l['Pallet Ke'].tolist(), g_l['Lot Number'].tolist())))
+        for key, g_l in df_rak[df_rak['Part Number'] != ""].groupby(['Kolom', 'Baris'])
+    }
     baris = []
     kunci_hold_rek = _hold.kunci_hold(daftar_hold_aktif_rqc())
     for (kol, bar, lot), grp in sub.groupby(['Kolom', 'Baris', 'Lot Number']):
@@ -2118,7 +2168,7 @@ def rekomendasi_lot_urutan_ambil(df_rak: pd.DataFrame, pn: str, customer_rows: l
         if p_tot <= 0 and d_tot <= 0:
             continue
         pallets = sorted(grp['Pallet Ke'].tolist())
-        sisi = tentukan_sisi_ambil(lorong_map.get((kol, bar), []), pallets)
+        sisi = tentukan_sisi_ambil(lorong_map.get((kol, bar), []), pallets, lorong_terbalik.get((kol, bar), False))
         baris.append({
             "uid": f"{kol}-{int(bar)}|{lot_c}", "lokasi": f"{kol}-{int(bar)}",
             "posisi": pallets[0] if sisi["sisi"] == "DEPAN" else -pallets[-1],
@@ -2126,6 +2176,27 @@ def rekomendasi_lot_urutan_ambil(df_rak: pd.DataFrame, pn: str, customer_rows: l
             "palet": p_tot, "pecahan": d_tot, "sisi": sisi["sisi"],
         })
     hasil = _ambil.alokasi_blok_produksi(baris, target_u, upp)
+    # Lot yang sudah disiapkan untuk customer di tanggal lain tidak dipakai, kecuali stok lain tidak cukup
+    berbagi = ""
+    if jadwal_lain:
+        stok_lot = {}
+        for b in baris:
+            stok_lot[b["lot"]] = stok_lot.get(b["lot"], 0) + b["palet"] * upp + b["pecahan"]
+        dipesan, milik = _plot.lot_dipesan_lain(jadwal_lain, pn_c, upp, stok_lot, sejak=get_waktu_jkt().date() - timedelta(days=1))
+        if dipesan:
+            sisa_pesan, bebas = dict(dipesan), []
+            for b in sorted(baris, key=lambda x: (hasil.get(x["uid"], {}).get("urutan_blok", 10 ** 6), x["posisi"])):
+                u = b["palet"] * upp + b["pecahan"]
+                tahan = min(u, sisa_pesan.get(b["lot"], 0))
+                sisa_pesan[b["lot"]] = sisa_pesan.get(b["lot"], 0) - tahan
+                if u - tahan > 0:
+                    bebas.append({**b, "palet": (u - tahan) // upp, "pecahan": (u - tahan) % upp} if tahan else b)
+            hasil_bebas = _ambil.alokasi_blok_produksi(bebas, target_u, upp) if bebas else {}
+            if sum(h["ambil_p"] * upp + h["ambil_d"] for h in hasil_bebas.values()) >= wajib_u and (hasil_bebas or not wajib_u):
+                baris, hasil = bebas, hasil_bebas
+            else:
+                dipakai = {uid.split("|", 1)[1] for uid in hasil} & set(dipesan)
+                berbagi = "; ".join(f"{l} (juga untuk {', '.join(milik[l])})" for l in sorted(dipakai))
     # Di dalam lorong: urut posisi palet dari sisi ambil (bukan abjad lot), sama dengan urutan di Outbound
     info = {b["uid"]: b for b in baris}
     diambil = sorted(
@@ -2142,7 +2213,7 @@ def rekomendasi_lot_urutan_ambil(df_rak: pd.DataFrame, pn: str, customer_rows: l
         per_lorong.setdefault((h["urutan_lorong"], lok), []).append(f"{lot_c} ({q})")
     teks = [f"{no}. Rak {lok}, ambil dari **{sisi_lorong[lok]}**: " + ", ".join(isi) for (no, lok), isi in sorted(per_lorong.items())]
     total_ambil = sum(h["ambil_p"] * upp + h["ambil_d"] for h in hasil.values())
-    return {"lots": lots, "baris": teks, "kurang": max(0, wajib_u - total_ambil), "satuan": sat}
+    return {"lots": lots, "baris": teks, "kurang": max(0, wajib_u - total_ambil), "satuan": sat, "berbagi": berbagi}
 
 
 def terapkan_approve_semua_lot(
@@ -2478,6 +2549,29 @@ if sisipan_menunggu:
         tampilkan_tautan_cetak_coa("sisipan")
 
 # ==========================================================
+# 7C. VERIFIKASI LISAN YANG BELUM DISAHKAN (order tambahan, dicatat operator Outbound)
+# ==========================================================
+lisan_menunggu = [
+    r_l for r_l in load_lisan_menunggu()
+    if klasifikasi_kategori_palet(r_l.get("part_number"), r_l.get("nama_produk")) in allowed_categories
+]
+if lisan_menunggu:
+    with st.container(border=True):
+        st.markdown(f"**🗣️ Diperiksa langsung, belum disahkan** <span class='rqc-badge bg-yellow'>⏳ {len(lisan_menunggu)}</span>", unsafe_allow_html=True)
+        st.caption("Operator mencatat QC sudah memeriksa di lapangan. COA terkunci sampai disahkan. Bila tidak benar, jangan disahkan dan hubungi operatornya.")
+        for r_l in lisan_menunggu:
+            info_l = _plot.baca_lisan(r_l.get("catatan"))
+            lot_l = ", ".join(clean_str(x.get("lot_number")) for x in parse_json_list(r_l.get("approved_lots"))) or "-"
+            c_l1, c_l2 = st.columns([3, 1])
+            c_l1.markdown(
+                f"**{clean_str(r_l.get('target_penerima'))}** · {clean_str(r_l.get('jadwal_kirim'))}  \n{clean_str(r_l.get('nama_produk'))} · lot `{lot_l}`  \n"
+                f"QC: **{info_l.get('qc', '-')}** · {info_l.get('oleh', '')} · {info_l.get('waktu', '')}")
+            if c_l2.button("✅ Sahkan", key=f"btn_sah_lisan_{r_l.get('id')}", use_container_width=True):
+                sahkan_lisan_rqc(r_l, pic_audit_stamp)
+                st.toast("Disahkan, COA sudah bisa dibuat.", icon="✅")
+                st.rerun()
+
+# ==========================================================
 # 8. MUAT DATA JADWAL & STOK RAK (DISARING SESUAI PIC)
 # ==========================================================
 df_jadwal_all = load_jadwal_aktif()
@@ -2507,7 +2601,7 @@ if st.session_state['rqc_slide'] == 1:
     pilih_tgl_filter = st.selectbox(
         "📅 Tanggal Jadwal Kirim:",
         options=["Semua Tanggal Aktif"] + daftar_tgl,
-        index=1 if len(daftar_tgl) >= 1 else 0,
+        index=(daftar_tgl.index(get_waktu_jkt().strftime('%d-%m-%Y')) + 1) if get_waktu_jkt().strftime('%d-%m-%Y') in daftar_tgl else 1,
         key="rqc_filter_tgl_s1"
     )
 
@@ -2655,7 +2749,7 @@ if st.session_state['rqc_slide'] == 1:
 
         with st.container(border=True):
             st.markdown(
-                f"**{nm_card}** `{pn_card}`   {badge_html}",
+                f"**{nm_card}** `{pn_card}`   {badge_html}",
                 unsafe_allow_html=True
             )
             st.caption(
@@ -2787,7 +2881,7 @@ else:
     skip_semua = set()
     for tp_s in all_customer_names:
         skip_semua |= set(cust_cov_map[tp_s]["skipped_lot_names"])
-    rek = rekomendasi_lot_urutan_ambil(df_rak_all, sel_pn, customer_rows, skip_semua)
+    rek = rekomendasi_lot_urutan_ambil(df_rak_all, sel_pn, customer_rows, skip_semua, _jadwal_tanggal_lain(df_jadwal_all, sel_jk))
     if rek["lots"]:
         rek_lot_obj = [lot_pool_map[ln] for ln in rek["lots"] if ln in lot_pool_map]
         rek_belum = [
@@ -2805,6 +2899,8 @@ else:
                 "Bila lot di lorong melompat ke mass production berikutnya, pindah ke rak dengan lot tertua."
             )
             st.markdown("  \n".join(rek["baris"]))
+            if rek["berbagi"]:
+                st.warning(f"⚠️ Stok lain tidak cukup, lot ini sudah disiapkan untuk jadwal lain: {rek['berbagi']}.")
             if rek["kurang"] > 0:
                 st.warning(f"⚠️ Stok bebas belum cukup: kurang {rek['kurang']} {rek['satuan']} untuk semua customer item ini.")
             if not rek_belum:
