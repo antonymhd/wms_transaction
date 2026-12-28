@@ -1378,10 +1378,32 @@ def urai_jadwal_csd(teks: str) -> list:
         if cust:
             cust_terakhir = cust
         hasil.append({"customer": cust or cust_terakhir, "produk": produk, "ml": ml, "gr": gr, "pcs": qty or 0,
-                      "catatan": "", "mode": mode})
+                      "catatan": "", "mode": mode, "nama_ditulis": bool(cust)})
     for h in hasil:  # "sisa space" / "all stok" bisa juga ditulis di baris catatan di bawah item
         h["mode"] = h["mode"] or _plot.deteksi_mode(h["catatan"])
-    return hasil
+    return nomori_truk_csd(hasil)
+
+
+def nomori_truk_csd(baris: list) -> list:
+    """
+    Customer yang muncul lagi dengan produk yang sama = truk berikutnya di hari itu -> "CS2 Sukabumi 1", "CS2 Sukabumi 2", ...
+    1 nama = 1 pengiriman = 1 set COA. Baris tanpa nama customer selalu ikut truk di atasnya.
+    """
+    truk, isi = {}, {}
+    for b in baris:
+        c = re.sub(r'\s+', ' ', b["customer"]).strip()
+        item = kunci_alias_csd(_plot.tanpa_kata_mode(b["produk"]), b["ml"], b["gr"])
+        if c.upper() not in truk or (b.pop("nama_ditulis", False) and item in isi[c.upper()]):
+            truk[c.upper()] = truk.get(c.upper(), 0) + 1
+            isi[c.upper()] = set()
+        isi[c.upper()].add(item)
+        b["customer"], b["truk"] = c, truk[c.upper()]
+    for b in baris:
+        b.pop("nama_ditulis", None)
+        b["jml_truk"] = truk[b["customer"].upper()]
+        if b["jml_truk"] > 1:
+            b["customer"] = f"{b['customer']} {b['truk']}"
+    return baris
 
 
 def kunci_alias_csd(produk: str, ml: str, gr: str) -> str:
@@ -1658,6 +1680,74 @@ def render_plot_rencana(df_jadwal: pd.DataFrame, jk: str, df_rak: pd.DataFrame, 
             use_container_width=True, key="dl_plot_rencana",
         )
 
+def kirim_telegram_jadwal(pesan_html: str):
+    """Notifikasi ke grup gudang bila Secrets [telegram] tersedia di aplikasi ini (diam bila tidak)."""
+    try:
+        import urllib.parse
+        import urllib.request
+        cfg = st.secrets.get("telegram")
+        if not cfg:
+            return
+        ids = cfg.get("chat_id", "")
+        ids = [str(x).strip() for x in ids] if isinstance(ids, (list, tuple)) else [x.strip() for x in str(ids).split(",")]
+        thread_id = str(cfg.get("message_thread_id", "")).strip()
+        for cid in [x for x in ids if x]:
+            data = {"chat_id": cid, "text": pesan_html, "parse_mode": "HTML"}
+            if thread_id.isdigit():
+                data["message_thread_id"] = thread_id
+            urllib.request.urlopen(f"https://api.telegram.org/bot{str(cfg.get('bot_token', '')).strip()}/sendMessage",
+                                   data=urllib.parse.urlencode(data).encode(), timeout=8)
+    except Exception:
+        pass
+
+
+def jadwal_sudah_berjalan(tgl_str: str) -> bool:
+    """True bila jadwal tanggal ini sudah ada dan QC sudah mulai approve, atau tanggalnya hari ini -> order baru = TAMBAHAN."""
+    df_j = load_jadwal_pengiriman_from_supabase()
+    if df_j.empty or 'Jadwal Kirim' not in df_j.columns:
+        return False
+    sub = df_j[(df_j['Jadwal Kirim'] == tgl_str) & (~df_j['Status'].str.upper().isin(["CANCELLED", "BATAL"]))]
+    if sub.empty:
+        return False
+    return tgl_str == get_waktu_jkt().strftime("%d-%m-%Y") or bool((sub['Status'].str.upper() != "PLOTTED").any())
+
+
+def render_daftar_tambahan():
+    """Order tambahan 3 hari terakhir: dicocokkan Admin dengan sheet CSD."""
+    df_j = load_jadwal_pengiriman_from_supabase()
+    if df_j.empty or 'Catatan' not in df_j.columns:
+        return
+    batas = get_waktu_jkt().date() - timedelta(days=3)
+    baris = []
+    for _, r in df_j.iterrows():
+        tb = _plot.baca_tambahan(r['Catatan'])
+        tgl = pd.to_datetime(r['Jadwal Kirim'], format="%d-%m-%Y", errors="coerce")
+        if not tb or pd.isna(tgl) or tgl.date() < batas:
+            continue
+        lisan = _plot.baca_lisan(r['Catatan'])
+        luar = extract_tag_luar_rak(r['Catatan'])
+        qty = f"{safe_int(r.get('Qty_Pallet'))}P" + (f" + {safe_int(r.get('Qty_Pecahan'))} {get_satuan_kemasan(r['Part Number']).lower()}" if safe_int(r.get('Qty_Pecahan')) else "")
+        if luar:
+            qty = (qty + " + " if qty != "0P" else "") + ", ".join(f"{x['qty']} {x['satuan'].lower()} luar rak" for x in luar)
+        status = {"COMPLETED": "Selesai dimuat", "PARTIAL_OUTBOUND": "Dimuat sebagian", "CANCELLED": "Dibatalkan", "BATAL": "Dibatalkan",
+                  "QC_APPROVED": "Siap muat"}.get(str(r['Status']).upper(), "Menunggu QC")
+        baris.append({"Tanggal": r['Jadwal Kirim'], "Customer": r['Target Penerima'], "Produk": r['Nama Produk'], "Jumlah": qty,
+                      "CSD": tb["csd"] or "-", "Dibuat": f"{tb['oleh']}, {tb['waktu']}",
+                      "Status": status + (f" · QC lisan {lisan['qc']}, belum disahkan" if lisan else "")})
+    if baris:
+        with st.expander(f"🆕 Order tambahan 3 hari terakhir ({len(baris)})", expanded=False):
+            st.caption("Cocokkan dengan sheet CSD. Order ini sudah masuk jadwal, jangan ditempel lagi.")
+            st.dataframe(pd.DataFrame(baris[::-1]), hide_index=True, use_container_width=True)
+
+
+def nama_customer_terjadwal(tgl_str: str) -> list:
+    df_j = load_jadwal_pengiriman_from_supabase()
+    if df_j.empty or 'Jadwal Kirim' not in df_j.columns:
+        return []
+    aktif = df_j[(df_j['Jadwal Kirim'] == tgl_str) & (~df_j['Status'].str.upper().isin(["CANCELLED", "BATAL"]))]
+    return [clean_str(x) for x in aktif['Target Penerima'].unique()]
+
+
 def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
     with st.expander("📋 Tempel dari Jadwal CSD — banyak item & customer sekaligus", expanded=True):
         st.caption(
@@ -1679,6 +1769,13 @@ def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
         if not baris_csd:
             st.warning("Tidak ada baris produk yang terbaca. Pastikan kolom Spesifikasi 2 (gram) dan Quantity ikut ter-copy.")
             return
+
+        # Truk pertama sudah tersimpan tanpa nomor (ditempel sebelum truk berikutnya muncul di sheet) -> namanya dipertahankan
+        terjadwal = {x.upper() for x in nama_customer_terjadwal(tgl_csd.strftime("%d-%m-%Y"))}
+        for b in baris_csd:
+            dasar_b = re.sub(r'\s+\d+$', '', b["customer"])
+            if b["jml_truk"] > 1 and b["truk"] == 1 and dasar_b.upper() in terjadwal and b["customer"].upper() not in terjadwal:
+                b["customer"] = dasar_b
 
         df_m = load_master_produk()
         if df_m.empty:
@@ -1730,6 +1827,13 @@ def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
             })
         df_awal = pd.DataFrame(rows)
         st.markdown(f"**Hasil baca: {len(df_awal)} baris.** Cek kolom *Produk WMS* yang 🟡/❌, lalu centang *Ikut*.")
+        multi_truk = {}
+        for b in baris_csd:
+            if b["jml_truk"] > 1:
+                multi_truk.setdefault(re.sub(r'\s+\d+$', '', b["customer"]), []).append(b["customer"])
+        if multi_truk:
+            st.info("🚚 " + "; ".join(f"**{c}** dikirim {len(set(n))} truk → {', '.join(dict.fromkeys(n))}" for c, n in multi_truk.items())
+                    + ". Bila sebenarnya satu truk, samakan namanya di kolom Customer.")
         df_ed = st.data_editor(
             df_awal,
             column_config={
@@ -1957,10 +2061,19 @@ def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
             pilih_ada = st.radio(
                 f"**{n_ada} baris di atas sudah ada jadwalnya** (⚠️ di kolom Cek). Baris ini mau diapakan?",
                 ["Lewati — saya hanya menempel ulang sheet yang sama",
+                 "Truk baru — kirim terpisah, nama diberi nomor truk berikutnya",
                  "Tambahkan — ini order tambahan, qty dijumlahkan ke jadwal yang sudah ada"],
                 index=0, key="csd_tambah_ada",
             )
-            tambah_ada = pilih_ada.startswith("Tambahkan")
+            tambah_ada = not pilih_ada.startswith("Lewati")
+            if pilih_ada.startswith("Truk baru"):
+                nama_jadwal = [clean_str(x) for x in nama_customer_terjadwal(tgl_str)]
+                ganti = {}
+                for c_b in dict.fromkeys(a["cust"] for a in rencana if a["ada"]):
+                    ganti[c_b.upper()] = _plot.nama_truk_berikutnya(c_b, nama_jadwal + list(ganti.values()))
+                for a in rencana:
+                    a["cust"] = ganti.get(a["cust"].upper(), a["cust"])
+                st.info("🚚 Disimpan sebagai: " + ", ".join(f"**{x}**" for x in ganti.values()))
         disimpan = [a for a in rencana if tambah_ada or not a["ada"]]
 
         tanda = json.dumps([tgl_str] + [[a["pn"], a["cust"], a["pcs"], a.get("luar_unit", 0)] for a in disimpan], sort_keys=True)
@@ -1972,6 +2085,7 @@ def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
                      disabled=(not disimpan) or terkunci, key="btn_simpan_csd"):
             st.session_state["_csd_kunci_simpan"] = (tanda, datetime.now().timestamp())
             undo_ops, alias_baru, contoh = [], {}, {}
+            tag_tb = (_plot.buat_tag_tambahan("", "Admin", get_waktu_jkt().strftime("%d/%m %H:%M")) if jadwal_sudah_berjalan(tgl_str) else "")
             try:
                 with st.spinner("Menyimpan jadwal..."):
                     for a in disimpan:
@@ -1982,6 +2096,8 @@ def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
                         cat += " | Sumber: Jadwal CSD"
                         if a["mode"]:
                             cat += " | " + _plot.buat_tag_mode(a["mode"])
+                        if tag_tb:
+                            cat += " | " + tag_tb
                         if a["cat"]:
                             cat += " | CSD: " + "; ".join(a["cat"])
                         for it_l in a["luar_items"]:
@@ -2014,6 +2130,10 @@ def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
                                 contoh[kn] = teks_c
                 simpan_alias_csd(alias_baru, contoh)
                 clear_all_rak_caches()
+                if tag_tb:
+                    kirim_telegram_jadwal(
+                        f"🆕 <b>JADWAL TAMBAHAN {tgl_str}, MENUNGGU QC</b>\n"
+                        + "\n".join(f"• {html.escape(a['cust'])}: {html.escape(nama_pn.get(a['pn'], a['pn']))} ({a['pcs']:,} pcs)" for a in disimpan[:15]))
                 st.session_state.update({
                     'undo_dict': {},
                     'undo_jadwal_ops': undo_ops,
@@ -3976,6 +4096,7 @@ if menu_rx == MENU_RX[3]:
             "Diagram Venn Lot per customer dan **Outbound** membatasi pengeluaran sesuai permintaan masing-masing."
         )
 
+        render_daftar_tambahan()
         render_tempel_jadwal_csd(df)
         with st.expander("✍️ Input satu item (manual) — palet manual / produk di luar sheet CSD", expanded=False):
 
@@ -4397,6 +4518,8 @@ if menu_rx == MENU_RX[3]:
                         with st.spinner("Menyimpan jadwal pengiriman per customer ke tabel jadwal_pengiriman..."):
                             try:
                                 undo_ops_batch = []
+                                tag_tb = (_plot.buat_tag_tambahan("", "Admin", get_waktu_jkt().strftime("%d/%m %H:%M"))
+                                          if jadwal_sudah_berjalan(tgl_kirim_str) else "")
                                 for co in customer_orders:
                                     cust_nm = co["nama_penerima"]
                                     c_tgt_p = co["tgt_p"]
@@ -4417,6 +4540,8 @@ if menu_rx == MENU_RX[3]:
                                     # Tag luar rak (dibaca LTOut2 & RQC) — satu tag per lot
                                     for it_l in co["luar_items"]:
                                         cat_parts.append(buat_tag_luar_rak(it_l["qty"], satuan_plot, it_l["lot"], it_l.get("area", "")))
+                                    if tag_tb:
+                                        cat_parts.append(tag_tb)
                                     cat_jadwal_final = " | ".join(cat_parts)
 
                                     j_op = upsert_jadwal_pengiriman_ppic(
@@ -4453,6 +4578,10 @@ if menu_rx == MENU_RX[3]:
                                     )
 
                                 clear_all_rak_caches()
+                                if tag_tb:
+                                    kirim_telegram_jadwal(
+                                        f"🆕 <b>JADWAL TAMBAHAN {tgl_kirim_str}, MENUNGGU QC</b>\n"
+                                        + "\n".join(f"• {html.escape(co['nama_penerima'])}: {html.escape(pilih_item_plot)} ({co['tgt_pcs']:,} pcs)" for co in customer_orders))
                                 cust_summary_msg = ", ".join(
                                     f"{x['nama_penerima']} ({x['tgt_p']}P"
                                     + (f" + {x['luar_unit']} {satuan_plot} luar rak" if x['luar_unit'] > 0 else "")
