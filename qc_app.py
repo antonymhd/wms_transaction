@@ -29,6 +29,8 @@ halaman = st.navigation(
 
 if st.session_state.get("rqc_authenticated"):
     with st.sidebar:
-        st.caption(f"👤 Login: **{st.session_state.get('rqc_role_label', '-')}**")
+        nama = st.session_state.get("rqc_nama", "")
+        peran = st.session_state.get("rqc_role_label", "-")
+        st.caption(f"👤 **{nama}** · {peran}" if nama else f"👤 **{peran}**")
 
 halaman.run()
