@@ -22,6 +22,7 @@ from .db_store import (
     tandai_log_dibatalkan,
     buat_baris_log,
     catat_log_mutasi,
+    lorong_ditandai,
     lot_sudah_di_lorong,
     mulai_jurnal_inbound,
     pulihkan_jurnal_inbound,
@@ -567,6 +568,7 @@ def render_pemilihan_produk(df_master: pd.DataFrame, allow_back_to_slide1: bool 
             st.caption("🏭 *Menampilkan khusus item bahan WIP (Seluruh Preform, Cup Color, & Cup Mountea/JDB).*")
         elif mode_now == "BONGKARAN":
             st.caption("🚛 *Inbound Bongkaran: Menampilkan khusus item dari plant lain (Part Number non-MJS).*")
+            st.caption("Barangnya tidak ada di daftar? Kembali, lalu pakai **Tandai rak terisi**.")
 
         if df_aktif.empty:
             st.warning("⚠️ Tidak ada daftar item yang tersedia untuk mode ini pada Master Data.")
@@ -941,7 +943,7 @@ def render_alur_inbound_terpadu(
             "BELAKANG (Normal - Lanjut Antrean Belakang)",
             "DEPAN (Push-Back - Dorong Stok Lama ke Dalam)",
         ]
-        sisi_pref = st.session_state.get("in_sisi_masuk") or ("BELAKANG" if is_bongkaran_flow else default_sisi_masuk)
+        sisi_pref = st.session_state.get("in_sisi_masuk") or ("DEPAN" if is_bongkaran_flow else default_sisi_masuk)
         idx_default_sisi = 1 if sisi_pref == "DEPAN" else 0
         now_jkt = get_waktu_jkt()
         shift_kerja_wib, shift_lot_terkunci, tgl_lot_terkunci = hitung_lot_terkunci_wib(now_jkt)
@@ -1512,6 +1514,8 @@ def render_alur_inbound_terpadu(
                             mode_fifo_retur=is_retur_fifo,
                             qty_butuh=total_slot_butuh,
                             mode_retur_wip=str(it_data.get("jenis_inbound") or "").upper() == "RETUR_WIP",
+                            mode_bongkaran=meta_it["kode"] == "BONGKARAN",
+                            lorong_ditutup=lorong_ditandai(),
                         )
                         in_is_sac = _ak.is_satuan_sak(part_aktif)
                         for loc_lw, alasan_lw in (df_kandidat.attrs.get("lanjutan_dilewati") or []):
@@ -1739,6 +1743,9 @@ def render_alur_inbound_terpadu(
                                     + (f" ({', '.join(list(jenis_lain_man.values())[:3])} dll)" if jenis_lain_man else "")
                                 ) if isi_lorong_man else "kosong"
                                 st.caption(f"📦 Isi Rak {man_kolom}-{man_baris} saat ini: {info_lorong_man}")
+                                tanda_man = lorong_ditandai().get(f"{man_kolom}-{man_baris}")
+                                if tanda_man:
+                                    st.warning(f"📌 Rak ini ditandai terisi, belum diinput: {tanda_man['barang']} ± {tanda_man['palet']} palet.")
                                 perlu_override = len(jenis_lain_man) >= 2 or (len(jenis_lain_man) >= 1 and ujung_beda)
                                 if perlu_override:
                                     st.warning(
@@ -2010,6 +2017,8 @@ def render_alur_inbound_terpadu(
                         mode_fifo_retur=is_retur_fifo,
                         qty_butuh=max(0, sisa_p_belum) + (1 if sisa_c_belum > 0 else 0),
                         mode_retur_wip=str(it_data.get("jenis_inbound") or "").upper() == "RETUR_WIP",
+                        mode_bongkaran=meta_it["kode"] == "BONGKARAN",
+                        lorong_ditutup=lorong_ditandai(),
                     )
                     rak_sudah_dipakai = {f"{x['Kolom']}-{x['Baris']}" for x in alokasi_aktual}
 
@@ -2798,7 +2807,7 @@ def buat_gambar_summary_inbound(df_rekap: pd.DataFrame, shift_num: str, tanggal_
     )
     draw.text(
         (margin_x, 62),
-        f"RMS HDI MJS  |  Input operator LTIn/LTIn2  |  Dicetak: {waktu_cetak}",
+        f"RMS HDI MJS  |  Operator Inbound  |  Dicetak: {waktu_cetak}",
         fill=(255, 237, 213) if is_wip else (209, 250, 229),
         font=font_sub,
     )
@@ -2915,7 +2924,7 @@ def render_summary_inbound_harian():
         key="summary_tgl_pilih",
     )
     st.caption(
-        "Berisi input operator dari LTIn / LTIn2 saja (inbound reguler, retur WIP, OK treatment, bongkaran). "
+        "Berisi input Operator Inbound saja (inbound reguler, retur WIP, OK treatment, bongkaran). "
         "Inbound yang diinput lewat aplikasi admin tidak ditampilkan. Pilih Shift untuk menampilkan & mengunduh gambar tabel:"
     )
 
