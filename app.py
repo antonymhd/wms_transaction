@@ -2059,56 +2059,59 @@ else:
     # Tidak ada aksi yang bisa di-UNDO: id log yang terkumpul tidak dipakai lagi
     st.session_state['_log_ids_aksi'] = []
 
-if st.session_state['action_status'] == 'DONE' and st.session_state.get('undo_dict'):
-    with st.container(border=True):
-        st.success(f"✅ **Sukses:** {st.session_state['action_msg']}")
-        c1, c2, c3 = st.columns([2, 1, 1])
-        with c1:
-            st.caption("Jika terjadi kesalahan input, Anda bisa mengembalikan lorong yang diubah aksi ini ke kondisi sebelumnya.")
-        with c2:
-            if st.button("🔙 UNDO AKSI INI", type="primary", use_container_width=True):
-                with st.spinner("Memulihkan data ke kondisi semula..."):
-                    pesan_batal = st.session_state['action_msg']
-                    ok_undo, info_undo = _jalankan_undo_aksi()
-                    if not ok_undo:
-                        st.session_state['undo_gagal_msg'] = info_undo
-                    else:
-                        clear_all_rak_caches()
-                        st.session_state['undo_dict'] = {}
-                        st.session_state['undo_meta'] = None
-                        st.session_state['undo_gagal_msg'] = ""
-                        st.session_state['action_status'] = 'UNDONE'
-                        catat_log_mutasi(
-                            "PEMBATALAN (UNDO)", info_undo, "ALL",
-                            "Koreksi Sistem", "-", "-", 0, 0, 0,
-                            keterangan=f"Membatalkan: {pesan_batal}",
-                            tujuan_kategori="UNDO TRANSAKSI",
-                            detail_sistem=f"Membatalkan: {pesan_batal}"
-                        )
+# Wadah ini SELALU ada (walau kosong) supaya posisi st.tabs di bawahnya tidak bergeser saat notifikasi
+# muncul/hilang. Kalau bergeser, Streamlit membuka lagi tab pertama setiap kali selesai simpan.
+with st.container():
+    if st.session_state['action_status'] == 'DONE' and st.session_state.get('undo_dict'):
+        with st.container(border=True):
+            st.success(f"✅ **Sukses:** {st.session_state['action_msg']}")
+            c1, c2, c3 = st.columns([2, 1, 1])
+            with c1:
+                st.caption("Jika terjadi kesalahan input, Anda bisa mengembalikan lorong yang diubah aksi ini ke kondisi sebelumnya.")
+            with c2:
+                if st.button("🔙 UNDO AKSI INI", type="primary", use_container_width=True):
+                    with st.spinner("Memulihkan data ke kondisi semula..."):
+                        pesan_batal = st.session_state['action_msg']
+                        ok_undo, info_undo = _jalankan_undo_aksi()
+                        if not ok_undo:
+                            st.session_state['undo_gagal_msg'] = info_undo
+                        else:
+                            clear_all_rak_caches()
+                            st.session_state['undo_dict'] = {}
+                            st.session_state['undo_meta'] = None
+                            st.session_state['undo_gagal_msg'] = ""
+                            st.session_state['action_status'] = 'UNDONE'
+                            catat_log_mutasi(
+                                "PEMBATALAN (UNDO)", info_undo, "ALL",
+                                "Koreksi Sistem", "-", "-", 0, 0, 0,
+                                keterangan=f"Membatalkan: {pesan_batal}",
+                                tujuan_kategori="UNDO TRANSAKSI",
+                                detail_sistem=f"Membatalkan: {pesan_batal}"
+                            )
+                        st.rerun()
+            with c3:
+                if st.button("Tutup & Lanjut Input", use_container_width=True):
+                    st.session_state['undo_dict'] = {}
+                    st.session_state['undo_meta'] = None
+                    st.session_state['undo_gagal_msg'] = ""
+                    st.session_state['action_status'] = None
                     st.rerun()
-        with c3:
-            if st.button("Tutup & Lanjut Input", use_container_width=True):
-                st.session_state['undo_dict'] = {}
-                st.session_state['undo_meta'] = None
-                st.session_state['undo_gagal_msg'] = ""
+            if st.session_state.get('undo_gagal_msg'):
+                st.error(st.session_state['undo_gagal_msg'])
+
+    elif st.session_state['action_status'] == 'DONE_NO_UNDO':
+        with st.container(border=True):
+            st.success(f"✅ **Sukses:** {st.session_state['action_msg']}")
+            if st.button("Tutup Pesan Ini"):
                 st.session_state['action_status'] = None
                 st.rerun()
-        if st.session_state.get('undo_gagal_msg'):
-            st.error(st.session_state['undo_gagal_msg'])
 
-elif st.session_state['action_status'] == 'DONE_NO_UNDO':
-    with st.container(border=True):
-        st.success(f"✅ **Sukses:** {st.session_state['action_msg']}")
-        if st.button("Tutup Pesan Ini"):
-            st.session_state['action_status'] = None
-            st.rerun()
-
-elif st.session_state['action_status'] == 'UNDONE':
-    with st.container(border=True):
-        st.warning("⏪ **Berhasil dibatalkan.** Stok, pecahan dus/sak, dan catatan telah kembali persis seperti semula.")
-        if st.button("Tutup Pesan", use_container_width=True):
-            st.session_state['action_status'] = None
-            st.rerun()
+    elif st.session_state['action_status'] == 'UNDONE':
+        with st.container(border=True):
+            st.warning("⏪ **Berhasil dibatalkan.** Stok, pecahan dus/sak, dan catatan telah kembali persis seperti semula.")
+            if st.button("Tutup Pesan", use_container_width=True):
+                st.session_state['action_status'] = None
+                st.rerun()
 
 # ==========================================================
 # 8. TABS MENU UTAMA (8 TAB OPERASIONAL)
