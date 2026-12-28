@@ -40,6 +40,27 @@ def rentang_produksi(lot):
     return (min(nilai), max(nilai)) if nilai else None
 
 
+def tanggal_bongkaran(lot):
+    """'Bongkaran Cikarang 171226' -> date(2026, 12, 17). None bila bukan lot bongkaran bertanggal."""
+    s = str(lot or "").strip()
+    m = re.search(r"(\d{2})(\d{2})(\d{2})\s*$", s)
+    if not m or not s.upper().startswith(("BONGKARAN", "BNGKARAN")):
+        return None
+    try:
+        return date(2000 + int(m.group(3)), int(m.group(2)), int(m.group(1)))
+    except ValueError:
+        return None
+
+
+def lorong_terbalik(isi: list) -> bool:
+    """
+    isi: [(pallet_ke, lot)] seluruh palet 1 lorong. True = lorong bongkaran yang diisi dari DEPAN:
+    kedatangan terbaru ada di depan, terlama di belakang -> lorong 1 jenis diambil dari BELAKANG agar FIFO.
+    """
+    tgl = [tanggal_bongkaran(lot) for _, lot in sorted(isi, key=lambda x: x[0])]
+    return len(tgl) >= 2 and all(tgl) and tgl[0] > tgl[-1]
+
+
 def _kunci_urut(lot, tgl_sort) -> int:
     r = rentang_produksi(lot)
     if r is not None:
