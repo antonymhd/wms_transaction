@@ -1,6 +1,7 @@
 import streamlit as st
 import aturan_kemasan as _ak
 import hold_lot as _hold
+import cek_master as _cek
 import streamlit.components.v1 as components
 import pandas as pd
 from supabase import create_client, Client
@@ -3283,6 +3284,7 @@ MENU_RX = [
     "📊 Log Mutasi",
     "📅 Jadwal Outbound",
     "🛑 Hold Lot",
+    "📋 Cek Master Produk",
 ]
 if st.session_state.get("menu_rx") not in MENU_RX:
     st.session_state["menu_rx"] = MENU_RX[0]
@@ -4801,3 +4803,33 @@ if menu_rx == MENU_RX[4]:
         if st.button("🔄 Muat ulang status hold", key="hold_rx_refresh"):
             daftar_hold_aktif_rx.clear()
             st.rerun()
+
+
+# ==========================================================
+# TAB 6: CEK MASTER PRODUK — checklist & koreksi oleh Admin Warehouse
+# ==========================================================
+if menu_rx == MENU_RX[5]:
+    if not st.session_state.get('plot_authenticated', False):
+        st.markdown("### 📋 Cek Master Produk")
+        with st.form("form_login_cek_master"):
+            pwd_cm = st.text_input("Password Admin", type="password", key="pwd_cek_master")
+            if st.form_submit_button("🔓 Buka Akses", type="primary", use_container_width=True):
+                try:
+                    pwd_benar = str(st.secrets.get("ppic_password", "") or st.secrets.get("wms_password", "")).strip()
+                except Exception:
+                    pwd_benar = ""
+                if not pwd_benar:
+                    st.error("❌ Password akses belum diatur di Secrets. Hubungi administrator RMS.")
+                elif hmac.compare_digest(str(pwd_cm or "").strip().encode(), pwd_benar.encode()):
+                    st.session_state['plot_authenticated'] = True
+                    st.rerun()
+                else:
+                    st.error("❌ Password salah.")
+    else:
+        lokasi_cm = {}
+        if not df.empty:
+            isi_cm = df[(df['Part Number'].apply(clean_str) != "") & (df['Kolom'].astype(str).str.upper().isin(list("ABCDEFG")))]
+            for (pn_cm, kol_cm, bar_cm), g_cm in isi_cm.groupby(['Part Number', 'Kolom', 'Baris']):
+                lokasi_cm.setdefault(clean_str(pn_cm).upper(), []).append((len(g_cm), f"{safe_int(bar_cm)}{kol_cm}"))
+        lokasi_cm = {pn_cm: ", ".join(x for _, x in sorted(isi, reverse=True)[:3]) + ("…" if len(isi) > 3 else "") for pn_cm, isi in lokasi_cm.items()}
+        _cek.render_cek_master(supabase, lokasi_cm)
