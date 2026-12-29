@@ -9,6 +9,19 @@ PREFIX_APP = "IN2"
 OPERATOR_INBOUND_2 = ["Fahmi", "Adip", "Didik", "Agung"]
 df_master = core.load_master_data()
 
+# Produk yang tidak ditampilkan di pilihan INBOUND karena sering tertukar (Part Number, huruf besar).
+# MJSCN2902501D = Cup Natural 200ml 2.5gr Full Ring NON jasa; yang diproduksi: MJSCJ0802501D (JASA).
+PART_DISEMBUNYIKAN = {"MJSCN2902501D"}
+PART_PALING_ATAS = {"MJSCJ0802501D"}
+
+
+def susun_pilihan_inbound(df):
+    """Urutan tombol item: produk utama, produk Mojosari (MJS), lalu kode plant lain."""
+    pn = df["Part Number"].astype(str).str.strip().str.upper()
+    urut = pn.map(lambda p: 0 if p in PART_PALING_ATAS else (1 if p.startswith("MJS") else 2))
+    return df[~pn.isin(PART_DISEMBUNYIKAN)].assign(_urut=urut).sort_values("_urut", kind="stable").drop(columns="_urut")
+
+
 keys_state = [
     'slide', 'mode_transaksi', 'kategori', 'gramasi', 'item', 'pilih_part', 'in_cart',
     'in_jenis_inbound', 'in_palet_campur',
@@ -199,7 +212,10 @@ if st.session_state.slide == 1:
 # SLIDE 2 - 4: PEMILIHAN PRODUK (KATEGORI -> GRAMASI -> ITEM)
 # ==========================================================
 elif st.session_state.slide in [2, 3, 4]:
-    core.render_pemilihan_produk(df_master)
+    df_pilihan = df_master
+    if st.session_state.get("mode_transaksi") == "INBOUND" and not df_master.empty:
+        df_pilihan = susun_pilihan_inbound(df_master)
+    core.render_pemilihan_produk(df_pilihan)
 
 # ==========================================================
 # CABANG SUMMARY HASIL INBOUND (UNDUH PNG PER SHIFT)
