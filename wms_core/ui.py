@@ -634,6 +634,20 @@ def render_pemilihan_produk(df_master: pd.DataFrame, allow_back_to_slide1: bool 
 
         df_item = df_aktif[(df_aktif["Kategori"] == st.session_state.kategori) & (df_aktif["Gramasi"] == st.session_state.gramasi)]
 
+        # Inbound produksi: hasil Mojosari (MJS) dulu; part number plant lain di bloknya sendiri, paling bawah
+        df_plant_lain = df_item.iloc[0:0]
+        if mode_now == "INBOUND":
+            milik_mjs = df_item["Part Number"].apply(lambda p: _ak.bersihkan_part(p).startswith("MJS")).astype(bool)
+            df_item, df_plant_lain = df_item[milik_mjs], df_item[~milik_mjs]
+
+        def _judul_blok(judul, warna, jumlah):
+            st.markdown(
+                f"<div style='border-left:6px solid {warna}; padding:4px 10px; margin:14px 0 6px 0; "
+                f"font-weight:800; font-size:16px;'>{judul} <span style='font-weight:400; opacity:.7;'>"
+                f"({jumlah} item)</span></div>",
+                unsafe_allow_html=True,
+            )
+
         def _nama_tanpa_badge(nama):
             """Di dalam blok daerah: nama asli tanpa badge daerah (daerah sudah terbaca di judul blok)."""
             teks = format_nama_bold(nama)
@@ -688,7 +702,20 @@ def render_pemilihan_produk(df_master: pd.DataFrame, allow_back_to_slide1: bool 
         satuan_item = {idx: _satuan_item(row) for idx, row in df_item.iterrows()}
         per_kemasan = "PREFORM" in str(st.session_state.kategori).upper() and len(set(satuan_item.values())) > 1
 
+        # Cup Combinasi: Non Neck T95, T95, dan biasa sering tertukar -> dipisah per jenis bila halamannya memuat lebih dari satu
+        def _jenis_combinasi(nama):
+            n = str(nama).upper()
+            if "COMBINASI" not in n:
+                return ""
+            if re.search(r"\bNON?\s*NECK\b", n):
+                return "COMB:NONNECK"
+            return "COMB:T95" if re.search(r"\bT\s*95\b", n) else "COMB:BIASA"
+
+        ada_combinasi = len({_jenis_combinasi(n) for n in semua_nama} - {""}) > 1
+
         def _kelompok(nama):
+            if ada_combinasi:
+                return _jenis_combinasi(nama)
             d = label_daerah(nama)
             if d:
                 return d
@@ -715,6 +742,9 @@ def render_pemilihan_produk(df_master: pd.DataFrame, allow_back_to_slide1: bool 
                 ("PG_LAMA", "Versi lama", "#9CA3AF"),
                 ("KMS:SAK", "👝 SAK", "#B45309"),
                 ("KMS:BOX", "📦 BOX", "#92400E"),
+                ("COMB:NONNECK", "COMBINASI NON NECK T95", "#7C3AED"),
+                ("COMB:BIASA", "COMBINASI BIASA", "#0369A1"),
+                ("COMB:T95", "COMBINASI T95 (bukan Non Neck)", "#C2410C"),
             ]
             daftar_blok += [
                 (k, k.split(":", 1)[1], "#0F766E")
@@ -726,16 +756,24 @@ def render_pemilihan_produk(df_master: pd.DataFrame, allow_back_to_slide1: bool 
                 if not anggota:
                     continue
                 anggota.sort(key=lambda x: (_ml(x[1]["Nama Barang"]), str(x[1]["Nama Barang"]).upper()))
-                st.markdown(
-                    f"<div style='border-left:6px solid {warna_b}; padding:4px 10px; margin:14px 0 6px 0; "
-                    f"font-weight:800; font-size:16px;'>{judul_b} <span style='font-weight:400; opacity:.7;'>"
-                    f"({len(anggota)} item)</span></div>",
-                    unsafe_allow_html=True,
-                )
+                if kode_b.startswith("COMB:"):
+                    # Isi per dus di judul (bila berbeda antar jenis) untuk dicocokkan dengan label dus
+                    isi_jenis = {}
+                    for idx_b, r_b in df_item.iterrows():
+                        isi_jenis.setdefault(kelompok_item.get(idx_b, ""), set()).add(int(r_b.get("Pcs_Per_Box") or 0))
+                    isi_ini = isi_jenis.get(kode_b, set())
+                    if len(isi_ini) == 1 and not any(isi_ini & v for k, v in isi_jenis.items() if k.startswith("COMB:") and k != kode_b):
+                        judul_b += f" · isi {next(iter(isi_ini)):,}/dus".replace(",", ".")
+                _judul_blok(judul_b, warna_b, len(anggota))
                 for idx, row in anggota:
                     _tombol_item(idx, row, ringkas=True, tanpa_kemasan=kode_b.startswith("KMS:"))
         else:
             for idx, row in df_item.iterrows():
+                _tombol_item(idx, row)
+
+        if not df_plant_lain.empty:
+            _judul_blok("DARI PLANT LAIN (bukan Mojosari)", "#B91C1C", len(df_plant_lain))
+            for idx, row in df_plant_lain.sort_values(["Part Number", "Nama Barang"], kind="stable").iterrows():
                 _tombol_item(idx, row)
 
 
