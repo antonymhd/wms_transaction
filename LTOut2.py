@@ -1,3 +1,4 @@
+import catatan_error as _err
 import time
 # LTOut2.py
 import copy
@@ -2130,7 +2131,7 @@ def render_form_muat_tambahan(df_j: pd.DataFrame, data_rak: list):
                 p = int(c1.number_input("Palet utuh", min_value=0, step=1, key=f"tb_p_{ke}"))
                 d = int(c2.number_input(f"Pecahan ({sat})", min_value=0, max_value=max(upp - 1, 0) if upp > 0 else None, step=1, key=f"tb_d_{ke}"))
             sisa = st.checkbox("Sisa space (muatan boleh kurang atau lebih)", key=f"tb_sisa_{ke}")
-            if st.button("➕ TAMBAHKAN BARANG", use_container_width=True, disabled=not (p or d or ball), key=f"tb_add_{ke}"):
+            if st.button("➕ TAMBAHKAN BARANG", width="stretch", disabled=not (p or d or ball), key=f"tb_add_{ke}"):
                 items[:] = [x for x in items if x["pn"] != pn] + [{"pn": pn, "nama": nama[pn], "p": p, "d": d, "ball": ball, "sisa": sisa}]
                 st.session_state["_tb_ke"] = ke + 1
                 st.rerun()
@@ -2144,12 +2145,13 @@ def render_form_muat_tambahan(df_j: pd.DataFrame, data_rak: list):
     kurang = [t for t, ok in (("customer", cust), ("nama CSD", len(csd) >= 3), ("barang", items)) if not ok]
     if kurang:
         st.caption("Belum diisi: " + ", ".join(kurang) + ".")
-    if st.button("💾 SIMPAN DAN MINTA QC", type="primary", use_container_width=True, disabled=bool(kurang), key="btn_tb_simpan"):
+    if st.button("💾 SIMPAN DAN MINTA QC", type="primary", width="stretch", disabled=bool(kurang), key="btn_tb_simpan"):
         kirim, op = list(items), st.session_state.operator
         st.session_state["_tb_item"] = []          # tekan dua kali tidak menyimpan dua kali
         try:
             simpan_muat_tambahan(cust, csd, kirim, op)
         except Exception as e:
+            _err.catat("LTOut2.py · render_form_muat_tambahan", e)
             st.session_state["_tb_item"] = kirim
             st.error(f"❌ Belum tersimpan: {e}. Silakan ulangi.")
             return
@@ -2217,7 +2219,7 @@ def render_tunggu_qc_tambahan(df_detail: pd.DataFrame, df_j: pd.DataFrame, data_
                 st.markdown("**QC sudah memeriksa langsung?**")
                 qc = core.clean_str(st.text_input("Nama QC", key="tb_lisan_nama"))
                 yakin = st.checkbox("QC setuju lot di atas dimuat", key="tb_lisan_cek")
-                if st.button("SIMPAN PERSETUJUAN QC", use_container_width=True, disabled=not (yakin and len(qc) >= 3), key="btn_tb_lisan"):
+                if st.button("SIMPAN PERSETUJUAN QC", width="stretch", disabled=not (yakin and len(qc) >= 3), key="btn_tb_lisan"):
                     op, n = st.session_state.operator, 0
                     for r in tunggu:
                         if tawar[r["id"]][0]["lots"]:
@@ -2235,7 +2237,7 @@ def render_tunggu_qc_tambahan(df_detail: pd.DataFrame, df_j: pd.DataFrame, data_
     if bisa_batal and not log_muat_customer(jk, cust):
         with st.expander("Salah input? Batalkan tambahan ini"):
             for r in bisa_batal:
-                if st.button(f"BATALKAN {r['Nama Produk']}", use_container_width=True, key=f"btn_tb_batalkan_{r['id']}"):
+                if st.button(f"BATALKAN {r['Nama Produk']}", width="stretch", key=f"btn_tb_batalkan_{r['id']}"):
                     op = st.session_state.operator
                     supabase.table(TBL_JADWAL_PENGIRIMAN).update({"status": "CANCELLED", "updated_at": datetime.now(timezone.utc).isoformat()}).eq("id", r["id"]).execute()
                     catat_log_outbound_supabase(
@@ -2256,7 +2258,7 @@ def render_tanda_rak_terisi():
         for loc, x in tanda.items():
             c1, c2 = st.columns([4, 1])
             c1.markdown(f"**{x['baris']}{x['kolom']}** · {x['barang']} · ±{x['palet']} palet · {x['operator']}")
-            if c2.button("Lepas", key=f"lepas_tanda_{loc}", use_container_width=True):
+            if c2.button("Lepas", key=f"lepas_tanda_{loc}", width="stretch"):
                 core.lepas_tanda_rak(x["kolom"], x["baris"], st.session_state.operator)
                 st.rerun()
         st.caption("Dipakai bila barang bongkaran sudah naik rak tetapi tidak ada di daftar barang. Foto labelnya, lalu kirim ke administrator RMS.")
@@ -2269,12 +2271,13 @@ def render_tanda_rak_terisi():
         palet = int(c3.number_input("Jumlah palet", min_value=0, max_value=46, step=1, key=f"tr_palet_{ke}"))
         tgl = c4.date_input("Tanggal datang", value=datetime.now(ZONA_WIB).date(), format="DD/MM/YYYY", key=f"tr_tgl_{ke}")
         sisi = st.radio("Masuk dari", ["DEPAN", "BELAKANG"], horizontal=True, key=f"tr_sisi_{ke}")
-        if st.button(f"📌 TANDAI RAK {bar}{kol}", use_container_width=True, disabled=not (barang and palet), key=f"btn_tr_{ke}"):
+        if st.button(f"📌 TANDAI RAK {bar}{kol}", width="stretch", disabled=not (barang and palet), key=f"btn_tr_{ke}"):
             op = st.session_state.operator
             st.session_state["_tr_ke"] = ke + 1
             try:
                 core.tandai_rak_terisi(kol, int(bar), barang, palet, sisi, tgl.strftime("%d/%m/%Y"), op)
             except Exception as e:
+                _err.catat("LTOut2.py · render_tanda_rak_terisi", e)
                 st.session_state["_tr_ke"] = ke
                 st.error(f"❌ Belum tersimpan: {e}")
                 return
@@ -2639,6 +2642,7 @@ def proses_konfirmasi_rak(tampung: dict, daftar_eks: list, daftar_ec: list, jk: 
                     f" → QC {core.escape_html(x.get('Hold_QC', ''))}" for x in hold)
                 + f"\n👤 {core.escape_html(operator)}")
     except Exception as e:
+        _err.catat("LTOut2.py · proses_konfirmasi_rak", e)
         _segarkan_data_rak()
         tampung["error"] = f"Rak {lok_l} belum tersimpan: {e}."
 
@@ -2717,6 +2721,7 @@ def proses_konfirmasi_luar(tampung: dict, it: dict, q_akt: int, jk: str, cust: s
                      "backup_jadwal": snap, "kunci_jadwal": (core.clean_str(jk), core.clean_str(cust)), "balik": [], "luar": ubah},
         })
     except Exception as e:
+        _err.catat("LTOut2.py · proses_konfirmasi_luar", e)
         _segarkan_data_rak()
         tampung["error"] = f"Luar rak {it['Nama Produk']} belum tersimpan: {e}."
 
@@ -2754,6 +2759,7 @@ def proses_undo(tampung: dict, pay: dict, operator: str):
         tampung.update({"toast": "Konfirmasi terakhir dibatalkan", "undo_selesai": True,
                         "uid": [u for u in (pay.get("uid") or [])]})
     except Exception as e:
+        _err.catat("LTOut2.py · proses_undo", e)
         _segarkan_data_rak()
         tampung["error"] = f"UNDO tidak dijalankan: {e}."
 
@@ -2945,13 +2951,13 @@ def render_undo():
         st.success(f"✅ **Terakhir:** {pay.get('msg', '')}")
         cu1, cu2 = st.columns([1.4, 1])
         with cu1:
-            if st.button("🔙 UNDO", use_container_width=True, key="btn_undo_ltout2_supa"):
+            if st.button("🔙 UNDO", width="stretch", key="btn_undo_ltout2_supa"):
                 tampung, op_u = st.session_state.setdefault("_hasil_konfir", {}), st.session_state.operator
                 with st.spinner("Mengembalikan..."):
                     proses_undo(tampung, pay, op_u)
                 st.rerun()
         with cu2:
-            if st.button("Tutup", use_container_width=True, key="btn_close_undo_ltout2"):
+            if st.button("Tutup", width="stretch", key="btn_close_undo_ltout2"):
                 st.session_state.ltout2_undo_payload = None
                 st.session_state["_undo_tumpuk"] = []
                 st.rerun()
@@ -3038,6 +3044,7 @@ def proses_batal_muat(tampung: dict, it: dict, p_add: int, d_add: int, alasan: s
             f"📦 {core.escape_html(it['Nama Produk'])} lot <code>{core.escape_html(it['Lot Number'])}</code>: <b>{qty}</b> ke Rak {lok_l} ({sisi})\n"
             f"📝 <i>{core.escape_html(alasan)}</i>\n👤 {core.escape_html(operator)}")
     except Exception as e:
+        _err.catat("LTOut2.py · proses_batal_muat", e)
         _segarkan_data_rak()
         tampung["error"] = f"Batal muat belum tersimpan: {e}."
 
@@ -3068,7 +3075,7 @@ def render_batal_muat(rekap: dict):
         u = int(bt_p) * max(upp, 1) + int(bt_d)
         if u > maks_u:
             st.error("Jumlah kembali melebihi yang diambil dari rak ini.")
-        if st.button("↩️ CATAT KEMBALI KE RAK", use_container_width=True, disabled=not (0 < u <= maks_u and ket), key="btn_batal_muat"):
+        if st.button("↩️ CATAT KEMBALI KE RAK", width="stretch", disabled=not (0 < u <= maks_u and ket), key="btn_batal_muat"):
             p_add, d_add = units_to_pd(u, upp) if upp > 0 else (int(bt_p), 0)
             tampung, op_b = st.session_state.setdefault("_hasil_konfir", {}), st.session_state.operator
             st.session_state["_batal_ke"] = ke + 1
@@ -3091,6 +3098,7 @@ def proses_selesai_muat(tampung: dict, rekap: dict, sisa: list, operator: str):
         tampung["ringkasan"] = ringkasan
         core.kirim_notif_telegram(f"🚚 <b>SELESAI MUAT</b>\n<pre>{core.escape_html(teks)}</pre>")
     except Exception as e:
+        _err.catat("LTOut2.py · proses_selesai_muat", e)
         tampung["error"] = f"Muatan belum ditutup: {e}. Silakan ulangi."
 
 
@@ -3152,7 +3160,7 @@ muatan_buka = muatan_belum_ditutup() if st.session_state.slide == 1 else []
 for i_mb, (jk_mb, cust_mb, jam_mb, op_mb) in enumerate(muatan_buka):
     with st.container(border=True):
         st.warning(f"🚚 **Muatan {cust_mb} belum ditutup**  \nJadwal {jk_mb} · terakhir {jam_mb} oleh {op_mb}")
-        if st.button("▶️ LANJUTKAN / SELESAI MUAT", use_container_width=True, key=f"btn_buka_muatan_{i_mb}"):
+        if st.button("▶️ LANJUTKAN / SELESAI MUAT", width="stretch", key=f"btn_buka_muatan_{i_mb}"):
             st.session_state.out_jadwal_pilih, st.session_state.out_customer_pilih = jk_mb, cust_mb
             st.session_state.pop("_auto_alloc_sig_map", None)
             _segarkan_data_rak()
@@ -3169,7 +3177,7 @@ if (draft_out and st.session_state.slide == 1
         )
         c_dr1, c_dr2 = st.columns(2)
         with c_dr1:
-            if st.button("▶️ LANJUTKAN DRAFT", type="primary", use_container_width=True, key="btn_resume_out_draft"):
+            if st.button("▶️ LANJUTKAN DRAFT", type="primary", width="stretch", key="btn_resume_out_draft"):
                 st.session_state.out_jadwal_pilih = draft_out.get('jadwal_kirim')
                 st.session_state.out_customer_pilih = draft_out.get('target_penerima')
                 st.session_state.pop("_last_out_draft_sig", None)
@@ -3177,7 +3185,7 @@ if (draft_out and st.session_state.slide == 1
                 pindah_slide(2)
                 st.rerun()
         with c_dr2:
-            if st.button("🗑️ Hapus Draft", use_container_width=True, key="btn_del_out_draft"):
+            if st.button("🗑️ Hapus Draft", width="stretch", key="btn_del_out_draft"):
                 core.hapus_draft_outbound(PREFIX_APP, st.session_state.operator)
                 st.session_state.outbound_draft = None
                 st.session_state.pop("_last_out_draft_sig", None)
@@ -3193,7 +3201,7 @@ if draft_inb and st.session_state.slide == 1:
         )
         c_bi1, c_bi2 = st.columns([2.5, 1.2])
         with c_bi1:
-            if st.button("▶️ LANJUTKAN BONGKARAN", type="primary", use_container_width=True, key="btn_resume_bongkaran_ltout2"):
+            if st.button("▶️ LANJUTKAN BONGKARAN", type="primary", width="stretch", key="btn_resume_bongkaran_ltout2"):
                 st.session_state.mode_transaksi = "BONGKARAN"
                 st.session_state.in_jenis_inbound = "BONGKARAN"
                 st.session_state.in_cart = draft_inb.get("in_cart") or []
@@ -3211,7 +3219,7 @@ if draft_inb and st.session_state.slide == 1:
                 pindah_slide(int(draft_inb.get("last_slide") or 6))
                 st.rerun()
         with c_bi2:
-            if st.button("🗑️ Hapus", use_container_width=True, key="btn_del_draft_bongkaran_ltout2"):
+            if st.button("🗑️ Hapus", width="stretch", key="btn_del_draft_bongkaran_ltout2"):
                 hapus_draft_inbound(PREFIX_APP, st.session_state.operator)
                 st.session_state.inbound_draft = None
                 st.rerun()
@@ -3238,7 +3246,7 @@ else:
 # SLIDE 1: TOMBOL BONGKARAN + PILIH JADWAL KIRIM & CUSTOMER
 # ==========================================================
 if st.session_state.slide == 1:
-    if st.button("📥 INBOUND BONGKARAN (PLANT LAIN)", use_container_width=True, key="btn_start_bongkaran_ltout2"):
+    if st.button("📥 INBOUND BONGKARAN (PLANT LAIN)", width="stretch", key="btn_start_bongkaran_ltout2"):
         st.session_state.mode_transaksi = "BONGKARAN"
         st.session_state.in_jenis_inbound = "BONGKARAN"
         st.session_state.in_cart = []
@@ -3258,7 +3266,7 @@ if st.session_state.slide == 1:
         render_form_muat_tambahan(df_jadwal_ppic, semua_data)
         st.stop()
     st.markdown("### 📅 1. Pilih Jadwal Kirim & Customer")
-    if st.button("➕ MUAT TAMBAHAN (belum ada di jadwal)", use_container_width=True, key="btn_tb_buka"):
+    if st.button("➕ MUAT TAMBAHAN (belum ada di jadwal)", width="stretch", key="btn_tb_buka"):
         st.session_state["_tb_buka"] = True
         st.rerun()
 
@@ -3509,7 +3517,7 @@ if st.session_state.slide == 1:
                 if st.button(
                     btn_lbl,
                     type="primary" if is_actionable else "secondary",
-                    use_container_width=True,
+                    width="stretch",
                     key=f"btn_cust_outb_{idx_c}"
                 ):
                     st.session_state.out_jadwal_pilih = pilih_jadwal
@@ -3673,7 +3681,7 @@ elif st.session_state.slide == 2:
                         f"Kurang {q_os - q_akt} {sat_os}: tercatat sesuai aktual." if _ak.is_luar_rak(os_it["Part Number"])
                         else f"Kurang {q_os - q_akt} {sat_os}: otomatis ditambahkan ke pengambilan rak."
                     )
-                if st.button("✅ KONFIR", type="primary", use_container_width=True, key=f"btn_konfir_luar_{kunci_os}_{q_os}"):
+                if st.button("✅ KONFIR", type="primary", width="stretch", key=f"btn_konfir_luar_{kunci_os}_{q_os}"):
                     tampung, op_k = st.session_state.setdefault("_hasil_konfir", {}), st.session_state.operator
                     with st.spinner("Menyimpan..."):
                         proses_konfirmasi_luar(tampung, os_it, q_akt, jk_aktif, cust_aktif, op_k)
@@ -3685,7 +3693,7 @@ elif st.session_state.slide == 2:
                 st.markdown("**QC sudah periksa barangnya, tapi belum approve di aplikasi?**")
                 nama_qc_lisan = st.text_input("Nama QC yang memeriksa", key="verif_qc_nama")
                 cek_qc_lisan = st.checkbox("Sudah diverifikasi QC", key="verif_qc_cek")
-                if st.button("SIMPAN VERIFIKASI", use_container_width=True, key="btn_verif_qc"):
+                if st.button("SIMPAN VERIFIKASI", width="stretch", key="btn_verif_qc"):
                     if not cek_qc_lisan or len(core.clean_str(nama_qc_lisan)) < 3:
                         st.error("Isi nama QC dan centang **Sudah diverifikasi QC** dulu.")
                     else:
@@ -3901,7 +3909,7 @@ elif st.session_state.slide == 2:
                     if st.button(
                         "✅ CATAT SISIPAN PRODUKSI DIMUAT",
                         type="primary",
-                        use_container_width=True,
+                        width="stretch",
                         disabled=bool(err_sisipan) or not entri_sisipan,
                         key=f"btn_sisip_prod_{jk_aktif}_{cust_aktif}",
                     ):
@@ -3950,6 +3958,7 @@ elif st.session_state.slide == 2:
                                 st.toast(f"Sisipan produksi {cust_aktif} dicatat, menunggu approval QC.", icon="🏭")
                                 st.rerun()
                             except Exception as e_sp:
+                                _err.catat("LTOut2.py · render_sisipan_produksi", e_sp)
                                 st.error(f"❌ Gagal mencatat sisipan produksi: {e_sp}")
 
     rekap_kini = susun_rekap(log_muat_customer(jk_aktif, cust_aktif), jk_aktif, cust_aktif)
@@ -3957,7 +3966,7 @@ elif st.session_state.slide == 2:
         st.success("✅ Semua barang sudah dimuat. Tekan **SELESAI MUAT** di bawah.")
     elif df_approved.empty and semua_jadwal_selesai:
         st.success(f"✅ Semua jadwal **{cust_aktif}** ({jk_aktif}) sudah terpenuhi. Tidak ada lagi yang perlu diambil.")
-        if st.button("🏠 KEMBALI KE DAFTAR JADWAL PENGIRIMAN", type="primary", use_container_width=True,
+        if st.button("🏠 KEMBALI KE DAFTAR JADWAL PENGIRIMAN", type="primary", width="stretch",
                      key="btn_kembali_jadwal_selesai"):
             lepas_reservasi_picking(jk_aktif, cust_aktif)
             pindah_slide(1)
@@ -3970,7 +3979,7 @@ elif st.session_state.slide == 2:
                 core.clean_str(x.get("QC")) and safe_int(x.get("Qty"), 0) <= 0 for x in oke_sortir_customer
             ):
                 st.warning("🚫 Semua barang di-skip QC. Tidak ada yang dimuat untuk customer ini.")
-                if st.button("🏁 TUTUP JADWAL INI", type="primary", use_container_width=True, key="btn_complete_100_sortir"):
+                if st.button("🏁 TUTUP JADWAL INI", type="primary", width="stretch", key="btn_complete_100_sortir"):
                     snap_skip = tutup_jadwal_bila_lengkap(jk_aktif, cust_aktif)
                     tambah_undo({"msg": f"🚫 Jadwal {cust_aktif} ({jk_aktif}) ditutup: semua di-skip QC", "backup_jadwal": snap_skip,
                                  "kunci_jadwal": (core.clean_str(jk_aktif), core.clean_str(cust_aktif))})
@@ -4030,7 +4039,7 @@ elif st.session_state.slide == 2:
             sidik = "_".join(f"{x['Lot Number']}:{x['Turun_P']}:{x['Turun_D']}:{int(bool(x.get('Hold')))}" for x in eks)
             sidik += "".join(f"_EC{x['Lot Number']}:{x['EC_Jenis'][:4]}:{x['EC_P']}:{x['EC_D']}" for x in ec)
             lbl = f"✅ KONFIR RAK {lokasi_lapangan(lokasi)}" + (", SUDAH KOSONG" if info["sisa"] == "kosong" else "")
-            if st.button(lbl, type="primary", use_container_width=True, disabled=bool(salah) or tahan,
+            if st.button(lbl, type="primary", width="stretch", disabled=bool(salah) or tahan,
                          key=f"btn_konfir_rak_{lokasi}_{pn}_{sidik}"):
                 kol_k, bar_k = lokasi.split("-")[0].upper(), safe_int(lokasi.split("-")[1], 0)
                 tampung, op_k = st.session_state.setdefault("_hasil_konfir", {}), st.session_state.operator
@@ -4879,7 +4888,7 @@ elif st.session_state.slide == 2:
                        + "**. Bila truk masih muat, konfirmasi dulu raknya. Selesai Muat akan menutupnya tanpa muatan.")
         if flex_kini:
             st.caption("🚚 Sisa space / all stok ditutup sesuai muatan: " + ", ".join(flex_kini))
-        if st.button("🏁 SELESAI MUAT", type="secondary" if sisa_kini or flex_nol else "primary", use_container_width=True, key="btn_selesai_muat"):
+        if st.button("🏁 SELESAI MUAT", type="secondary" if sisa_kini or flex_nol else "primary", width="stretch", key="btn_selesai_muat"):
             tampung, op_s = {}, st.session_state.operator
             with st.spinner("Menutup muatan..."):
                 proses_selesai_muat(tampung, rekap_kini, sisa_kini, op_s)
@@ -4908,7 +4917,7 @@ elif st.session_state.slide == 3:
             st.code(susun_laporan_wa(last_sum), language=None)
         if last_sum.get("belum"):
             st.warning("Jadwal tetap terbuka untuk sisa: " + "; ".join(f"**{a}** {b}" for a, b in last_sum["belum"]))
-    if st.button("🏠 KEMBALI KE DAFTAR JADWAL PENGIRIMAN", use_container_width=True, type="primary"):
+    if st.button("🏠 KEMBALI KE DAFTAR JADWAL PENGIRIMAN", width="stretch", type="primary"):
         st.session_state.out_last_summary = None
         pindah_slide(1)
         st.rerun()
