@@ -172,12 +172,12 @@ if st.session_state.slide == 1:
             )
             c_dr1, c_dr2 = st.columns([2.6, 1.4])
             with c_dr1:
-                if st.button("➡️ LANJUTKAN DRAFT INBOUND", type="primary", use_container_width=True, key="btn_resume_draft_in2"):
+                if st.button("➡️ LANJUTKAN DRAFT INBOUND", type="primary", width="stretch", key="btn_resume_draft_in2"):
                     pulihkan_draft_ke_session(draft)
                     st.rerun()
             with c_dr2:
                 st.markdown('<div class="btn-compact">', unsafe_allow_html=True)
-                if st.button("🗑️ Hapus Draft", use_container_width=True, key="btn_del_draft_in2"):
+                if st.button("🗑️ Hapus Draft", width="stretch", key="btn_del_draft_in2"):
                     core.hapus_draft_inbound(PREFIX_APP, st.session_state.operator)
                     st.session_state.pop("_last_draft_sig", None)
                     st.rerun()
@@ -187,7 +187,7 @@ if st.session_state.slide == 1:
     st.markdown("### Pilih Jenis Aktivitas")
 
     st.write("")
-    if st.button("📥 INBOUND (Simpan Barang Masuk ke Rak)\nMemasukkan palet baru hasil produksi / datang ke dalam rak", type="primary", use_container_width=True):
+    if st.button("📥 INBOUND (Simpan Barang Masuk ke Rak)\nMemasukkan palet baru hasil produksi / datang ke dalam rak", type="primary", width="stretch"):
         st.session_state.mode_transaksi = "INBOUND"
         st.session_state.in_cart = []
         st.session_state.in_jenis_inbound = None
@@ -196,14 +196,14 @@ if st.session_state.slide == 1:
         st.rerun()
 
     st.write("")
-    if st.button("🏭 AMBIL WIP (Suplai Bahan ke Produksi)\nMengeluarkan stok dari rak berdasarkan akses 2 pintu (Depan FIFO / Belakang LIFO)", use_container_width=True):
+    if st.button("🏭 AMBIL WIP (Suplai Bahan ke Produksi)\nMengeluarkan stok dari rak berdasarkan akses 2 pintu (Depan FIFO / Belakang LIFO)", width="stretch"):
         st.session_state.mode_transaksi = "WIP"
         st.session_state.in_cart = []
         pindah_slide(2)
         st.rerun()
 
     st.write("")
-    if st.button("📊 SUMMARY HASIL INBOUND (Unduh Gambar Tabel)\nLihat & unduh rekap barang masuk hari ini per Shift (1, 2, 3)", use_container_width=True):
+    if st.button("📊 SUMMARY HASIL INBOUND (Unduh Gambar Tabel)\nLihat & unduh rekap barang masuk hari ini per Shift (1, 2, 3)", width="stretch"):
         st.session_state.mode_transaksi = "SUMMARY_INBOUND"
         pindah_slide(10)
         st.rerun()
@@ -287,7 +287,7 @@ elif st.session_state.mode_transaksi == "WIP":
                     btn_label += f"Stok: {row['Pallet']} Pallet, {row['Dus']} {satuan_row}  |  {akses_badge}\n"
                     btn_label += f"{prioritas_label}{campur_label}{catatan_label}"
 
-                    if st.button(btn_label, use_container_width=True, key=f"btn_wip_loc_{PREFIX_APP}_{idx}"):
+                    if st.button(btn_label, width="stretch", key=f"btn_wip_loc_{PREFIX_APP}_{idx}"):
                         st.session_state.wip_kolom = row['Kolom']
                         st.session_state.wip_baris = row['Baris']
                         st.session_state.wip_lot = row['Lot Number']
