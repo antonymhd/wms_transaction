@@ -1,3 +1,6 @@
+import baca_cepat as _cepat
+import catatan_error as _err
+import simpan_rak as _simpan
 import streamlit as st
 import aturan_kemasan as _ak
 import hold_lot as _hold
@@ -199,6 +202,7 @@ def load_kolom_from_supabase(kolom_id: str) -> list:
             break
         start += step
     st.session_state['kolom_versions'][kol] = _extract_max_updated_at(semua)
+    _simpan_dasar_kolom(kol, semua)
     return semua
 
 def is_valid_item(d):
@@ -213,8 +217,44 @@ def get_baris_records(data_list, baris_num, only_valid=True):
         if is_same_baris(d, baris_num) and (not only_valid or is_valid_item(d))
     ]
 
+def _baris_db_isi(row: dict) -> dict:
+    """Baris tabel -> dirapikan dengan cara yang sama seperti saat dibaca & ditulis aplikasi ini."""
+    return app_dict_to_db_row(db_row_to_app_dict(row), clean_str(row.get('kolom')))
+
+
+def _simpan_dasar_kolom(kol: str, records: list):
+    """Ingat isi kolom persis seperti saat dibaca (3 pembacaan terakhir) -> dasar pengecekan bentrok per lorong."""
+    dasar = st.session_state.setdefault('_dasar_kolom', {}).setdefault(kol, {})
+    ver = st.session_state['kolom_versions'].get(kol)
+    dasar.pop(ver, None)
+    dasar[ver] = _simpan.ringkas([app_dict_to_db_row(d, kol) for d in records if is_valid_item(d)])
+    while len(dasar) > 3:
+        dasar.pop(next(iter(dasar)))
+
+
+def simpan_beberapa_kolom(daftar: list):
+    """
+    daftar = [(kolom, records, versi_saat_dibaca), ...]. Semua tersimpan, atau tidak ada yang berubah.
+    Hanya lorong yang berubah yang ditulis; lorong lain di kolom yang sama (mis. sedang diisi operator) tidak disentuh.
+    """
+    siap = []
+    for kolom_id, records, ver in daftar:
+        kol = clean_str(kolom_id).upper()
+        sebelum = (st.session_state.get('_dasar_kolom') or {}).get(kol, {}).get(ver)
+        if sebelum is None:
+            raise RuntimeError(f"Data kolom {kol} perlu dimuat ulang dulu. Tidak ada data yang diubah.")
+        siap.append((kol, sebelum, _simpan.ringkas([app_dict_to_db_row(d, kol) for d in records if is_valid_item(d)])))
+    ditulis = _simpan.simpan(supabase, TBL_STOK_RAK, siap, bersih=_baris_db_isi)
+    st.session_state.setdefault('_lorong_ditulis', set()).update(ditulis)
+    for kol, _, _ in siap:
+        st.session_state['_dasar_kolom'].pop(kol, None)  # wajib dibaca ulang sebelum simpan berikutnya
+
+
 def save_kolom_to_supabase(kolom_id: str, records_list: list, expected_version: str = None):
     kol = clean_str(kolom_id).upper()
+    if expected_version is not None and expected_version in (st.session_state.get('_dasar_kolom') or {}).get(kol, {}):
+        simpan_beberapa_kolom([(kol, records_list, expected_version)])
+        return
     if expected_version is not None:
         current_ver = get_kolom_db_version(kol)
         if current_ver and expected_version and current_ver != expected_version:
@@ -332,6 +372,7 @@ def load_jadwal_pengiriman_from_supabase() -> pd.DataFrame:
 
         return df_j
     except Exception as e:
+        _err.catat("rx_2d.py · load_jadwal_pengiriman_from_supabase", e)
         st.warning(f"⚠️ Gagal memuat tabel `{TBL_JADWAL_PENGIRIMAN}`: {e}")
         return pd.DataFrame()
 
@@ -542,24 +583,10 @@ def clear_all_rak_caches():
 
 @st.cache_data(ttl=300)
 def load_data_from_supabase():
-    semua_data = []
-    batch_size = 1000
-    offset = 0
-
     try:
-        while True:
-            response = (
-                supabase.table(NAMA_TABEL)
-                .select("*")
-                .range(offset, offset + batch_size - 1)
-                .execute()
-            )
-            rows = response.data or []
-            semua_data.extend(rows)
-            if len(rows) < batch_size:
-                break
-            offset += batch_size
+        semua_data = _cepat.muat_rak(supabase, NAMA_TABEL)
     except APIError as e:
+        _err.catat("rx_2d.py · load_data_from_supabase", e)
         st.error(
             f"❌ **Gagal membaca tabel `{NAMA_TABEL}` di Supabase**\n\n"
             f"- **Code:** `{e.code}`\n"
@@ -568,6 +595,7 @@ def load_data_from_supabase():
         )
         st.stop()
     except Exception as e:
+        _err.catat("rx_2d.py · load_data_from_supabase", e)
         st.error(f"❌ **Kesalahan koneksi Supabase:** {e}")
         st.stop()
 
@@ -1199,6 +1227,7 @@ def catat_log_mutasi(
         if id_baru is not None:
             st.session_state.setdefault('_log_ids_aksi', []).append(id_baru)
     except Exception as e:
+        _err.catat("rx_2d.py · catat_log_mutasi", e)
         st.toast(f"⚠️ Peringatan: Gagal mencatat log mutasi ({e})", icon="⚠️")
 
 
@@ -1219,9 +1248,14 @@ def _ikat_undo_aksi():
             sesudah[kol] = load_kolom_from_supabase(kol)
         except Exception:
             sesudah[kol] = []
+    lorong_aksi = kt.hitung_lorong_berubah(snap, sesudah)
+    ditulis = st.session_state.pop('_lorong_ditulis', None)
+    if ditulis:  # lorong yang diubah operator lain pada saat bersamaan tidak ikut di-undo
+        lorong_aksi = {k: {b: i for b, i in inf.items() if f"{k}-{safe_int(b)}" in ditulis} for k, inf in lorong_aksi.items()}
+        lorong_aksi = {k: inf for k, inf in lorong_aksi.items() if inf}
     st.session_state['undo_meta'] = {
         'tanda': _tanda_undo_aksi(),
-        'lorong': kt.hitung_lorong_berubah(snap, sesudah),
+        'lorong': lorong_aksi,
         'log_ids': list(st.session_state.get('_log_ids_aksi') or []),
         'extra': st.session_state.pop('undo_extra_pending', None) or {},
     }
@@ -1246,8 +1280,7 @@ def _jalankan_undo_aksi():
             f"UNDO tidak dijalankan: lorong **{', '.join(konflik)}** sudah berubah oleh transaksi lain setelah aksi ini. "
             "Tidak ada data yang diubah. Batalkan lewat **Reversal** (Laporan Mutasi) atau menu **Koreksi**."
         )
-    for kol, (baru, ver) in rencana.items():
-        save_kolom_to_supabase(kol, baru, expected_version=ver)
+    simpan_beberapa_kolom([(kol, baru, ver) for kol, (baru, ver) in rencana.items()])
     extra = meta.get('extra') or {}
     try:
         if extra.get('lepas_tanda_reversal') is not None:
@@ -1255,11 +1288,13 @@ def _jalankan_undo_aksi():
         if extra.get('jadwal_snapshot'):
             kt.pulihkan_jadwal(supabase, TBL_JADWAL_PENGIRIMAN, extra['jadwal_snapshot'])
     except Exception as e_x:
+        _err.catat("rx_2d.py · _jalankan_undo_aksi", e_x)
         st.toast(f"⚠️ Sebagian data pendukung gagal dipulihkan: {e_x}", icon="⚠️")
     lorong_set = {f"{k}-{b}" for k, inf in lorong.items() for b in inf}
     try:
         kt.tandai_log_dibatalkan(supabase, TBL_LOG_MUTASI, meta.get('log_ids'), lorong_set)
     except Exception as e_l:
+        _err.catat("rx_2d.py · _jalankan_undo_aksi", e_l)
         st.toast(f"⚠️ Log transaksi gagal ditandai batal: {e_l}", icon="⚠️")
     return True, ", ".join(sorted(lorong_set)) or "-"
 
@@ -1486,6 +1521,7 @@ def simpan_alias_csd(pasangan: dict, contoh: dict):
         ).execute()
         load_alias_csd.clear()
     except Exception as e:
+        _err.catat("rx_2d.py · simpan_alias_csd", e)
         st.toast(f"⚠️ Kamus pencocokan belum tersimpan ({e})", icon="⚠️")
 
 
@@ -1662,7 +1698,7 @@ def render_plot_rencana(df_jadwal: pd.DataFrame, jk: str, df_rak: pd.DataFrame, 
                                  key="plot_rencana_cadangan",
                                  help="Lokasi tambahan setelah stok cukup, supaya QC bisa memilih.")
     c_p2.caption("Isi gambar: luar rak di atas, lalu lokasi rak sesuai urutan ambil. Qty = stok yang ada di lokasi itu.")
-    if st.button("🖼️ Buat Gambar Plot RENCANA", type="primary", use_container_width=True, key="btn_plot_rencana"):
+    if st.button("🖼️ Buat Gambar Plot RENCANA", type="primary", width="stretch", key="btn_plot_rencana"):
         blok = susun_blok_plot_rencana(df_jadwal, jk, df_rak, df_m, int(cadangan))
         if not blok:
             st.session_state.pop("plot_rencana_png", None)
@@ -1675,10 +1711,10 @@ def render_plot_rencana(df_jadwal: pd.DataFrame, jk: str, df_rak: pd.DataFrame, 
             ))
     hasil = st.session_state.get("plot_rencana_png")
     if hasil and hasil[0] == jk:
-        st.image(hasil[1], use_container_width=True)
+        st.image(hasil[1], width="stretch")
         st.download_button(
             "⬇️ Unduh Gambar (PNG)", data=hasil[1], file_name=f"Plot_Rencana_{jk}.png", mime="image/png",
-            use_container_width=True, key="dl_plot_rencana",
+            width="stretch", key="dl_plot_rencana",
         )
 
 def kirim_telegram_jadwal(pesan_html: str):
@@ -1696,8 +1732,9 @@ def kirim_telegram_jadwal(pesan_html: str):
             data = {"chat_id": cid, "text": pesan_html, "parse_mode": "HTML"}
             if thread_id.isdigit():
                 data["message_thread_id"] = thread_id
-            urllib.request.urlopen(f"https://api.telegram.org/bot{str(cfg.get('bot_token', '')).strip()}/sendMessage",
-                                   data=urllib.parse.urlencode(data).encode(), timeout=8)
+            _cepat.di_belakang("kirim Telegram", urllib.request.urlopen,
+                               f"https://api.telegram.org/bot{str(cfg.get('bot_token', '')).strip()}/sendMessage",
+                               data=urllib.parse.urlencode(data).encode(), timeout=8)
     except Exception:
         pass
 
@@ -1738,7 +1775,7 @@ def render_daftar_tambahan():
     if baris:
         with st.expander(f"🆕 Order tambahan 3 hari terakhir ({len(baris)})", expanded=False):
             st.caption("Cocokkan dengan sheet CSD. Order ini sudah masuk jadwal, jangan ditempel lagi.")
-            st.dataframe(pd.DataFrame(baris[::-1]), hide_index=True, use_container_width=True)
+            st.dataframe(pd.DataFrame(baris[::-1]), hide_index=True, width="stretch")
 
 
 def nama_customer_terjadwal(tgl_str: str) -> list:
@@ -1854,7 +1891,7 @@ def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
             column_order=["Ikut", "Customer", "Qty (pcs)", "Jenis Qty", "Produk WMS", "Dari CSD", "Status", "Catatan"],
             disabled=["Dari CSD", "Status"],
             hide_index=True,
-            use_container_width=True,
+            width="stretch",
             key=f"csd_editor_{abs(hash(teks_csd)) % 10**8}",
         )
 
@@ -2054,7 +2091,7 @@ def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
                         ("📦 100% dari luar rak" if not ada_rak else
                          (f"🏭 Item ini kurang ±{kurang} (total semua customer) → muat fresh dari produksi" if kurang else "✅"))),
             })
-        st.dataframe(pd.DataFrame(tabel), hide_index=True, use_container_width=True)
+        st.dataframe(pd.DataFrame(tabel), hide_index=True, width="stretch")
 
         n_ada = sum(1 for a in rencana if a["ada"])
         tambah_ada = False
@@ -2082,7 +2119,7 @@ def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
         terkunci = bool(kunci_lama and kunci_lama[0] == tanda and (datetime.now().timestamp() - kunci_lama[1]) < 90)
         if terkunci:
             st.info("⏳ Jadwal yang sama baru saja disimpan. Tombol dikunci 90 detik untuk mencegah dobel input.")
-        if st.button(f"✅ Simpan {len(disimpan)} Jadwal ({tgl_str})", type="primary", use_container_width=True,
+        if st.button(f"✅ Simpan {len(disimpan)} Jadwal ({tgl_str})", type="primary", width="stretch",
                      disabled=(not disimpan) or terkunci, key="btn_simpan_csd"):
             st.session_state["_csd_kunci_simpan"] = (tanda, datetime.now().timestamp())
             undo_ops, alias_baru, contoh = [], {}, {}
@@ -2143,6 +2180,7 @@ def render_tempel_jadwal_csd(df_rak: pd.DataFrame):
                 })
                 st.rerun()
             except Exception as e:
+                _err.catat("rx_2d.py · render_tempel_jadwal_csd", e)
                 st.session_state.pop("_csd_kunci_simpan", None)
                 st.error(f"❌ Gagal menyimpan: {e}. Cek daftar jadwal di bawah sebelum mencoba lagi (sebagian mungkin sudah tersimpan).")
 
@@ -2790,7 +2828,7 @@ def render_print_html(cards, judul_dok, waktu_cetak):
 st.sidebar.header("🔄 Sinkronisasi Real-Time")
 st.sidebar.info("Data dikunci selama 5 menit (cache lokal) agar pemuatan grid seketika.")
 
-if st.sidebar.button("🔄 Tarik Data Gudang Terbaru", use_container_width=True, type="primary"):
+if st.sidebar.button("🔄 Tarik Data Gudang Terbaru", width="stretch", type="primary"):
     st.cache_data.clear()
     st.rerun()
 
@@ -2826,7 +2864,7 @@ if _ada_undo_rx:
         with c_u1:
             st.caption("Jika terjadi kesalahan input, Anda bisa mengembalikan data yang diubah aksi ini ke kondisi sebelumnya.")
         with c_u2:
-            if st.button("🔙 UNDO AKSI INI", type="primary", use_container_width=True):
+            if st.button("🔙 UNDO AKSI INI", type="primary", width="stretch"):
                 with st.spinner("Memulihkan data ke kondisi semula..."):
                     jadwal_ops_restore = copy.deepcopy(st.session_state.get('undo_jadwal_ops', []))
                     pesan_batal = st.session_state['action_msg']
@@ -2861,7 +2899,7 @@ if _ada_undo_rx:
                         )
                     st.rerun()
         with c_u3:
-            if st.button("Tutup & Lanjut", use_container_width=True):
+            if st.button("Tutup & Lanjut", width="stretch"):
                 st.session_state['undo_dict'] = {}
                 st.session_state['undo_jadwal_ops'] = []
                 st.session_state['undo_meta'] = None
@@ -2874,7 +2912,7 @@ if _ada_undo_rx:
 elif st.session_state['action_status'] == 'UNDONE':
     with st.container(border=True):
         st.warning("⏪ **Berhasil dibatalkan.** Data telah kembali persis seperti semula.")
-        if st.button("Tutup Pesan", use_container_width=True):
+        if st.button("Tutup Pesan", width="stretch"):
             st.session_state['action_status'] = None
             st.rerun()
 
@@ -2980,7 +3018,7 @@ if tipe_cari in ["Berdasarkan Produk", "Berdasarkan Part Number"]:
                     '_pcs': None,
                 },
                 disabled=[c for c in df_fifo_cek.columns if c != '✔ Cocok'],
-                use_container_width=True, hide_index=True,
+                width="stretch", hide_index=True,
                 key=f"fifo_cek_{search_query}_{n_reset}",
             )
             n_cek = int(df_cek['✔ Cocok'].sum())
@@ -2998,7 +3036,7 @@ if tipe_cari in ["Berdasarkan Produk", "Berdasarkan Part Number"]:
                 else:
                     st.caption("📋 Centang **✔ Cocok** pada baris yang fisiknya sesuai saat stok opname. Centang tidak mengubah data rak.")
             with c_op2:
-                if n_cek and st.button("↺ Hapus centang", key=f"fifo_cek_btn_reset_{search_query}", use_container_width=True):
+                if n_cek and st.button("↺ Hapus centang", key=f"fifo_cek_btn_reset_{search_query}", width="stretch"):
                     st.session_state[f"fifo_cek_reset_{search_query}"] = n_reset + 1
                     st.rerun()
 
@@ -3173,6 +3211,9 @@ def show_rack_detail(k, b, info):
     if info['sku_cnt'] > 0:
         df_terisi = info['df_sub'][~info['df_sub']['Part Number'].astype(str).str.strip().str.lower().isin(["", "nan", "none", "<na>"])]
 
+        if 'Pallet Ke' in df_terisi.columns:  # rekap urut posisi palet: yang paling depan di atas
+            df_terisi = df_terisi.sort_values(by='Pallet Ke', key=lambda x: x.map(lambda v: safe_int(v, 0)), kind='stable')
+
         rekap_data = []
         for part_num in df_terisi['Part Number'].astype(str).str.strip().unique():
             df_prod = df_terisi[df_terisi['Part Number'].astype(str).str.strip() == part_num]
@@ -3196,14 +3237,14 @@ def show_rack_detail(k, b, info):
                 teks_rincian = f"{jml_utuh} Pallet * {master_info['ip']:,.0f}"
                 if val_pecahan > 0: teks_rincian += f" + {val_pecahan} {sc} * {pss:,.0f}"
                 if val_eceran > 0: teks_rincian += f" + {val_eceran} Pcs"
-                teks_rincian += f" = **Total {tot:,.0f} Pcs**"
+                teks_rincian += f" = Total {tot:,.0f} Pcs"
             else:
                 teks_rincian = f"{jml_utuh} Pallet"
 
             rekap_data.append({'Part Number': pnc, 'Nama Produk': prod_name, 'Pallet Utuh': jml_utuh, 'Konversi Total Pcs': teks_rincian})
 
         st.markdown("#### 📊 Rekapitulasi Stok (Otomatis)")
-        st.dataframe(pd.DataFrame(rekap_data), use_container_width=True, hide_index=True)
+        st.dataframe(pd.DataFrame(rekap_data), width="stretch", hide_index=True)
         st.write("")
 
         st.markdown("#### 📑 Rincian Posisi per Pallet")
@@ -3243,9 +3284,9 @@ def show_rack_detail(k, b, info):
             return [''] * len(row)
 
         try:
-            st.dataframe(df_tampil.style.apply(highlight_bayangan, axis=1), use_container_width=True, hide_index=True)
+            st.dataframe(df_tampil.style.apply(highlight_bayangan, axis=1), width="stretch", hide_index=True)
         except Exception:
-            st.dataframe(df_tampil, use_container_width=True, hide_index=True)
+            st.dataframe(df_tampil, width="stretch", hide_index=True)
     else:
         st.success("✅ Rak Kosong. Aman untuk diisi.")
 
@@ -3347,7 +3388,7 @@ if menu_rx == MENU_RX[0]:
             plot_bgcolor='rgba(0,0,0,0)',
             paper_bgcolor='rgba(0,0,0,0)'
         )
-        st.plotly_chart(fig_status, use_container_width=True)
+        st.plotly_chart(fig_status, width="stretch")
 
     with col_chart_kanan:
         KAPASITAS_IDEAL_TOTAL = 6548
@@ -3393,7 +3434,7 @@ if menu_rx == MENU_RX[0]:
             plot_bgcolor='rgba(0,0,0,0)',
             paper_bgcolor='rgba(0,0,0,0)'
         )
-        st.plotly_chart(fig_prod, use_container_width=True)
+        st.plotly_chart(fig_prod, width="stretch")
 
     st.divider()
 
@@ -3458,7 +3499,7 @@ if menu_rx == MENU_RX[0]:
                 with cols[idx + 1]:
                     if info['exist']:
                         lbl = str(info['usable_space']) if mode_tampilan == "Sisa Slot Kosong" else str(info['sku_cnt'])
-                        if st.button(lbl, key=f"btn_{k}_{b}", use_container_width=True):
+                        if st.button(lbl, key=f"btn_{k}_{b}", width="stretch"):
                             show_rack_detail(k, b, info)
 
     render_grid_area("📍 Area 1 (Rak 1 - 16)", 1, 16)
@@ -3639,7 +3680,7 @@ if menu_rx == MENU_RX[1]:
                         data=buf_rx.getvalue(),
                         file_name=f"Kartu_Racking_Lapangan_{get_waktu_jkt().strftime('%Y%m%d_%H%M')}.csv",
                         mime="text/csv",
-                        use_container_width=True,
+                        width="stretch",
                     )
             ringkasan_rx = ", ".join(target_lokasi_list[:6]) + (f" (+{len(target_lokasi_list)-6} lainnya)" if len(target_lokasi_list) > 6 else "")
             satu_hal_rx = st.checkbox("1 lorong per halaman (untuk ditempel di tiap rak)", value=True, key="print_lap_per_hal_rx")
@@ -3696,7 +3737,7 @@ if menu_rx == MENU_RX[1]:
                     data=csv_print_buf.getvalue(),
                     file_name=f"Kartu_Racking_{get_waktu_jkt().strftime('%Y%m%d_%H%M')}.csv",
                     mime="text/csv",
-                    use_container_width=True
+                    width="stretch"
                 )
 
             ringkasan_judul = ", ".join(target_lokasi_list[:6]) + (f" (+{len(target_lokasi_list)-6} lainnya)" if len(target_lokasi_list) > 6 else "")
@@ -3782,6 +3823,7 @@ if menu_rx == MENU_RX[2]:
                 if not raw_log_records:
                     st.info("Tidak ada catatan mutasi pada rentang tanggal tersebut.")
             except Exception as e:
+                _err.catat("rx_2d.py · gagal memuat log mutasi", e)
                 st.error(f"Gagal memuat log mutasi: {e}")
 
     if st.session_state.get('log_loaded_records'):
@@ -3806,7 +3848,7 @@ if menu_rx == MENU_RX[2]:
         df_log_display = df_log[avail_cols]
 
         jml_recalc = int((df_log_display['Status Konversi'].str.startswith("Master Baru")).sum()) if 'Status Konversi' in df_log_display.columns else 0
-        st.dataframe(df_log_display, hide_index=True, use_container_width=True, height=320)
+        st.dataframe(df_log_display, hide_index=True, width="stretch", height=320)
 
         csv_log_buffer = io.StringIO()
         df_log_display.to_csv(csv_log_buffer, index=False, sep=";")
@@ -3993,6 +4035,7 @@ if menu_rx == MENU_RX[2]:
                                                 unit_per_pallet=(isi_p_rev // pcs_s_rev) if (isi_p_rev > 0 and pcs_s_rev > 0) else 0,
                                             )
                                         except Exception as e_j:
+                                            _err.catat("rx_2d.py · utama", e_j)
                                             st.toast(f"⚠️ Realisasi jadwal gagal dikoreksi: {e_j}", icon="⚠️")
                                 try:
                                     kt.tandai_sudah_direversal(supabase, TBL_LOG_MUTASI, target_log.get('_doc_id'))
@@ -4012,6 +4055,7 @@ if menu_rx == MENU_RX[2]:
                                 })
                                 st.rerun()
                             except Exception as e:
+                                _err.catat("rx_2d.py · gagal menyimpan reversal", e)
                                 st.error(f"❌ Gagal menyimpan reversal: {e}")
             else:
                 st.info("Tidak ada transaksi MASUK/KELUAR pada lokasi rak spesifik dalam daftar di atas yang dapat di-reversal.")
@@ -4041,6 +4085,7 @@ if menu_rx == MENU_RX[2]:
                     jml_terhapus = len(del_res.data or [])
                     st.success(f"✅ Berhasil menghapus **{jml_terhapus}** baris log mutasi lama.")
                 except Exception as e:
+                    _err.catat("rx_2d.py · gagal menghapus log", e)
                     st.error(f"Gagal menghapus log: {e}")
 
 # ==========================================================
@@ -4066,7 +4111,7 @@ if menu_rx == MENU_RX[3]:
                 btn_login_plot = st.form_submit_button(
                     "🔓 Buka Akses",
                     type="primary",
-                    use_container_width=True
+                    width="stretch"
                 )
 
         if btn_login_plot:
@@ -4088,7 +4133,7 @@ if menu_rx == MENU_RX[3]:
         with col_hd_pl1:
             st.markdown("### 📅 Buat Jadwal Pengiriman Outbound")
         with col_hd_pl2:
-            if st.button("🔒 Kunci Tab", use_container_width=True, key="btn_lock_plot_tab"):
+            if st.button("🔒 Kunci Tab", width="stretch", key="btn_lock_plot_tab"):
                 st.session_state['plot_authenticated'] = False
                 st.rerun()
 
@@ -4206,7 +4251,7 @@ if menu_rx == MENU_RX[3]:
                         },
                         num_rows="dynamic",
                         hide_index=True,
-                        use_container_width=True,
+                        width="stretch",
                         key="plot_pool_pcs_editor"
                     )
 
@@ -4258,7 +4303,7 @@ if menu_rx == MENU_RX[3]:
                         },
                         num_rows="dynamic",
                         hide_index=True,
-                        use_container_width=True,
+                        width="stretch",
                         key="plot_pool_man_editor"
                     )
 
@@ -4358,7 +4403,7 @@ if menu_rx == MENU_RX[3]:
                                 },
                                 num_rows="dynamic",
                                 hide_index=True,
-                                use_container_width=True,
+                                width="stretch",
                                 key="plot_luar_rak_editor"
                             )
 
@@ -4405,7 +4450,7 @@ if menu_rx == MENU_RX[3]:
                             df_hold_riw = riwayat_hold_qc_item(part_plot_clean)
                             if not df_hold_riw.empty:
                                 st.markdown("**🛑 Riwayat HOLD QC item ini (60 hari terakhir)** — bantuan memilih barang Oke Sortir:")
-                                st.dataframe(df_hold_riw, hide_index=True, use_container_width=True)
+                                st.dataframe(df_hold_riw, hide_index=True, width="stretch")
 
                 # ------------------------------------------------------
                 # HITUNG TARGET TARIKAN DARI RAK PER CUSTOMER
@@ -4508,7 +4553,7 @@ if menu_rx == MENU_RX[3]:
                             f"(**{stok_info['bebas_p']} Palet**). Jadwal tetap dapat disimpan bila menunggu hasil produksi masuk."
                         )
 
-                if st.button("✅ Simpan Jadwal Pengiriman ke Database", type="primary", use_container_width=True, disabled=not konversi_valid, key="btn_simpan_plotting"):
+                if st.button("✅ Simpan Jadwal Pengiriman ke Database", type="primary", width="stretch", disabled=not konversi_valid, key="btn_simpan_plotting"):
                     tgl_kirim_str = tgl_kirim_input.strftime("%d-%m-%Y")
                     tgl_kirim_iso = tgl_kirim_input.isoformat()
 
@@ -4601,6 +4646,7 @@ if menu_rx == MENU_RX[3]:
                                 })
                                 st.rerun()
                             except Exception as e:
+                                _err.catat("rx_2d.py · gagal menyimpan jadwal pengiriman", e)
                                 st.error(f"❌ Gagal menyimpan jadwal pengiriman: {e}")
 
         # --- MONITOR PROGRES & PEMBATALAN JADWAL PENGIRIMAN ---
@@ -4669,7 +4715,7 @@ if menu_rx == MENU_RX[3]:
                 ] if c in df_j_view.columns
             ]
             st.caption("`Qty_Pallet / Qty_Pecahan / Qty_Pcs` = target tarikan dari **rak**. Kolom **Dari Luar Rak** = barang treatment/sortir yang dimuat terpisah.")
-            st.dataframe(df_j_view[cols_j_avail], hide_index=True, use_container_width=True)
+            st.dataframe(df_j_view[cols_j_avail], hide_index=True, width="stretch")
 
             df_j_batal_kandidat = df_jadwal_mon[
                 ~df_jadwal_mon["Status"].str.upper().isin(["CANCELLED", "BATAL", "COMPLETED", "IN_STAGING"])
@@ -4783,6 +4829,7 @@ if menu_rx == MENU_RX[3]:
                                 })
                                 st.rerun()
                             except Exception as e:
+                                _err.catat("rx_2d.py · gagal membatalkan jadwal", e)
                                 st.error(f"❌ Gagal membatalkan jadwal: {e}")
 
 
@@ -4813,7 +4860,7 @@ if menu_rx == MENU_RX[5]:
         st.markdown("### 📋 Cek Master Produk")
         with st.form("form_login_cek_master"):
             pwd_cm = st.text_input("Password Admin", type="password", key="pwd_cek_master")
-            if st.form_submit_button("🔓 Buka Akses", type="primary", use_container_width=True):
+            if st.form_submit_button("🔓 Buka Akses", type="primary", width="stretch"):
                 try:
                     pwd_benar = str(st.secrets.get("ppic_password", "") or st.secrets.get("wms_password", "")).strip()
                 except Exception:
