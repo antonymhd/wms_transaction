@@ -4,8 +4,10 @@
 #   - Saat hold dipasang, approval lot itu di jadwal yang masih berjalan dibatalkan otomatis.
 #   - Treatment: operator mengambil lewat LTOut dengan tujuan "Hold (ke QC)".
 #   - Lepas hold: lot kembali normal (approval QC perlu dilakukan ulang).
+import catatan_error as _err
 import json
 import re
+import time
 from datetime import datetime, timedelta, timezone
 
 import pandas as pd
@@ -18,6 +20,8 @@ TBL_LOG = "log_mutasi_rak"
 KOLOM_RAK = ["A", "B", "C", "D", "E", "F", "G"]
 STATUS_JADWAL_SELESAI = {"COMPLETED", "CANCELLED", "BATAL", "SELESAI"}
 LABEL_HOLD = "HOLD QC"
+UMUR_HOLD_CADANGAN = 600  # detik
+_HOLD_TERAKHIR = {"rows": None, "jam": 0.0}
 
 
 def _s(v) -> str:
@@ -47,12 +51,22 @@ def _wib():
 
 # ----------------------------------------------------------------- baca
 def muat_hold_aktif(sb) -> list:
-    """Semua hold yang masih aktif. Gagal baca (mis. tabel belum dibuat) -> [] agar aplikasi tetap jalan."""
+    """
+    Semua hold yang masih aktif.
+    Gagal baca TIDAK boleh dianggap "tidak ada hold" (lot komplain bisa lolos ke customer):
+    pakai daftar terakhir bila umurnya <= 10 menit; bila tidak ada, halaman berhenti dengan pesan yang jelas.
+    """
     try:
         res = sb.table(TBL_HOLD).select("*").eq("aktif", True).order("dibuat_at", desc=True).limit(1000).execute()
-        return res.data or []
-    except Exception:
-        return []
+        rows = res.data or []
+        _HOLD_TERAKHIR.update(rows=rows, jam=time.time())
+        return list(rows)
+    except Exception as e:
+        _err.catat("hold_lot.py · muat_hold_aktif", e)
+        if _HOLD_TERAKHIR["rows"] is not None and time.time() - _HOLD_TERAKHIR["jam"] <= UMUR_HOLD_CADANGAN:
+            return list(_HOLD_TERAKHIR["rows"])
+        st.error("❌ Daftar lot HOLD belum terbaca karena koneksi. Tunggu sebentar, lalu muat ulang halaman ini.")
+        st.stop()
 
 
 def kunci_hold(rows: list) -> set:
@@ -192,8 +206,9 @@ def render_menu_hold(sb, aktor: str, peran: str, boleh_hold, boleh_lepas, key_pr
     )
     try:
         sb.table(TBL_HOLD).select("id").limit(1).execute()
-    except Exception:
-        st.error("Tabel `wms_hold_lot` belum ada di database. Jalankan `setup_hold_lot.sql` di Supabase sekali.")
+    except Exception as e:
+        _err.catat("hold_lot.py · render_menu_hold", e)
+        st.error("❌ Data hold lot belum terbaca. Muat ulang halaman ini.")
         return
 
     with st.container(border=True):
@@ -204,7 +219,7 @@ def render_menu_hold(sb, aktor: str, peran: str, boleh_hold, boleh_lepas, key_pr
         with c2:
             st.write("")
             st.write("")
-            st.button("Cari di rak", key=f"{key_prefix}_cari", use_container_width=True)
+            st.button("Cari di rak", key=f"{key_prefix}_cari", width="stretch")
         lot_c = re.sub(r"\s+", "", _s(lot_in)).upper()
         if lot_c:
             df_rak = cari_lot_di_rak(sb, lot_c)
@@ -223,7 +238,7 @@ def render_menu_hold(sb, aktor: str, peran: str, boleh_hold, boleh_lepas, key_pr
                 )
                 ringkas["Rak (lapangan)"] = ringkas["Rak"].apply(lambda x: f"{x.split('-')[1]}{x.split('-')[0]}")
                 st.markdown(f"Ditemukan **{len(g_sel)} palet** {nm_sel} di {len(ringkas)} lorong:")
-                st.dataframe(ringkas[["Rak (lapangan)", "Palet"]], hide_index=True, use_container_width=True)
+                st.dataframe(ringkas[["Rak (lapangan)", "Palet"]], hide_index=True, width="stretch")
                 terdampak = jadwal_terdampak(sb, pn_sel, lot_c)
                 if terdampak:
                     st.warning(
@@ -233,7 +248,7 @@ def render_menu_hold(sb, aktor: str, peran: str, boleh_hold, boleh_lepas, key_pr
                 alasan = st.text_input("Alasan hold *", key=f"{key_prefix}_alasan", placeholder="mis. Komplain PT A — kontaminasi")
                 if not boleh_hold(pn_sel, nm_sel):
                     st.error("Item ini di luar kategori PIC Anda, tidak bisa di-hold dari akun ini.")
-                elif st.button(f"🛑 Hold lot {lot_c} ({len(g_sel)} palet)", type="primary", use_container_width=True,
+                elif st.button(f"🛑 Hold lot {lot_c} ({len(g_sel)} palet)", type="primary", width="stretch",
                                disabled=not _s(alasan), key=f"{key_prefix}_btn"):
                     try:
                         hasil = terapkan_hold(sb, pn_sel, nm_sel, lot_c, alasan, aktor, peran)
@@ -245,6 +260,7 @@ def render_menu_hold(sb, aktor: str, peran: str, boleh_hold, boleh_lepas, key_pr
                             )
                         st.session_state[f"{key_prefix}_hasil"] = hasil
                     except Exception as e:
+                        _err.catat("hold_lot.py · render_menu_hold", e)
                         st.error(f"❌ Gagal hold: {e}")
 
     st.markdown("**Lot yang sedang di-hold**")
@@ -264,12 +280,13 @@ def render_menu_hold(sb, aktor: str, peran: str, boleh_hold, boleh_lepas, key_pr
                 )
             with c2:
                 if boleh_lepas(_s(h.get("part_number")), _s(h.get("nama_produk"))):
-                    if st.button("Lepas hold", key=f"{key_prefix}_lepas_{h['id']}", use_container_width=True):
+                    if st.button("Lepas hold", key=f"{key_prefix}_lepas_{h['id']}", width="stretch"):
                         try:
                             lepas_hold(sb, h, aktor)
                             st.success("Hold dilepas. Lot perlu di-approve ulang oleh QC.")
                             st.rerun()
                         except Exception as e:
+                            _err.catat("hold_lot.py · render_menu_hold", e)
                             st.error(f"❌ Gagal lepas hold: {e}")
                 else:
                     st.caption("Lepas hold: PIC QC kategori / Admin QC / Admin Peta Rak")
