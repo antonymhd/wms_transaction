@@ -1,3 +1,4 @@
+import catatan_error as _err
 import streamlit as st
 import aturan_kemasan as _ak
 import plot_jadwal as _plot
@@ -347,6 +348,7 @@ def load_master_produk():
             df['Part Number Clean'] = df['Part Number'].apply(clean_str).str.upper()
         return df
     except Exception as e:
+        _err.catat("laporan_pengiriman.py · load_master_produk", e)
         st.toast(f"Gagal memuat Master_Produk.csv: {e}", icon="🚨")
         return pd.DataFrame()
 
@@ -890,7 +892,7 @@ def render_lot_area_sortir(rows_coa: list, lot_qty: list, df_master: pd.DataFram
                                               disabled=not upp_s)
                         q_i = c2.number_input(sat_s.title(), min_value=0, step=1, value=int(d_awal), key=f"{k_s}_q{i}")
                         isian.append((re.sub(r"\s+", "", clean_str(lot_i)).upper(), int(p_i) * upp_s + int(q_i)))
-            terapkan = st.form_submit_button("✔ Terapkan lot", use_container_width=True)
+            terapkan = st.form_submit_button("✔ Terapkan lot", width="stretch")
         if terapkan:
             st.session_state[f"{k_s}_lot"] = [(l, q) for l, q in isian if l or q]
             st.rerun()
@@ -1067,7 +1069,7 @@ def render_peringatan_coa(cek: dict):
                     alasan_h = b2.text_input("Alasan", key=f"alasan_batal_coa_{c['id']}", label_visibility="collapsed",
                                              placeholder="Alasan (wajib)")
                     if b3.button("Batalkan COA", key=f"btn_batal_coa_{c['id']}", disabled=not clean_str(alasan_h),
-                                 use_container_width=True):
+                                 width="stretch"):
                         oleh_h = clean_str(st.session_state.get("rqc_nama"))
                         batalkan_coa(c["certificate_no"], f"Pengiriman dibatalkan: {clean_str(alasan_h)}"
                                      + (f" (oleh {oleh_h})" if oleh_h else ""))
@@ -1109,7 +1111,7 @@ with st.container(border=True):
     with f_col5:
         st.write("")
         st.write("")
-        btn_muat = st.button("🔄 Muat Data", type="primary", use_container_width=True)
+        btn_muat = st.button("🔄 Muat Data", type="primary", width="stretch")
 
 if btn_muat or 'pengiriman_logs_cache' not in st.session_state or st.session_state.get('pengiriman_range') != (tgl_awal, tgl_akhir):
     with st.spinner("Mengambil data pengiriman Customer dari Supabase..."):
@@ -1212,7 +1214,7 @@ m3.metric("Grand Total Terkirim", f"{int(df_rekap_kirim['Total Terkirim (Pcs)'].
 st.dataframe(
     df_rekap_kirim,
     hide_index=True,
-    use_container_width=True,
+    width="stretch",
     column_config={
         'Rit': None,
         '_ts': None,
@@ -1292,7 +1294,7 @@ else:
     edited_pick = st.data_editor(
         df_manual_pick,
         hide_index=True,
-        use_container_width=True,
+        width="stretch",
         column_config={
             'id': None,
             'Pilih COA': st.column_config.CheckboxColumn("Pilih COA", default=False),
@@ -1340,7 +1342,7 @@ if rows_for_coa:
             df_src_audit = pd.DataFrame(rows_for_coa)[
                 ['Tanggal Muat', 'Jam Outbound', 'Sumber', 'Lokasi Asal', 'Lot Number', 'Pallet Utuh', 'Pecahan (Dus/Sak)', 'Total Pcs', 'Detail Sistem']
             ]
-            st.dataframe(df_src_audit, hide_index=True, use_container_width=True)
+            st.dataframe(df_src_audit, hide_index=True, width="stretch")
 
     lot_perkiraan_coa = df_coa.attrs.get('lot_perkiraan') or []
     if lot_perkiraan_coa:
@@ -1407,7 +1409,7 @@ if rows_for_coa:
                 if files_master:
                     st.dataframe(
                         pd.DataFrame([{"File Master": f["name"], "Ukuran (KB)": f["size_kb"], "Diperbarui": f["versi"][:19].replace("T", " ")} for f in files_master]),
-                        hide_index=True, use_container_width=True,
+                        hide_index=True, width="stretch",
                     )
                 up_files = st.file_uploader(
                     "Unggah / ganti file master COA (.xlsx). Nama file sama = menggantikan versi lama.",
@@ -1426,6 +1428,7 @@ if rows_for_coa:
                             unggah_master_coa(nm_simpan, data_up)
                             st.success(f"✅ `{nm_simpan}` tersimpan — {n_ok} sheet COA siap pakai (dari {len(lst_cek)} sheet aktif).")
                         except Exception as e_up:
+                            _err.catat("laporan_pengiriman.py · gagal mengunggah", e_up)
                             st.error(f"❌ Gagal mengunggah `{uf.name}`: {e_up}")
                 if files_master:
                     c_del1, c_del2 = st.columns([3, 1])
@@ -1434,12 +1437,13 @@ if rows_for_coa:
                     with c_del2:
                         st.write("")
                         st.write("")
-                        if st.button("🗑️ Hapus", key="btn_hapus_master_coa", disabled=(f_hapus == "-"), use_container_width=True):
+                        if st.button("🗑️ Hapus", key="btn_hapus_master_coa", disabled=(f_hapus == "-"), width="stretch"):
                             try:
                                 hapus_master_coa(f_hapus)
                                 st.success(f"`{f_hapus}` dihapus.")
                                 st.rerun()
                             except Exception as e_del:
+                                _err.catat("laporan_pengiriman.py · gagal menghapus", e_del)
                                 st.error(f"Gagal menghapus: {e_del}")
         elif err_storage:
             st.error(f"Tidak bisa membaca file master COA. Lapor Admin QC. Detail: {err_storage}")
@@ -1491,6 +1495,7 @@ if rows_for_coa:
                     indeks = [{**x, "file": file_pilih["name"], "versi": file_pilih["versi"]}
                               for x in indeks_sheet_master(file_pilih["name"], file_pilih["versi"])]
                 except Exception as e_idx:
+                    _err.catat("laporan_pengiriman.py · utama", e_idx)
                     indeks = []
                     st.error(f"File `{file_pilih_nm}` tidak bisa dibaca: {e_idx}")
             indeks_ok = [x for x in indeks if x["didukung"]]
@@ -1742,7 +1747,7 @@ if rows_for_coa:
                                     df_tabel_edit = st.data_editor(
                                         df_tabel_awal,
                                         hide_index=True,
-                                        use_container_width=True,
+                                        width="stretch",
                                         num_rows="fixed",
                                         disabled=["Shift"],
                                         column_config={
@@ -1804,7 +1809,7 @@ if rows_for_coa:
                         st.caption("Isian di atas baru diproses saat tombol ditekan, jadi mengetik tidak membuat halaman memuat ulang.")
                         btn_kirim = st.form_submit_button(
                             f"🧾 Buat {n_coa} COA Resmi (PDF, {n_lembar} lembar)" if n_coa > 1 else "🧾 Buat COA Resmi (PDF)",
-                            type="primary", use_container_width=True,
+                            type="primary", width="stretch",
                         )
 
                     # Susun lembar: tiap lembar = 1 atau 2 tanggal produksi
@@ -1984,6 +1989,7 @@ if rows_for_coa:
                                         "catatan": [x for x in lap_coa if "berisi rumus" not in x and "disalin utuh" not in x],
                                     })
                                 except Exception as e_coa:
+                                    _err.catat("laporan_pengiriman.py · gagal membuat COA lembar", e_coa)
                                     st.error(f"❌ Gagal membuat COA lembar {lb['hal']}: {e_coa}")
                                     for nomor in nomor_baru:
                                         try:
@@ -2004,6 +2010,7 @@ if rows_for_coa:
                                 try:
                                     simpan_peta_sheet(pn_coa, cust_coa, sheet_pilih["file"], sheet_pilih["sheet"])
                                 except Exception as e_map:
+                                    _err.catat("laporan_pengiriman.py · utama", e_map)
                                     st.warning(f"COA jadi, tetapi pemetaan sheet gagal disimpan (cek tabel `{TBL_COA_SHEET_MAP}`): {e_map}")
 
                     hasil_list = st.session_state.get(key_hasil)
@@ -2022,7 +2029,7 @@ if rows_for_coa:
                             st.download_button(
                                 f"⬇️ Unduh COA {h['label']} (PDF, {len(h['bytes']) // 1024} KB){tambahan}", data=h["bytes"], file_name=h["nama"],
                                 mime="application/pdf",
-                                use_container_width=True, key=f"dl_{key_hasil}_{i_h}",
+                                width="stretch", key=f"dl_{key_hasil}_{i_h}",
                             )
                         if len(hasil_list) > 1:
                             buf_zip = io.BytesIO()
@@ -2032,5 +2039,5 @@ if rows_for_coa:
                             st.download_button(
                                 f"📦 Unduh Semua {len(hasil_list)} COA PDF (.zip)", data=buf_zip.getvalue(),
                                 file_name=f"COA_{re.sub(r'[^A-Za-z0-9_-]+', '_', clean_str(cust_cetak)).strip('_') or 'pengiriman'}_{tgl_kirim_val.strftime('%Y%m%d')}.zip",
-                                mime="application/zip", use_container_width=True, key=f"dlzip_{key_hasil}",
+                                mime="application/zip", width="stretch", key=f"dlzip_{key_hasil}",
                             )
