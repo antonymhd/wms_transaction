@@ -9,7 +9,7 @@ import aturan_kemasan as _ak
 
 from .config import BARIS_RAK_UTAMA
 from .db_store import (
-    _sync_kolom_to_supabase,
+    simpan_perubahan_kolom,
     get_all_racking_data,
     get_qc_approval_map,
     get_status_qc_lot,
@@ -1131,8 +1131,10 @@ def auto_substitusi_fifo_skip(
                 kolom_map[k_c] = rebuilt
 
     if persist_changes:
-        for k_upd in sorted(kolom_berubah):
-            _sync_kolom_to_supabase(k_upd, kolom_map[k_upd])
+        simpan_perubahan_kolom([
+            (k_upd, [d for d in semua_data if clean_str(d.get("Kolom")).upper() == k_upd], kolom_map[k_upd])
+            for k_upd in sorted(kolom_berubah)
+        ])
         if kolom_berubah:
             get_all_racking_data.clear()
 
