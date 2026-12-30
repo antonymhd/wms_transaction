@@ -6,7 +6,7 @@ import aturan_kemasan as _ak
 from .db_store import (
     _fetch_kolom_rows,
     _resolve_kolom_id,
-    _sync_kolom_to_supabase,
+    simpan_perubahan_kolom,
     get_all_racking_data,
     get_qc_approval_map,
     get_status_qc_lot,
@@ -244,8 +244,7 @@ def proses_inbound_multi_transaction(
 
         data_per_kolom[k_pilih] = rak_lain + gabungan_rak
 
-    for kol in kolom_list:
-        _sync_kolom_to_supabase(kol, data_per_kolom[kol])
+    simpan_perubahan_kolom([(kol, backup_kolom[kol], data_per_kolom[kol]) for kol in kolom_list])
 
     return backup_kolom
 
@@ -355,8 +354,7 @@ def proses_inbound_batch_transaction(transaction, doc_refs_dict, batch_items: li
 
             data_per_kolom[k_pilih] = rak_lain + gabungan_rak
 
-    for kol in kolom_list:
-        _sync_kolom_to_supabase(kol, data_per_kolom[kol])
+    simpan_perubahan_kolom([(kol, backup_kolom[kol], data_per_kolom[kol]) for kol in kolom_list])
 
     return backup_kolom
 
@@ -483,7 +481,7 @@ def proses_pengambilan_stok(
 
     updated_rak_ini = update_bayangan_baris(updated_rak_ini, kol, b_int)
 
-    _sync_kolom_to_supabase(kol, rak_lain + updated_rak_ini)
+    simpan_perubahan_kolom([(kol, data_lama_sebelum_update, rak_lain + updated_rak_ini)])
     return data_lama_sebelum_update
 
 
@@ -652,8 +650,10 @@ def proses_turun_ke_staging(
 
     gabungan_s1 = update_bayangan_baris(staging_s1 + pallets_ke_staging, "S", 1)
 
-    _sync_kolom_to_supabase(kol, rak_lain + updated_rak_asal)
-    _sync_kolom_to_supabase("S", staging_lain + gabungan_s1)
+    simpan_perubahan_kolom([
+        ("S", backup_staging, staging_lain + gabungan_s1),
+        (kol, backup_asal, rak_lain + updated_rak_asal),
+    ])
 
     return {kol: backup_asal, "S": backup_staging}
 
@@ -894,10 +894,10 @@ def proses_turun_plotting_ke_staging_multi(
 
     gabungan_s1 = update_bayangan_baris(staging_s1 + pallets_ke_staging, "S", 1)
 
-    for k_id in kolom_asal_list:
-        _sync_kolom_to_supabase(k_id, work_asal[k_id])
-
-    _sync_kolom_to_supabase("S", staging_lain + gabungan_s1)
+    simpan_perubahan_kolom(
+        [("S", backup_dict["S"], staging_lain + gabungan_s1)]
+        + [(k_id, backup_dict[k_id], work_asal[k_id]) for k_id in kolom_asal_list]
+    )
 
     if jadwal_id is not None and total_pcs_turun > 0:
         try:
@@ -1031,8 +1031,7 @@ def proses_plotting_jadwal_rak(
         rak_ini = update_bayangan_baris(rak_ini, k_id, b_num)
         work_data[k_id] = rak_lain + rak_ini
 
-    for kol in kolom_terlibat:
-        _sync_kolom_to_supabase(kol, work_data[kol])
+    simpan_perubahan_kolom([(kol, backup_dict[kol], work_data[kol]) for kol in kolom_terlibat])
 
     if kolom_terlibat:
         get_all_racking_data.clear()
@@ -1085,7 +1084,7 @@ def proses_batal_plotting_jadwal(
                 item["Target Penerima"] = ""
                 total_dilepas += 1
             updated_rows.append(item)
-        _sync_kolom_to_supabase(kol, updated_rows)
+        simpan_perubahan_kolom([(kol, backup_dict[kol], updated_rows)])
 
     if kolom_terdampak:
         get_all_racking_data.clear()
