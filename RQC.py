@@ -1,3 +1,6 @@
+import baca_cepat as _cepat
+import catatan_error as _err
+import simpan_rak as _simpan
 import copy
 import hmac
 import json
@@ -649,37 +652,11 @@ def is_valid_item(d: dict) -> bool:
     return clean_str(d.get('Part Number')) != ""
 
 
-def save_kolom_to_supabase(kolom_id: str, records_list: list, expected_version: str = None):
-    kol = clean_str(kolom_id).upper()
-    if expected_version is not None:
-        current_ver = get_kolom_db_version(kol)
-        if current_ver and expected_version and current_ver != expected_version:
-            raise RuntimeError(
-                f"Konflik konkuren pada Kolom {kol}: data rak baru saja diubah oleh modul lain. "
-                f"Tap tombol Refresh terlebih dahulu sebelum menyimpan."
-            )
-
-    rows_map = {}
-    for item in records_list:
-        if not is_valid_item(item):
-            continue
-        db_row = app_dict_to_db_row(item, kol)
-        if db_row['baris'] > 0 and db_row['pallet_ke'] > 0:
-            rows_map[(db_row['baris'], db_row['pallet_ke'])] = db_row
-
-    payload = list(rows_map.values())
-    if not payload:
-        supabase.table(TBL_STOK_RAK).delete().eq("kolom", kol).execute()
-        st.session_state['kolom_versions'][kol] = ""
-        return
-
-    BATCH_SIZE = 500
-    for i in range(0, len(payload), BATCH_SIZE):
-        batch = payload[i : i + BATCH_SIZE]
-        supabase.table(TBL_STOK_RAK).upsert(batch, on_conflict="kolom,baris,pallet_ke").execute()
-
-    converted = [db_row_to_app_dict(r) for r in payload]
-    st.session_state['kolom_versions'][kol] = _extract_max_updated_at(converted)
+def simpan_perubahan_rak(kol: str, sebelum: list, sesudah: list):
+    """Tulis hanya lorong yang berubah; ditolak bila lorong itu sudah diubah orang lain sejak dibaca."""
+    db = lambda recs: _simpan.ringkas([app_dict_to_db_row(d, kol) for d in recs or [] if is_valid_item(d)])
+    _simpan.simpan(supabase, TBL_STOK_RAK, [(kol, db(sebelum), db(sesudah))],
+                   bersih=lambda x: app_dict_to_db_row(db_row_to_app_dict(x), clean_str(x.get('kolom'))))
 
 
 def update_jadwal_pengiriman_fields(j_id: int, fields_dict: dict):
@@ -700,27 +677,14 @@ def update_jadwal_pengiriman_fields(j_id: int, fields_dict: dict):
 
 @st.cache_data(ttl=120)  # stok rak dimuat ulang tiap 2 menit / tombol Refresh (memuat ribuan baris itu lambat)
 def load_all_rak_ag() -> pd.DataFrame:
-    semua = []
-    step = 1000
-    offset = 0
     try:
-        while True:
-            res = (
-                supabase.table(TBL_STOK_RAK)
-                .select("*")
-                .in_("kolom", KOLOM_RACKING_AG)
-                .range(offset, offset + step - 1)
-                .execute()
-            )
-            rows = res.data or []
-            semua.extend(db_row_to_app_dict(r) for r in rows)
-            if len(rows) < step:
-                break
-            offset += step
+        semua = [db_row_to_app_dict(r) for r in _cepat.muat_rak(supabase, TBL_STOK_RAK, tuple(KOLOM_RACKING_AG))]
     except APIError as e:
+        _err.catat("RQC.py · load_all_rak_ag", e)
         st.error(f"❌ Gagal membaca `{TBL_STOK_RAK}`: {e.message}")
         st.stop()
     except Exception as e:
+        _err.catat("RQC.py · load_all_rak_ag", e)
         st.error(f"❌ Kesalahan koneksi Supabase: {e}")
         st.stop()
 
@@ -814,6 +778,7 @@ def load_jadwal_aktif() -> pd.DataFrame:
             )
         return df_j
     except Exception as e:
+        _err.catat("RQC.py · load_jadwal_aktif", e)
         st.error(f"❌ Gagal membaca `{TBL_JADWAL_PENGIRIMAN}`: {e}")
         return pd.DataFrame()
 
@@ -946,7 +911,7 @@ def sahkan_lisan_rqc(row: dict, pic_stamp: str):
 def tampilkan_tautan_cetak_coa(key_suffix: str = ""):
     """Tombol ke menu Laporan & COA (hanya aktif bila RQC dibuka lewat Aplikasi QC / qc_app.py)."""
     if st.session_state.get("_qc_app_shell") and hasattr(st, "page_link"):
-        st.page_link("laporan_pengiriman.py", label="📄 Cetak COA (Laporan & COA)", use_container_width=True)
+        st.page_link("laporan_pengiriman.py", label="📄 Cetak COA (Laporan & COA)", width="stretch")
 
 
 # Aturan sisi ambil (selaras wms_core): lorong 1 item -> DEPAN (FIFO); lorong campur -> sisi penghalang tersedikit
@@ -1388,7 +1353,7 @@ def render_catatan_qc(customer_rows: list):
             if isi:
                 c1, c2 = st.columns([3.2, 1])
                 c1.markdown(f"**{tp}**: {isi}")
-                if c2.button("Hapus", key=f"btn_hapus_catqc_{j_id}", use_container_width=True):
+                if c2.button("Hapus", key=f"btn_hapus_catqc_{j_id}", width="stretch"):
                     simpan_catatan_qc([j_id], "")
                     st.rerun()
         nama = {j_id: tp for j_id, tp, _ in ada}
@@ -1397,7 +1362,7 @@ def render_catatan_qc(customer_rows: list):
         opsi = ([_plot.CATATAN_BOTOL] if _ak.is_luar_rak(pn) else []) + _plot.PILIHAN_CATATAN_QC
         cepat = mobile_pills_multi("Pilih", opsi, default=[], key=f"catqc_cepat_{kf}") or []
         lain = st.text_input("Catatan lain", key=f"catqc_teks_{kf}", max_chars=80)
-        if st.button("Simpan Catatan", type="primary", use_container_width=True, key=f"btn_simpan_catqc_{kf}"):
+        if st.button("Simpan Catatan", type="primary", width="stretch", key=f"btn_simpan_catqc_{kf}"):
             teks = ", ".join(list(cepat) + ([clean_str(lain)] if clean_str(lain) else []))
             if not teks or not pilih:
                 st.error("Pilih customer dan isi catatannya dulu.")
@@ -1427,7 +1392,7 @@ def render_tambah_luar_rak(customer_rows: list, pic: str):
         q_p = c3.number_input("Palet", min_value=0, value=0, step=1, key=f"tl_plt_{kf}", disabled=upp <= 0)
         q_d = c4.number_input(sat.title(), min_value=0, value=0, step=1, key=f"tl_dus_{kf}")
         lot = c5.text_input("No. Lot (boleh kosong)", key=f"tl_lot_{kf}")
-        if st.button("Tambah & Approve", type="primary", use_container_width=True, key=f"btn_tambah_luar_{kf}"):
+        if st.button("Tambah & Approve", type="primary", width="stretch", key=f"btn_tambah_luar_{kf}"):
             lot_c = re.sub(r"[\s\[\]|]+", "", clean_str(lot)).upper()
             ok, msg = tambah_luar_rak_qc(j_id, int(q_p) * upp + int(q_d), sat, area, lot_c or "-", pic)
             (st.toast if ok else st.error)(msg)
@@ -1574,7 +1539,7 @@ def render_approval_luar_rak(customer_rows: list, pic: str):
                     f"🚫 **{clean_str(c.get('Target Penerima'))}** · {e['area'] or 'Luar rak'}: **SKIP** — {e['qc']}"
                     if _plot.is_skip_luar(e) else f"✅ {lbl} — approved {e['qc']}"
                 )
-                if c2.button("↩️ Batal", key=f"btn_batal_luar_{kunci}", use_container_width=True,
+                if c2.button("↩️ Batal", key=f"btn_batal_luar_{kunci}", width="stretch",
                              help="Batalkan approval (hanya bila barang belum dimuat)."):
                     ok, msg = terapkan_approval_luar_rak(c.get("id"), e, e["qty"], pic, batal=True)
                     (st.toast if ok else st.error)(msg)
@@ -1586,8 +1551,8 @@ def render_approval_luar_rak(customer_rows: list, pic: str):
                 maks_q = _plot.batas_unit(_plot.baca_mode(c.get("Catatan")), int(e["qty"]))
                 q = c2.number_input("Approve", min_value=0, max_value=maks_q, value=int(e["qty"]), step=1,
                                     key=f"num_luar_{kunci}", label_visibility="collapsed")
-                klik_app = c3.button("Approve", key=f"btn_app_luar_{kunci}", type="primary", use_container_width=True)
-                klik_skip = c4.button("Skip", key=f"btn_skip_luar_{kunci}", use_container_width=True,
+                klik_app = c3.button("Approve", key=f"btn_app_luar_{kunci}", type="primary", width="stretch")
+                klik_skip = c4.button("Skip", key=f"btn_skip_luar_{kunci}", width="stretch",
                                       help="Barang luar rak ini tidak ikut dikirim.")
                 if klik_app or klik_skip:
                     ok, msg = terapkan_approval_luar_rak(c.get("id"), e, 0 if klik_skip else int(q), pic)
@@ -1718,7 +1683,7 @@ def render_plot_approved(df_jadwal: pd.DataFrame, df_rak: pd.DataFrame, daftar_t
             st.warning(f"⏳ **Belum selesai:** {belum}")
         elif blok:
             st.success("✅ Semua item sudah diputuskan QC. Gambar siap dikirim.")
-        if st.button("🖼️ Buat Gambar APPROVED", type="primary", use_container_width=True, key="btn_plot_approved"):
+        if st.button("🖼️ Buat Gambar APPROVED", type="primary", width="stretch", key="btn_plot_approved"):
             if not blok:
                 st.session_state.pop("plot_approved_png", None)
                 st.warning("Tidak ada jadwal aktif di tanggal ini.")
@@ -1731,9 +1696,9 @@ def render_plot_approved(df_jadwal: pd.DataFrame, df_rak: pd.DataFrame, daftar_t
                 ))
         hasil = st.session_state.get("plot_approved_png")
         if hasil and hasil[0] == jk:
-            st.image(hasil[1], use_container_width=True)
+            st.image(hasil[1], width="stretch")
             st.download_button("⬇️ Unduh Gambar (PNG)", data=hasil[1], file_name=f"Plot_Approved_QC_{jk}.png",
-                               mime="image/png", use_container_width=True, key="dl_plot_approved")
+                               mime="image/png", width="stretch", key="dl_plot_approved")
 
 def segarkan_baris_jadwal(customer_rows: list) -> list:
     """
@@ -1831,7 +1796,7 @@ def sinkronkan_approval_rak_untuk_lot(
 
 
 def pulihkan_snapshot_rak(rak_snap: dict):
-    """UNDO: format baru (label per baris) dipulihkan per id; format lama (seluruh kolom) tetap didukung."""
+    """UNDO: format baru (label per baris) dipulihkan per id; sampling dipulihkan per lorong."""
     for kol_u, dat_u in (rak_snap or {}).items():
         if kol_u == "__label__":
             per_label = {}
@@ -1841,7 +1806,7 @@ def pulihkan_snapshot_rak(rak_snap: dict):
                 for i in range(0, len(ids), 200):
                     supabase.table(TBL_STOK_RAK).update({"approval_qc": lbl}).in_("id", ids[i:i + 200]).execute()
         else:
-            save_kolom_to_supabase(kol_u, dat_u)
+            simpan_perubahan_rak(kol_u, dat_u["sesudah"], dat_u["sebelum"])
 
 
 def clear_cache_jadwal():
@@ -1878,8 +1843,8 @@ def kirim_telegram_rqc(pesan_html: str):
             data = {"chat_id": cid, "text": pesan_html, "parse_mode": "HTML"}
             if thread_id.isdigit():
                 data["message_thread_id"] = thread_id
-            urllib.request.urlopen(
-                f"https://api.telegram.org/bot{token}/sendMessage",
+            _cepat.di_belakang(
+                "kirim Telegram", urllib.request.urlopen, f"https://api.telegram.org/bot{token}/sendMessage",
                 data=urllib.parse.urlencode(data).encode(), timeout=8,
             )
     except Exception:
@@ -1943,7 +1908,6 @@ def terapkan_sampling_qc(jk: str, pn: str, nm_produk: str, crow: dict, lot: str,
     # --- 2) Rak: kurangi N dus/sak pada palet terpilih ---
     kol, bar, plt = slot["kol"], safe_int(slot["bar"]), safe_int(slot["plt"])
     recs = load_kolom_from_supabase(kol)
-    ver = st.session_state['kolom_versions'].get(kol)
     backup = copy.deepcopy(recs)
     target = None
     for d in recs:
@@ -1962,7 +1926,7 @@ def terapkan_sampling_qc(jk: str, pn: str, nm_produk: str, crow: dict, lot: str,
     if de > 0:
         bagian.append(f"Eceran: {de} pcs")
     target['Keterangan'] = " | ".join(bagian)
-    save_kolom_to_supabase(kol, recs, expected_version=ver)
+    simpan_perubahan_rak(kol, backup, recs)
 
     # --- 3) Jadwal: target rak -N, sampel jadi barang luar rak wajib muat ---
     sisa_tgt = tgt_u - n_unit
@@ -1996,7 +1960,9 @@ def terapkan_sampling_qc(jk: str, pn: str, nm_produk: str, crow: dict, lot: str,
         f"PIC: {pic_stamp}" + (f"\nBPPB: {clean_str(no_bppb)}" if clean_str(no_bppb) else "")
     )
     ikutkan_sampel_ke_lot([crow], pic_stamp)
-    return {kol: backup}, [copy.deepcopy(crow)]
+    # UNDO hanya memulihkan lorong ini (dulu: seluruh kolom, sehingga input operator lain ikut terhapus)
+    lorong = lambda data: [d for d in data if safe_int(d.get('Baris')) == bar]
+    return {kol: {"sebelum": lorong(backup), "sesudah": lorong(load_kolom_from_supabase(kol))}}, [copy.deepcopy(crow)]
 
 
 def terapkan_aksi_venn_lot(
@@ -2372,7 +2338,7 @@ if not st.session_state.get('rqc_authenticated', False):
         btn_rqc_login = st.form_submit_button(
             "🔓 Masuk",
             type="primary",
-            use_container_width=True
+            width="stretch"
         )
 
     if btn_rqc_login:
@@ -2423,11 +2389,11 @@ if active_role_key == "admin_qc" and st.session_state.get("_lat_prev"):
 
 top_b1, top_b2 = st.columns(2)
 with top_b1:
-    if st.button("🔄 Refresh Data", use_container_width=True, key="top_refresh_btn"):
+    if st.button("🔄 Refresh Data", width="stretch", key="top_refresh_btn"):
         clear_rqc_caches()
         st.rerun()
 with top_b2:
-    if st.button("🚪 Ganti PIC", use_container_width=True, key="top_logout_btn"):
+    if st.button("🚪 Ganti PIC", width="stretch", key="top_logout_btn"):
         for k_rst, v_rst in DEFAULT_SESSION_STATE.items():
             st.session_state[k_rst] = copy.deepcopy(v_rst)
         st.rerun()
@@ -2442,13 +2408,18 @@ if st.session_state['action_status'] == 'DONE':
         st.success(f"✅ {st.session_state['action_msg']}")
         u_c1, u_c2 = st.columns(2)
         with u_c1:
-            if has_undo_data and st.button("🔙 UNDO AKSI INI", type="primary", use_container_width=True, key="btn_rqc_undo"):
+            if has_undo_data and st.button("🔙 UNDO AKSI INI", type="primary", width="stretch", key="btn_rqc_undo"):
                 with st.spinner("Memulihkan data..."):
                     rak_snap = copy.deepcopy(st.session_state.get('undo_rak_dict') or {})
                     jadwal_snap = copy.deepcopy(st.session_state.get('undo_jadwal_rows') or [])
                     pesan_batal = st.session_state['action_msg'].replace('**', '').replace('`', '').replace('  \n', ' | ')
 
-                    pulihkan_snapshot_rak(rak_snap)
+                    try:
+                        pulihkan_snapshot_rak(rak_snap)
+                    except Exception as e_u:
+                        _err.catat("RQC.py · UNDO", e_u)
+                        st.error(f"❌ UNDO tidak dijalankan: {e_u}")
+                        st.stop()
 
                     for j_prev in jadwal_snap:
                         j_id_u = j_prev.get("id")
@@ -2477,7 +2448,7 @@ if st.session_state['action_status'] == 'DONE':
                     st.session_state['action_status'] = 'UNDONE'
                     st.rerun()
         with u_c2:
-            if st.button("Tutup", use_container_width=True, key="btn_rqc_close_toast"):
+            if st.button("Tutup", width="stretch", key="btn_rqc_close_toast"):
                 st.session_state['undo_rak_dict'] = {}
                 st.session_state['undo_jadwal_rows'] = []
                 st.session_state['action_status'] = None
@@ -2486,7 +2457,7 @@ if st.session_state['action_status'] == 'DONE':
 elif st.session_state['action_status'] == 'UNDONE':
     with st.container(border=True):
         st.warning("⏪ Aksi terakhir berhasil dibatalkan.")
-        if st.button("Tutup", use_container_width=True, key="btn_rqc_close_undone"):
+        if st.button("Tutup", width="stretch", key="btn_rqc_close_undone"):
             st.session_state['action_status'] = None
             st.rerun()
 
@@ -2530,7 +2501,7 @@ if sisipan_menunggu:
                     f"🚚 dimuat {jam_sp} oleh {clean_str(r_sp.get('operator'))}"
                 )
             with c_sp_b:
-                if st.button("✅ Approve", key=f"btn_app_sp_{r_sp.get('id')}", use_container_width=True):
+                if st.button("✅ Approve", key=f"btn_app_sp_{r_sp.get('id')}", width="stretch"):
                     n_app = approve_sisipan_produksi([r_sp], pic_audit_stamp)
                     load_sisipan_menunggu_qc.clear()
                     st.toast(f"Lot {clean_str(r_sp.get('lot_number'))} di-approve (susulan).", icon="✅")
@@ -2539,7 +2510,7 @@ if sisipan_menunggu:
             if st.button(
                 f"✅ Approve Semua ({len(sisipan_menunggu)} lot)",
                 type="primary",
-                use_container_width=True,
+                width="stretch",
                 key="btn_app_sp_all",
             ):
                 n_app = approve_sisipan_produksi(sisipan_menunggu, pic_audit_stamp)
@@ -2566,7 +2537,7 @@ if lisan_menunggu:
             c_l1.markdown(
                 f"**{clean_str(r_l.get('target_penerima'))}** · {clean_str(r_l.get('jadwal_kirim'))}  \n{clean_str(r_l.get('nama_produk'))} · lot `{lot_l}`  \n"
                 f"QC: **{info_l.get('qc', '-')}** · {info_l.get('oleh', '')} · {info_l.get('waktu', '')}")
-            if c_l2.button("✅ Sahkan", key=f"btn_sah_lisan_{r_l.get('id')}", use_container_width=True):
+            if c_l2.button("✅ Sahkan", key=f"btn_sah_lisan_{r_l.get('id')}", width="stretch"):
                 sahkan_lisan_rqc(r_l, pic_audit_stamp)
                 st.toast("Disahkan, COA sudah bisa dibuat.", icon="✅")
                 st.rerun()
@@ -2783,7 +2754,7 @@ if st.session_state['rqc_slide'] == 1:
                 "🔍 Periksa & Release Lot",
                 key=f"btn_open_item_{idx_card}_{jk_card}_{pn_card}",
                 type="primary" if done_cust_i < tot_cust_i else "secondary",
-                use_container_width=True
+                width="stretch"
             ):
                 st.session_state['selected_jk'] = jk_card
                 st.session_state['selected_pn'] = pn_card
@@ -2797,7 +2768,7 @@ else:
     sel_jk = st.session_state.get('selected_jk', '')
     sel_pn = st.session_state.get('selected_pn', '')
 
-    if st.button("⬅️ Kembali ke Daftar Item", use_container_width=True, key="btn_back_s1"):
+    if st.button("⬅️ Kembali ke Daftar Item", width="stretch", key="btn_back_s1"):
         st.session_state['rqc_slide'] = 1
         st.rerun()
 
@@ -2907,7 +2878,7 @@ else:
                 st.success("✅ Semua lot rekomendasi sudah di-approve.")
             elif st.button(
                 f"✅ APPROVE SESUAI URUTAN AMBIL ({len(rek_belum)} LOT)",
-                type="primary", use_container_width=True, key=f"btn_app_rek_{sel_jk}_{sel_pn}",
+                type="primary", width="stretch", key=f"btn_app_rek_{sel_jk}_{sel_pn}",
             ):
                 with st.spinner("Meng-approve lot rekomendasi..."):
                     try:
@@ -2931,6 +2902,7 @@ else:
                         })
                         st.rerun()
                     except Exception as e_rek:
+                        _err.catat("RQC.py · gagal approve", e_rek)
                         st.error(f"❌ Gagal approve: {e_rek}")
 
     # ----------------------------------------------------------
@@ -2958,7 +2930,7 @@ else:
             if st.button(
                 f"✅ APPROVE SEMUA ({len(lots_belum_semua)} LOT)",
                 type="primary",
-                use_container_width=True,
+                width="stretch",
                 disabled=not yakin_semua,
                 key=f"btn_app_semua_{sel_jk}_{sel_pn}",
             ):
@@ -2992,6 +2964,7 @@ else:
                         })
                         st.rerun()
                     except Exception as e_all:
+                        _err.catat("RQC.py · gagal approve semua lot", e_all)
                         st.error(f"❌ Gagal approve semua lot: {e_all}")
 
     # ----------------------------------------------------------
@@ -3008,7 +2981,7 @@ else:
                 "Untuk 1 lot saja, pakai tombol 🔄 Reset di kartu lot-nya."
             )
             yakin_reset = st.checkbox("Ya, reset semua status lot item ini", key=f"chk_reset_semua_{sel_jk}_{sel_pn}")
-            if st.button("🔄 RESET SEMUA", use_container_width=True, disabled=not yakin_reset,
+            if st.button("🔄 RESET SEMUA", width="stretch", disabled=not yakin_reset,
                          key=f"btn_reset_semua_{sel_jk}_{sel_pn}"):
                 with st.spinner("Mereset semua status lot..."):
                     try:
@@ -3030,6 +3003,7 @@ else:
                         })
                         st.rerun()
                     except Exception as e_rs:
+                        _err.catat("RQC.py · gagal mereset", e_rs)
                         st.error(f"❌ Gagal mereset: {e_rs}")
 
     # ----------------------------------------------------------
@@ -3076,7 +3050,7 @@ else:
                     f"Sampel {n_s} {sat_item.lower()} lot {lot_s} sudah saya ambil dari rak {slot_s['kol']}-{slot_s['bar']}",
                     key=f"smp_yakin_{ks}",
                 )
-                if st.button("🧪 CATAT SAMPEL", type="primary", use_container_width=True,
+                if st.button("🧪 CATAT SAMPEL", type="primary", width="stretch",
                              disabled=not yakin_s or terkunci_s, key=f"btn_smp_{ks}"):
                     st.session_state["_smp_kunci"] = (tanda_s, datetime.now().timestamp())
                     with st.spinner("Mencatat sampel..."):
@@ -3099,6 +3073,7 @@ else:
                             })
                             st.rerun()
                         except Exception as e_s:
+                            _err.catat("RQC.py · gagal mencatat sampel", e_s)
                             st.session_state.pop("_smp_kunci", None)
                             st.error(f"❌ Gagal mencatat sampel: {e_s}")
 
@@ -3144,7 +3119,7 @@ else:
                     st.caption("Lot cadangan hanya dipakai operator bila lot utama kurang / tidak sesuai fisik, dan pemakaiannya tercatat.")
                     if st.button(
                         f"🛟 Approve Lot {kandidat_cadangan['Lot Number']} sebagai Cadangan",
-                        use_container_width=True,
+                        width="stretch",
                         key=f"btn_cadangan_{sel_jk}_{sel_pn}_{kandidat_cadangan['Lot Number']}",
                     ):
                         with st.spinner("Menyimpan lot cadangan..."):
@@ -3173,6 +3148,7 @@ else:
                                 })
                                 st.rerun()
                             except Exception as e_cad:
+                                _err.catat("RQC.py · gagal menyimpan lot cadangan", e_cad)
                                 st.error(f"❌ Gagal menyimpan lot cadangan: {e_cad}")
             tampilkan_tautan_cetak_coa("cadangan")
 
@@ -3252,7 +3228,7 @@ else:
                 if st.button(
                     label_quick,
                     type="primary",
-                    use_container_width=True,
+                    width="stretch",
                     key=f"btn_quick_app_{sel_jk}_{sel_pn}_{idx_lot}_{lt_name}"
                 ):
                     with st.spinner("Menyimpan approval QC..."):
@@ -3280,13 +3256,14 @@ else:
                             })
                             st.rerun()
                         except Exception as e:
+                            _err.catat("RQC.py · gagal menyimpan approval", e)
                             st.error(f"❌ Gagal menyimpan approval: {e}")
 
             tagged_custs_this_lot = list(dict.fromkeys(approved_by_custs + skipped_by_custs))
             if tagged_custs_this_lot:
                 if st.button(
                     f"🔄 Reset Lot {lt_name} (kembali netral)",
-                    use_container_width=True,
+                    width="stretch",
                     key=f"btn_reset_{sel_jk}_{sel_pn}_{idx_lot}_{lt_name}"
                 ):
                     with st.spinner("Mereset status Lot..."):
@@ -3314,6 +3291,7 @@ else:
                             })
                             st.rerun()
                         except Exception as e:
+                            _err.catat("RQC.py · gagal mereset status Lot", e)
                             st.error(f"❌ Gagal mereset status Lot: {e}")
 
             # --- DIAGRAM VENN: PILIH CUSTOMER SPESIFIK / SKIP (TANPA KEYBOARD) ---
@@ -3335,7 +3313,7 @@ else:
                     if st.button(
                         f"Simpan Approve Lot {lt_name}",
                         type="primary",
-                        use_container_width=True,
+                        width="stretch",
                         key=f"btn_app_{sel_jk}_{sel_pn}_{idx_lot}_{lt_name}"
                     ):
                         if not sel_cust_approve:
@@ -3366,6 +3344,7 @@ else:
                                     })
                                     st.rerun()
                                 except Exception as e:
+                                    _err.catat("RQC.py · gagal menyimpan approval", e)
                                     st.error(f"❌ Gagal menyimpan approval: {e}")
 
                 else:
@@ -3394,7 +3373,7 @@ else:
                     if st.button(
                         f"⏭️ Simpan Skip Lot {lt_name}",
                         type="secondary",
-                        use_container_width=True,
+                        width="stretch",
                         key=f"btn_skip_{sel_jk}_{sel_pn}_{idx_lot}_{lt_name}"
                     ):
                         if not sel_cust_skip:
@@ -3427,4 +3406,5 @@ else:
                                     })
                                     st.rerun()
                                 except Exception as e:
+                                    _err.catat("RQC.py · gagal menyimpan status skip", e)
                                     st.error(f"❌ Gagal menyimpan status skip: {e}")
