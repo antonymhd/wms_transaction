@@ -1,4 +1,6 @@
 # wms_core/utils.py
+import baca_cepat as _cepat
+import catatan_error as _err
 import html
 import math
 import re
@@ -673,19 +675,20 @@ def kirim_notif_telegram(pesan_html: str) -> bool:
 
         thread_id = str(tele_cfg.get("message_thread_id", "")).strip()
         url = f"https://api.telegram.org/bot{token}/sendMessage"
-        sukses_semua = True
+        def _kirim():
+            for cid in daftar_id:
+                payload = {"chat_id": cid, "text": pesan_html, "parse_mode": "HTML"}
+                if thread_id.isdigit():
+                    payload["message_thread_id"] = int(thread_id)
+                resp = requests.post(url, json=payload, timeout=8)
+                if not resp.ok:
+                    _err.tulis("RMS-ERROR", "kirim Telegram", f"HTTP {resp.status_code} {resp.text[:120]}")
 
-        for cid in daftar_id:
-            payload = {"chat_id": cid, "text": pesan_html, "parse_mode": "HTML"}
-            if thread_id.isdigit():
-                payload["message_thread_id"] = int(thread_id)
-            resp = requests.post(url, json=payload, timeout=8)
-            if not resp.ok:
-                sukses_semua = False
-                st.toast(f"⚠️ Telegram gagal ({resp.status_code}) [ID: {cid}]: {resp.text[:90]}", icon="⚠️")
-        return sukses_semua
+        _cepat.di_belakang("kirim Telegram", _kirim)  # operator tidak perlu menunggu Telegram
+        return True
     except Exception as e:
-        st.toast(f"⚠️ Gagal kirim Telegram: {e}", icon="⚠️")
+        _err.catat("wms_core/utils.py · kirim_notif_telegram", e)
+        st.toast("⚠️ Notifikasi Telegram gagal terkirim. Data transaksi tidak terpengaruh.", icon="⚠️")
         return False
 
 
