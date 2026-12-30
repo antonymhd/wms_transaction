@@ -4,6 +4,7 @@
 #     jadi administrator RMS memeriksa, mengunduh file master baru, lalu menggantinya di repo.
 #   - Disimpan di tabel wms_app_state, 1 baris per Part Number (state_key "master:<PN>").
 #   - Setelah master diganti, koreksi yang sudah sama dengan master otomatis dianggap selesai.
+import catatan_error as _err
 import re
 from datetime import datetime, timedelta, timezone
 
@@ -188,12 +189,14 @@ def render_cek_master(supabase, lokasi_rak: dict):
         teks_asli = open(FILE_MASTER, "rb").read().decode("utf-8")
         master = {m["pn"]: m for m in baca_master(teks)}
     except Exception as e:
+        _err.catat("cek_master.py · render_cek_master", e)
         st.error(f"❌ {FILE_MASTER} tidak terbaca: {e}")
         return
     try:
         if "_cm_catatan" not in st.session_state:
             st.session_state["_cm_catatan"] = _muat_catatan(supabase)
     except Exception as e:
+        _err.catat("cek_master.py · render_cek_master", e)
         st.error(f"❌ Data pemeriksaan belum bisa dimuat: {e}. Muat ulang halaman ini.")
         return
     catatan = st.session_state["_cm_catatan"]
@@ -240,7 +243,7 @@ def render_cek_master(supabase, lokasi_rak: dict):
     else:
         cc = st.column_config
         edit = st.data_editor(
-            df, key=f"cm_tabel_{kunci}", hide_index=True, use_container_width=True, num_rows="fixed",
+            df, key=f"cm_tabel_{kunci}", hide_index=True, width="stretch", num_rows="fixed",
             height=min(38 + 35 * len(df), 640), disabled=["Part number", "Susunan palet", "Perlu dilihat", "Lokasi rak"],
             column_config={
                 "Dicek": cc.CheckboxColumn("Dicek", width="small"), "Nama produk": cc.TextColumn(width="large", required=True),
@@ -273,11 +276,12 @@ def render_cek_master(supabase, lokasi_rak: dict):
         ket = f"💾 SIMPAN {n} PRODUK" if n else "💾 SIMPAN"
         if n and len(oleh) < 3:
             st.caption("Isi nama di **Diperiksa oleh** dulu.")
-        if st.button(ket, type="primary", use_container_width=True, disabled=not n or bool(salah) or len(oleh) < 3, key="cm_simpan"):
+        if st.button(ket, type="primary", width="stretch", disabled=not n or bool(salah) or len(oleh) < 3, key="cm_simpan"):
             jam = datetime.now(timezone(timedelta(hours=7))).strftime("%d/%m/%Y %H:%M")
             try:
                 _simpan_catatan(supabase, {pn: {**p, "oleh": oleh, "waktu": jam} for pn, p in simpan.items()})
             except Exception as e:
+                _err.catat("cek_master.py · render_cek_master", e)
                 st.error(f"❌ Belum tersimpan: {e}. Tekan simpan lagi.")
                 return
             _bersihkan_layar()
@@ -317,11 +321,12 @@ def _render_produk_baru(supabase, master: dict, catatan: dict, oleh: str):
         lengkap = pn and nama and palet and isi and not salah and len(oleh) >= 3
         if len(oleh) < 3:
             st.caption("Isi nama di **Diperiksa oleh** dulu.")
-        if st.button("AJUKAN PRODUK", use_container_width=True, disabled=not lengkap, key="cm_b_simpan"):
+        if st.button("AJUKAN PRODUK", width="stretch", disabled=not lengkap, key="cm_b_simpan"):
             jam = datetime.now(timezone(timedelta(hours=7))).strftime("%d/%m/%Y %H:%M")
             try:
                 _simpan_catatan(supabase, {pn: {"baru": True, "cek": True, "nama": nama, "palet": palet, "isi": isi, "catatan": "", "dasar": {}, "oleh": oleh, "waktu": jam}})
             except Exception as e:
+                _err.catat("cek_master.py · _render_produk_baru", e)
                 st.error(f"❌ Belum tersimpan: {e}. Tekan lagi.")
                 return
             _bersihkan_layar()
@@ -349,14 +354,14 @@ def _render_untuk_administrator(supabase, master: dict, catatan: dict, data: lis
               "Catatan": _s(catatan[pn].get("catatan")), "Oleh": f"{catatan[pn].get('oleh', '-')}, {catatan[pn].get('waktu', '-')}"} for pn in kor]
             + [{"Pakai": True, "Part number": pn, "Sekarang": "belum ada", "Koreksi": _teks_nilai(pn, _nilai(c)), "Catatan": _s(c.get("catatan")),
                 "Oleh": f"{c.get('oleh', '-')}, {c.get('waktu', '-')}"} for pn, c in baru.items()])
-        pilih = st.data_editor(df, key=f"cm_admin_{st.session_state.get('_cm_ke', 0)}", hide_index=True, use_container_width=True,
+        pilih = st.data_editor(df, key=f"cm_admin_{st.session_state.get('_cm_ke', 0)}", hide_index=True, width="stretch",
                                disabled=[c for c in df.columns if c != "Pakai"])
         pakai = [pn for pn, p in zip(pilih["Part number"], pilih["Pakai"]) if p]
         buang = [pn for pn in df["Part number"] if pn not in pakai]
         ambil = lambda daftar: [{"pn": pn, **_nilai(catatan[pn])} for pn in daftar if pn in pakai]
         st.download_button(f"⬇️ UNDUH MASTER BARU ({len(pakai)} perubahan)", terapkan_ke_csv(teks_asli, ambil(kor), ambil(baru)).encode("utf-8"),
-                           file_name=FILE_MASTER, mime="text/csv", type="primary", use_container_width=True, disabled=not pakai, key="cm_unduh")
-        if buang and st.button(f"Hapus {len(buang)} koreksi yang tidak dipakai", use_container_width=True, key="cm_buang"):
+                           file_name=FILE_MASTER, mime="text/csv", type="primary", width="stretch", disabled=not pakai, key="cm_unduh")
+        if buang and st.button(f"Hapus {len(buang)} koreksi yang tidak dipakai", width="stretch", key="cm_buang"):
             _hapus_catatan(supabase, buang)
             _bersihkan_layar()
             st.session_state["_cm_pesan"] = f"{len(buang)} koreksi dihapus. Produknya kembali menjadi belum dicek."
