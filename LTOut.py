@@ -1,4 +1,6 @@
 # LTOut.py
+import catatan_error as _err
+import simpan_rak as _simpan
 import streamlit as st
 import aturan_kemasan as _ak
 import pandas as pd
@@ -503,7 +505,13 @@ def proses_outbound_langsung_supabase(
             updated_baris.append(slot)
 
     final_baris_asal = reindex_baris_dan_bayangan(updated_baris, k_asal, b_asal)
-    save_kolom_sb(sb, k_asal, lain_asal + final_baris_asal, expected_ver=ver_asal)
+    # Hanya lorong ini yang ditulis; ditolak bila isinya sudah diubah orang lain sejak dibaca
+    def _db(records):
+        return _simpan.ringkas([app_to_db_row(d, k_asal) for d in records if core.clean_str(d.get("Part Number"))])
+    _simpan.simpan(
+        sb, TBL_STOK_RAK, [(core.clean_str(k_asal).upper(), _db(fresh_asal), _db(lain_asal + final_baris_asal))],
+        bersih=lambda r: app_to_db_row(db_row_to_app(r), r.get("kolom")),
+    )
 
     return {
         k_asal: copy.deepcopy(fresh_asal),
@@ -628,6 +636,7 @@ def render_sisipan_luar_rak_ltout():
                     st.toast("Sisipan dibatalkan.", icon="↩️")
                     st.rerun()
                 except Exception as e_bt:
+                    _err.catat("LTOut.py · render_sisipan_luar_rak_ltout", e_bt)
                     st.error(f"❌ Gagal membatalkan: {e_bt}")
 
     hari_ini = datetime.now(ZONA_WIB_LTOUT).date()
@@ -694,7 +703,7 @@ def render_sisipan_luar_rak_ltout():
     if baru_dikirim:
         st.warning("⏳ Sisipan yang sama baru saja dicatat. Cek pesan di atas agar tidak tercatat DOBEL.")
 
-    if st.button("✅ CATAT SISIPAN DARI LUAR RAK", type="primary", use_container_width=True,
+    if st.button("✅ CATAT SISIPAN DARI LUAR RAK", type="primary", width="stretch",
                  disabled=bool(err) or baru_dikirim, key="btn_catat_sisipan_ltout") and not err and not baru_dikirim:
         st.session_state["_sisip_lt_kunci"] = {"sig": sig, "waktu": time.time()}
         with st.spinner("Mencatat sisipan dari luar rak..."):
@@ -725,6 +734,7 @@ def render_sisipan_luar_rak_ltout():
                         st.session_state.pop(f"sisip_lt_{i_l}{suf}", None)
                 st.rerun()
             except Exception as e_sp:
+                _err.catat("LTOut.py · render_sisipan_luar_rak_ltout", e_sp)
                 st.session_state["_sisip_lt_kunci"] = None
                 st.error(f"❌ Gagal mencatat sisipan: {e_sp}")
 
@@ -763,19 +773,19 @@ if st.session_state.slide == 0:
         cols = st.columns(2)
         with cols[0]:
             op1 = OPERATOR_OUTBOUND[i]
-            if st.button(f"👤 {op1}", key=f"op_{PREFIX_APP}_{op1}", use_container_width=True):
+            if st.button(f"👤 {op1}", key=f"op_{PREFIX_APP}_{op1}", width="stretch"):
                 masuk_operator_tanpa_pin(op1)
         if i + 1 < len(OPERATOR_OUTBOUND):
             with cols[1]:
                 op2 = OPERATOR_OUTBOUND[i + 1]
-                if st.button(f"👤 {op2}", key=f"op_{PREFIX_APP}_{op2}", use_container_width=True):
+                if st.button(f"👤 {op2}", key=f"op_{PREFIX_APP}_{op2}", width="stretch"):
                     masuk_operator_tanpa_pin(op2)
     st.markdown('</div>', unsafe_allow_html=True)
 
     st.write("")
     with st.expander("➕ Operator Pengganti / Lainnya"):
         op_manual = st.text_input("Ketik Nama Operator", placeholder="Masukkan nama...")
-        if st.button("MASUK DENGAN NAMA INI", type="primary", use_container_width=True):
+        if st.button("MASUK DENGAN NAMA INI", type="primary", width="stretch"):
             if op_manual.strip():
                 masuk_operator_tanpa_pin(op_manual.strip().title())
             else:
@@ -830,7 +840,7 @@ if st.session_state.slide == 1:
             )
             c_dr1, c_dr2 = st.columns([2.5, 1.2])
             with c_dr1:
-                if st.button("▶️ LANJUTKAN BONGKARAN", type="primary", use_container_width=True, key="btn_resume_bongkaran_ltout"):
+                if st.button("▶️ LANJUTKAN BONGKARAN", type="primary", width="stretch", key="btn_resume_bongkaran_ltout"):
                     st.session_state.mode_transaksi = "BONGKARAN"
                     st.session_state.in_jenis_inbound = "BONGKARAN"
                     st.session_state.in_cart = draft_inb.get("in_cart") or []
@@ -848,13 +858,13 @@ if st.session_state.slide == 1:
                     pindah_slide(int(draft_inb.get("last_slide") or 6))
                     st.rerun()
             with c_dr2:
-                if st.button("🗑️ Hapus", use_container_width=True, key="btn_del_draft_bongkaran_ltout"):
+                if st.button("🗑️ Hapus", width="stretch", key="btn_del_draft_bongkaran_ltout"):
                     hapus_draft_inbound(PREFIX_APP, st.session_state.operator)
                     st.session_state.inbound_draft = None
                     st.session_state.pop("_last_draft_sig", None)
                     st.rerun()
 
-    if st.button("📥 INBOUND BONGKARAN (PLANT LAIN)", use_container_width=True, key="btn_start_bongkaran_ltout"):
+    if st.button("📥 INBOUND BONGKARAN (PLANT LAIN)", width="stretch", key="btn_start_bongkaran_ltout"):
         st.session_state.mode_transaksi = "BONGKARAN"
         st.session_state.in_jenis_inbound = "BONGKARAN"
         st.session_state.in_cart = []
@@ -868,7 +878,7 @@ if st.session_state.slide == 1:
         pindah_slide(2)
         st.rerun()
 
-    if st.button("🏭 SISIPKAN DARI LUAR RAK (LANGSUNG DARI PRODUKSI)", use_container_width=True, key="btn_start_sisipan_ltout"):
+    if st.button("🏭 SISIPKAN DARI LUAR RAK (LANGSUNG DARI PRODUKSI)", width="stretch", key="btn_start_sisipan_ltout"):
         st.session_state.mode_transaksi = "SISIPAN"
         pindah_slide(2)
         st.rerun()
@@ -916,12 +926,12 @@ if st.session_state.slide == 1:
                             f"🚫 KOLOM {kol} (Tidak Tersedia)",
                             key=f"kol_btn_{kol}",
                             disabled=True,
-                            use_container_width=True
+                            width="stretch"
                         )
                     else:
                         ikon = "📦" if ada_isi else "⚪"
                         ket_isi = f"Rak {kol}-{int(baris_input)}" if ada_isi else "Kosong"
-                        if st.button(f"{ikon} KOLOM {kol} ({ket_isi})", key=f"kol_btn_{kol}", use_container_width=True):
+                        if st.button(f"{ikon} KOLOM {kol} ({ket_isi})", key=f"kol_btn_{kol}", width="stretch"):
                             st.session_state.pilih_baris = int(baris_input)
                             st.session_state.pilih_kolom = kol
                             pindah_slide(2)
@@ -1061,7 +1071,7 @@ elif st.session_state.slide == 2:
                 f"🏷️ Lot: {item_rak['Lot Number']}{campur_badge}  |  Stok: {item_rak['Pallet']} Pallet{teks_pec}{teks_ec}\n"
                 f"{ikon_tgl} {info_tgl['label']}{campur_txt}{catatan_txt}"
             )
-            if st.button(btn_label, key=f"sel_prod_lot_{idx}", use_container_width=True):
+            if st.button(btn_label, key=f"sel_prod_lot_{idx}", width="stretch"):
                 st.session_state.item = item_rak['Nama Produk']
                 st.session_state.pilih_part = item_rak['Part Number']
                 st.session_state.pilih_lot = item_rak['Lot Number']
@@ -1244,10 +1254,7 @@ elif st.session_state.slide == 3:
         st.warning("⚠️ Masukkan minimal 1 Pallet atau Pecahan yang dikeluarkan.")
 
     # Lot yang sedang HOLD (komplain / instruksi QC) hanya boleh keluar ke QC
-    try:
-        hold_rows_lt = _hold.muat_hold_aktif(get_sb_client())
-    except Exception:
-        hold_rows_lt = []
+    hold_rows_lt = _hold.muat_hold_aktif(get_sb_client())
     lot_ini_dihold = _hold.lot_dihold(part_pilih, lot_pilih, _hold.kunci_hold(hold_rows_lt))
     if lot_ini_dihold:
         st.error("🛑 Lot ini sedang **HOLD** — tidak boleh dikirim ke customer. Hanya bisa dikeluarkan ke QC untuk treatment.")
@@ -1283,7 +1290,7 @@ elif st.session_state.slide == 3:
         st.warning("⚠️ Hold: isi nama QC penerima" + (" dan keterangan hold." if hold_alasan_lt == "Lainnya" else "."))
 
     if selisih_pcs_total > 0 and pcs_turun_input <= total_pcs_init and not hold_belum_lengkap:
-        if st.button("📤 KONFIRMASI BARANG KELUAR", type="primary", use_container_width=True):
+        if st.button("📤 KONFIRMASI BARANG KELUAR", type="primary", width="stretch"):
             with st.spinner("Menyimpan transaksi outbound ke Supabase..."):
                 try:
                     qty_unit_keluar = (turun_pallet_eq * pecahan_per_pallet) + turun_dus_eq
@@ -1376,7 +1383,7 @@ elif st.session_state.slide == 3:
                     )
                     core.simpan_undo_firestore(
                         PREFIX_APP, st.session_state.operator, backup_dict, msg_sukses, mode_label="OUTBOUND",
-                        lorong_undo=core.siapkan_undo_dari_backup(backup_dict), log_sejak=log_sejak_undo,
+                        lorong_undo=core.siapkan_undo_lorong(backup_dict, [(k_pilih, b_pilih)]), log_sejak=log_sejak_undo,
                     )
 
                     st.toast(
@@ -1393,6 +1400,8 @@ elif st.session_state.slide == 3:
                     st.rerun()
 
                 except ValueError as err:
+                    _err.catat("LTOut.py · utama", err)
                     st.error(f"❌ Transaksi Dibatalkan: {err}")
                 except Exception as err:
+                    _err.catat("LTOut.py · utama", err)
                     st.error(f"❌ Kesalahan Sistem: {err}")
