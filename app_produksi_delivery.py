@@ -14,6 +14,7 @@ Opsional (bila nanti diisi di Secrets, fitur ini aktif otomatis):
     url = "..."
     key = "..."
 """
+import catatan_error as _err
 import os
 import hmac
 import re
@@ -154,6 +155,7 @@ def simpan_alias_csd(pasangan: dict, contoh: dict):
         ).execute()
         load_alias_csd.clear()
     except Exception as e:
+        _err.catat("app_produksi_delivery.py · simpan_alias_csd", e)
         st.error(f"⚠️ Kamus belum tersimpan: {e}")
 
 # ----------------------------------------------------------
@@ -228,6 +230,7 @@ def render_produksi_vs_delivery():
             st.caption(f"Log WMS {mulai:%d-%m %H:%M} s/d {selesai:%d-%m %H:%M} WIB: "
                        f"{sum(1 for b in baris if b['Sumber'] == 'Delivery')} transaksi pengiriman.")
         except Exception as e:
+            _err.catat("app_produksi_delivery.py · render_produksi_vs_delivery", e)
             st.error(f"❌ Gagal membaca log WMS: {e}")
 
     if not baris:
@@ -259,7 +262,7 @@ def render_produksi_vs_delivery():
             "_kunci": None, "_kat": None, "_pn_pasti": None,
         },
         disabled=["Sumber", "Keterangan", "Teks", "Pcs", "Status"],
-        hide_index=True, use_container_width=True,
+        hide_index=True, width="stretch",
         key=f"pvd_ed_{abs(hash(t_prod + '|' + t_del + '|' + sumber + str(kolom_qty))) % 10**8}",
     )
 
@@ -332,7 +335,7 @@ def render_produksi_vs_delivery():
             yaxis=dict(autorange="reversed"),
             plot_bgcolor="white",
         )
-        st.plotly_chart(fig_kat, use_container_width=True, config={"displayModeBar": False})
+        st.plotly_chart(fig_kat, width="stretch", config={"displayModeBar": False})
     except Exception:
         try:
             st.bar_chart(df_kat, horizontal=True, stack=False, color=["#4fc1c6", "#e0b800"])
@@ -345,7 +348,7 @@ def render_produksi_vs_delivery():
         "Delivery (pcs)": r["deliv"], "Delivery": r["deliv_teks"],
         "Selisih (pcs)": r["selisih"], "Selisih": r["selisih_teks"],
     } for r in hasil])
-    st.dataframe(df_hasil, hide_index=True, use_container_width=True,
+    st.dataframe(df_hasil, hide_index=True, width="stretch",
                  column_config={c: st.column_config.NumberColumn(format="%d") for c in ["Produksi (pcs)", "Delivery (pcs)", "Selisih (pcs)"]})
     st.download_button(
         "⬇️ Unduh hasil (CSV)", df_hasil.to_csv(index=False, sep=";").encode("utf-8-sig"),
