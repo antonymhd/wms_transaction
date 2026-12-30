@@ -1,3 +1,4 @@
+import catatan_error as _err
 import time
 # wms_core/ui.py
 import hmac
@@ -12,7 +13,6 @@ import aturan_kemasan as _ak
 from .algorithms import hitung_kandidat_rak_inbound
 from .config import BARIS_RAK_UTAMA, NAMA_DATABASE, PART_KHUSUS_TOP_TIER, db
 from .db_store import (
-    _sync_kolom_to_supabase,
     cari_inbound_serupa,
     get_log_ambil_wip_shift,
     grup_produksi_shift,
@@ -269,7 +269,7 @@ def render_header_dan_undo(app_title, accent_color, prefix_app, mode_badge="", r
         )
     with col_sync:
         st.markdown('<div class="btn-header-action">', unsafe_allow_html=True)
-        if st.button("🔄 Sinkronkan\nStok", use_container_width=True, help="Muat ulang data rak, status QC & jadwal terbaru"):
+        if st.button("🔄 Sinkronkan\nStok", width="stretch", help="Muat ulang data rak, status QC & jadwal terbaru"):
             get_all_racking_data.clear()
             get_qc_approval_map.clear()
             if hasattr(get_jadwal_pengiriman, "clear"):
@@ -279,7 +279,7 @@ def render_header_dan_undo(app_title, accent_color, prefix_app, mode_badge="", r
         st.markdown("</div>", unsafe_allow_html=True)
     with col_op:
         st.markdown('<div class="btn-header-action">', unsafe_allow_html=True)
-        if st.button("👤 Ganti\nOperator", use_container_width=True):
+        if st.button("👤 Ganti\nOperator", width="stretch"):
             st.session_state.operator = None
             st.session_state.undo_record = None
             st.session_state.inbound_draft = None
@@ -325,7 +325,7 @@ def render_header_dan_undo(app_title, accent_color, prefix_app, mode_badge="", r
                 c_u1, c_u2 = st.columns(2)
                 with c_u1:
                     st.markdown('<div class="btn-undo">', unsafe_allow_html=True)
-                    if st.button("⏪ BATALKAN (UNDO)", use_container_width=True):
+                    if st.button("⏪ BATALKAN (UNDO)", width="stretch"):
                         lorong_undo = undo_rec.get("lorong_undo") or {}
                         undo_ok, lorong_berubah = False, []
                         with st.spinner("Memeriksa & memulihkan posisi stok..."):
@@ -373,14 +373,14 @@ def render_header_dan_undo(app_title, accent_color, prefix_app, mode_badge="", r
                             st.rerun()
                     st.markdown("</div>", unsafe_allow_html=True)
                 with c_u2:
-                    if st.button("TUTUP / LANJUT", use_container_width=True):
+                    if st.button("TUTUP / LANJUT", width="stretch"):
                         tutup_undo_firestore(prefix_app, st.session_state.operator, "CLOSED")
                         st.rerun()
 
     elif undo_rec and undo_rec.get("status") == "UNDONE":
         with st.container(border=True):
             st.warning("⏪ **Transaksi dibatalkan.** Stok kembali ke posisi semula.")
-            if st.button("TUTUP PESAN", use_container_width=True):
+            if st.button("TUTUP PESAN", width="stretch"):
                 st.session_state.undo_record = None
                 st.rerun()
 
@@ -458,7 +458,7 @@ def render_login_operator(
                 if i + j < len(operator_list):
                     op_now = operator_list[i + j]
                     with cols[j]:
-                        if st.button(f"👤 {op_now}", key=f"sel_op_{prefix_app}_{op_now}", use_container_width=True):
+                        if st.button(f"👤 {op_now}", key=f"sel_op_{prefix_app}_{op_now}", width="stretch"):
                             st.session_state[sel_key] = op_now
                             st.rerun()
         st.markdown("</div>", unsafe_allow_html=True)
@@ -468,7 +468,7 @@ def render_login_operator(
             with st.form(key=f"form_manual_login_{prefix_app}", clear_on_submit=False):
                 u_man = st.text_input("Username", placeholder="Cth: Operator_Pengganti")
                 p_man = st.text_input("PIN / Password", type="password", placeholder="Masukkan PIN/Password...")
-                if st.form_submit_button("🔓 MASUK", type="primary", use_container_width=True):
+                if st.form_submit_button("🔓 MASUK", type="primary", width="stretch"):
                     ok, res = verifikasi_login_operator(u_man, p_man)
                     if ok:
                         _selesaikan_login(prefix_app, res, slide_tujuan, default_mode, load_draft_type, sel_key)
@@ -489,7 +489,7 @@ def render_login_operator(
             )
             with st.form(key=f"form_pin_login_{prefix_app}", clear_on_submit=True):
                 pin_input = st.text_input("Masukkan PIN / Password:", type="password", placeholder="••••")
-                if st.form_submit_button("🔓 VERIFIKASI & MASUK", type="primary", use_container_width=True):
+                if st.form_submit_button("🔓 VERIFIKASI & MASUK", type="primary", width="stretch"):
                     ok, res = verifikasi_login_operator(nama_dipilih, pin_input)
                     if ok:
                         _selesaikan_login(prefix_app, res, slide_tujuan, default_mode, load_draft_type, sel_key)
@@ -548,7 +548,7 @@ def render_pemilihan_produk(df_master: pd.DataFrame, allow_back_to_slide1: bool 
             if st.button(
                 "⏭️ BATAL TAMBAH ITEM KE-2 (Lanjut Rekomendasi 1 Item)",
                 key="btn_batal_item2_prod",
-                use_container_width=True,
+                width="stretch",
             ):
                 st.session_state.slide = 6
                 st.rerun()
@@ -580,7 +580,7 @@ def render_pemilihan_produk(df_master: pd.DataFrame, allow_back_to_slide1: bool 
             if st.button(
                 f"⚡ Cepat: Sama Kategori & Gramasi ({kat1} | {gram1})",
                 key="btn_quick_same_kg",
-                use_container_width=True,
+                width="stretch",
             ):
                 st.session_state.kategori = kat1
                 st.session_state.gramasi = gram1
@@ -601,7 +601,7 @@ def render_pemilihan_produk(df_master: pd.DataFrame, allow_back_to_slide1: bool 
                     kat = kategori_ada[i + j]
                     lbl = "CAP (TUTUP)" if kat == "CAP" else kat
                     with cols[j]:
-                        if st.button(lbl, key=f"kat_{kat}_{len(in_cart)}", use_container_width=True):
+                        if st.button(lbl, key=f"kat_{kat}_{len(in_cart)}", width="stretch"):
                             st.session_state.kategori = kat
                             st.session_state.slide = 3
                             st.rerun()
@@ -619,7 +619,7 @@ def render_pemilihan_produk(df_master: pd.DataFrame, allow_back_to_slide1: bool 
             for j in range(2):
                 if i + j < len(list_gramasi):
                     with cols[j]:
-                        if st.button(f"{list_gramasi[i + j]}", key=f"g_{i + j}_{len(in_cart)}", use_container_width=True):
+                        if st.button(f"{list_gramasi[i + j]}", key=f"g_{i + j}_{len(in_cart)}", width="stretch"):
                             st.session_state.gramasi = list_gramasi[i + j]
                             st.session_state.slide = 4
                             st.rerun()
@@ -663,7 +663,7 @@ def render_pemilihan_produk(df_master: pd.DataFrame, allow_back_to_slide1: bool 
             if st.button(
                 # Part Number selalu ditampilkan: nama produk bisa sama untuk part berbeda (mis. MJS vs CK1)
                 f"{tipe_kemasan}{label_nama}\n🔖 {part_num}",
-                use_container_width=True,
+                width="stretch",
                 key=f"btn_item_{idx}_{len(in_cart)}",
             ):
                 st.session_state.item = nama_brg
@@ -803,7 +803,7 @@ def _periksa_simpan_terputus(prefix_app: str):
     if hasil and hasil["status"] == "LOG_GAGAL":
         st.session_state["_inb_proses"] = True
         st.warning("⏳ Barang SUDAH MASUK RAK, catatan log belum tersimpan. Jangan input ulang.")
-        st.button("🔄 PERIKSA LAGI", type="primary", use_container_width=True, key=f"btn_cek_log_{prefix_app}")
+        st.button("🔄 PERIKSA LAGI", type="primary", width="stretch", key=f"btn_cek_log_{prefix_app}")
         st.stop()
     st.session_state["_inb_jurnal_dicek"] = op
     st.session_state["_inb_proses"] = False
@@ -947,12 +947,12 @@ def render_alur_inbound_terpadu(
         item_ke = len(in_cart) + 1
         c_top1, c_top2 = st.columns([1.4, 2.6])
         with c_top1:
-            if st.button("🔙 GANTI ITEM", key=f"btn_ganti_item_s5_{item_ke}", use_container_width=True):
+            if st.button("🔙 GANTI ITEM", key=f"btn_ganti_item_s5_{item_ke}", width="stretch"):
                 st.session_state.slide = 4 if st.session_state.get("gramasi") else 2
                 st.rerun()
         with c_top2:
             if len(in_cart) >= 1:
-                if st.button("⏭️ BATAL ITEM KE-2 (Lanjut 1 Item)", key="btn_skip_item2_s5", use_container_width=True):
+                if st.button("⏭️ BATAL ITEM KE-2 (Lanjut 1 Item)", key="btn_skip_item2_s5", width="stretch"):
                     st.session_state.slide = 6
                     st.rerun()
 
@@ -1359,7 +1359,7 @@ def render_alur_inbound_terpadu(
         if len(in_cart) + 1 < max_items:
             c_act1, c_act2 = st.columns(2)
             with c_act1:
-                if st.button("➕ SIMPAN & TAMBAH ITEM KE-2", use_container_width=True, key=f"btn_add_item2_{prefix_app}"):
+                if st.button("➕ SIMPAN & TAMBAH ITEM KE-2", width="stretch", key=f"btn_add_item2_{prefix_app}"):
                     if not in_lot.strip():
                         st.error("⚠️ Nomor Lot wajib diisi!")
                     elif not campur_valid:
@@ -1378,7 +1378,7 @@ def render_alur_inbound_terpadu(
                         st.session_state.slide = 2
                         st.rerun()
             with c_act2:
-                if st.button("🔍 HITUNG ALOKASI (1 ITEM)", type="primary", use_container_width=True, key=f"btn_calc_1_{prefix_app}"):
+                if st.button("🔍 HITUNG ALOKASI (1 ITEM)", type="primary", width="stretch", key=f"btn_calc_1_{prefix_app}"):
                     if not in_lot.strip():
                         st.error("⚠️ Nomor Lot wajib diisi!")
                     elif not campur_valid:
@@ -1401,7 +1401,7 @@ def render_alur_inbound_terpadu(
                         st.rerun()
         else:
             lbl_calc = f"🔍 HITUNG ALOKASI RAK ({len(in_cart) + 1} ITEM)" if len(in_cart) >= 1 else "🔍 HITUNG ALOKASI RAK OTOMATIS"
-            if st.button(lbl_calc, type="primary", use_container_width=True, key=f"btn_calc_final_{prefix_app}"):
+            if st.button(lbl_calc, type="primary", width="stretch", key=f"btn_calc_final_{prefix_app}"):
                 if not in_lot.strip():
                     st.error("⚠️ Nomor Lot wajib diisi!")
                 elif not campur_valid:
@@ -1525,7 +1525,7 @@ def render_alur_inbound_terpadu(
                                     st.markdown(f"<div style='font-size:20px; font-weight:bold;'>{i_alok}. 📍 RAK {loc_str}</div>", unsafe_allow_html=True)
                                     st.markdown(f"➡️ **Isi dari {sisi_label} ± {teks_cmp}{al['qty_p']} Pallet{teks_pec}** *(Pilihan Manual)*")
                                     st.markdown('<div class="btn-compact">', unsafe_allow_html=True)
-                                    if st.button("↩️ Otomatis", key=f"btn_reset_man_{prefix_app}_{idx_it}", use_container_width=True):
+                                    if st.button("↩️ Otomatis", key=f"btn_reset_man_{prefix_app}_{idx_it}", width="stretch"):
                                         it_data.pop("_manual_override", None)
                                         it_data["alokasi_terpilih"] = []
                                         st.rerun()
@@ -1537,7 +1537,7 @@ def render_alur_inbound_terpadu(
                                         st.markdown(f"➡️ **Isi dari {sisi_label} ± {teks_cmp}{al['qty_p']} Pallet{teks_pec}** *(Pilihan Manual)*")
                                     with c_rst_man:
                                         st.markdown('<div class="btn-compact">', unsafe_allow_html=True)
-                                        if st.button("↩️ Otomatis", key=f"btn_reset_man_{prefix_app}_{idx_it}", use_container_width=True):
+                                        if st.button("↩️ Otomatis", key=f"btn_reset_man_{prefix_app}_{idx_it}", width="stretch"):
                                             it_data.pop("_manual_override", None)
                                             it_data["alokasi_terpilih"] = []
                                             st.rerun()
@@ -1696,7 +1696,7 @@ def render_alur_inbound_terpadu(
                                             st.caption(f"Kondisi rak: {al['IsiEksisting']}")
                                             _render_ganti_rak(loc_str, i_alok)
                                             st.markdown('<div class="btn-compact">', unsafe_allow_html=True)
-                                            if st.button("🚫 Lewati Rak Ini", key=f"skip_{prefix_app}_{idx_it}_{loc_str}_{i_alok}", use_container_width=True):
+                                            if st.button("🚫 Lewati Rak Ini", key=f"skip_{prefix_app}_{idx_it}_{loc_str}_{i_alok}", width="stretch"):
                                                 it_data.setdefault("in_rak_skip", []).append(loc_str)
                                                 st.rerun()
                                             st.markdown("</div>", unsafe_allow_html=True)
@@ -1711,7 +1711,7 @@ def render_alur_inbound_terpadu(
                                                 _render_ganti_rak(loc_str, i_alok)
                                             with c_skip:
                                                 st.markdown('<div class="btn-compact">', unsafe_allow_html=True)
-                                                if st.button("🚫 Lewati", key=f"skip_{prefix_app}_{idx_it}_{loc_str}_{i_alok}", use_container_width=True):
+                                                if st.button("🚫 Lewati", key=f"skip_{prefix_app}_{idx_it}_{loc_str}_{i_alok}", width="stretch"):
                                                     it_data.setdefault("in_rak_skip", []).append(loc_str)
                                                     st.rerun()
                                                 st.markdown("</div>", unsafe_allow_html=True)
@@ -1728,7 +1728,7 @@ def render_alur_inbound_terpadu(
                                 st.caption("  \n".join(info_reset))
                             with c_sk2:
                                 st.markdown('<div class="btn-compact">', unsafe_allow_html=True)
-                                if st.button("↩️ Reset", key=f"reset_skip_{prefix_app}_{idx_it}", use_container_width=True):
+                                if st.button("↩️ Reset", key=f"reset_skip_{prefix_app}_{idx_it}", width="stretch"):
                                     it_data["in_rak_skip"] = []
                                     it_data["in_rak_tukar"] = []
                                     st.rerun()
@@ -1799,7 +1799,7 @@ def render_alur_inbound_terpadu(
                                         "Saya paham ini di luar rekomendasi sistem",
                                         key=f"chk_man_{prefix_app}_{idx_it}_{man_kolom}_{man_baris}",
                                     )
-                                    if st.button(f"➡️ PAKAI RAK {man_kolom}-{man_baris}", use_container_width=True,
+                                    if st.button(f"➡️ PAKAI RAK {man_kolom}-{man_baris}", width="stretch",
                                                  disabled=not yakin_man, key=f"btn_man_{prefix_app}_{idx_it}"):
                                         man_entry = {
                                             "Kolom": man_kolom,
@@ -1872,13 +1872,13 @@ def render_alur_inbound_terpadu(
                 st.info("💾 **Draft tersimpan otomatis.** Layar HP/tablet aman dimatikan selama proses muat ke rak.")
                 st.write("")
                 st.caption("Tekan setelah palet BENAR-BENAR masuk ke rak persis sesuai daftar di atas.")
-                if st.button("💾 SIMPAN SESUAI REKOMENDASI", type="primary", use_container_width=True, key=f"btn_simpan_rek_{prefix_app}"):
+                if st.button("💾 SIMPAN SESUAI REKOMENDASI", type="primary", width="stretch", key=f"btn_simpan_rek_{prefix_app}"):
                     for it_clean in in_cart:
                         it_clean.pop("_manual_override", None)
                     st.session_state["_inb_auto_simpan"] = True  # layar 7 langsung menyimpan dengan angka rencana
                     st.session_state.slide = 7
                     st.rerun()
-                if st.button("✏️ ADA PERUBAHAN (Ubah Jumlah / Rak Aktual)", use_container_width=True, key=f"btn_to_s7_{prefix_app}"):
+                if st.button("✏️ ADA PERUBAHAN (Ubah Jumlah / Rak Aktual)", width="stretch", key=f"btn_to_s7_{prefix_app}"):
                     for it_clean in in_cart:
                         it_clean.pop("_manual_override", None)
                     st.session_state.pop("_inb_auto_simpan", None)
@@ -1976,7 +1976,7 @@ def render_alur_inbound_terpadu(
                         with c_hdr2:
                             if len(alokasi) > 1:
                                 st.markdown('<div class="btn-compact">', unsafe_allow_html=True)
-                                if st.button("🗑️ Hapus", key=f"del_alok_{prefix_app}_{idx_it}_{idx_a}", use_container_width=True):
+                                if st.button("🗑️ Hapus", key=f"del_alok_{prefix_app}_{idx_it}_{idx_a}", width="stretch"):
                                     indeks_hapus = idx_a
                                 st.markdown("</div>", unsafe_allow_html=True)
 
@@ -2140,7 +2140,7 @@ def render_alur_inbound_terpadu(
                                             key=f"tb_man_chk_{prefix_app}_{idx_it}_{tb_kolom}_{tb_baris}",
                                         )
                                         if st.button(
-                                            f"➕ Tambah Rak {tb_kolom}-{tb_baris}", use_container_width=True, disabled=not yakin_tb,
+                                            f"➕ Tambah Rak {tb_kolom}-{tb_baris}", width="stretch", disabled=not yakin_tb,
                                             key=f"tb_man_btn_{prefix_app}_{idx_it}_{len(alokasi_aktual)}",
                                         ):
                                             alokasi_aktual.append(
@@ -2159,7 +2159,7 @@ def render_alur_inbound_terpadu(
                         with c_add2:
                             st.markdown('<div class="btn-compact">', unsafe_allow_html=True)
                             if pilih_rak_tambahan != LBL_RAK_MANUAL and st.button(
-                                "➕ Tambah Rak", use_container_width=True, key=f"btn_add_rak_{prefix_app}_{idx_it}"
+                                "➕ Tambah Rak", width="stretch", key=f"btn_add_rak_{prefix_app}_{idx_it}"
                             ):
                                 k_t, b_t, st_t = opsi_meta[opsi_label.index(pilih_rak_tambahan)]
                                 alokasi_aktual.append(
@@ -2189,7 +2189,7 @@ def render_alur_inbound_terpadu(
             + ",".join(f"{x['Kolom']}-{x['Baris']}:{x['qty_p']}:{x['qty_c']}:{bool(x.get('palet_campur'))}" for x in (it.get("alokasi_terpilih") or []))
             for it in in_cart
         )
-        if st.session_state.get("_last_draft_sig") != draft_sig_s7:
+        if not auto_simpan_rek and st.session_state.get("_last_draft_sig") != draft_sig_s7:  # simpan langsung: draft langkah 6 sudah ada
             simpan_draft_inbound(
                 prefix_app,
                 st.session_state.operator,
@@ -2225,7 +2225,7 @@ def render_alur_inbound_terpadu(
                         f"✅ **Transaksi ini SUDAH TERSIMPAN** pukul **{serupa['waktu']}** di **{serupa['lokasi']}** "
                         f"({serupa['palet']} palet). Tidak perlu dikirim lagi."
                     )
-                    if st.button("✔️ SELESAI, KEMBALI KE AWAL", type="primary", use_container_width=True,
+                    if st.button("✔️ SELESAI, KEMBALI KE AWAL", type="primary", width="stretch",
                                  key=f"btn_selesai_serupa_{prefix_app}"):
                         _selesaikan_form_inbound(prefix_app, reset_keys)
                         st.rerun()
@@ -2263,7 +2263,7 @@ def render_alur_inbound_terpadu(
                 catatan_operator = (
                     f"{catatan_operator.strip()} | " if catatan_operator.strip() else ""
                 ) + f"Dikonfirmasi palet BERBEDA dari input {serupa['waktu']}"
-            tekan_simpan = st.button("📥 MASUKKAN KE DATABASE SEKARANG", type="primary", use_container_width=True,
+            tekan_simpan = st.button("📥 MASUKKAN KE DATABASE SEKARANG", type="primary", width="stretch",
                                      key=f"btn_exec_inb_{prefix_app}", disabled=terkunci)
             if (tekan_simpan or auto_simpan_rek) and not terkunci:
                 st.session_state["_inb_kunci_simpan"] = {"sig": draft_sig_s7, "waktu": time.time()}
@@ -2437,7 +2437,7 @@ def render_alur_inbound_terpadu(
                         sudah_tersimpan = True
                         log_ok = tulis_baris_log(baris_log)
                         if log_ok:
-                            tutup_jurnal_inbound(st.session_state.operator)
+                            tutup_jurnal_inbound(st.session_state.operator, draft_app=prefix_app)
                             st.session_state["_inb_proses"] = False
                         lorong_undo_inb = siapkan_undo_lorong(
                             backup_kolom,
@@ -2478,6 +2478,7 @@ def render_alur_inbound_terpadu(
                         st.rerun()
 
                     except ValueError as err:
+                        _err.catat("wms_core/ui.py · render_alur_inbound_terpadu", err)
                         if sudah_tersimpan:
                             _selesaikan_form_inbound(prefix_app, reset_keys, info=(
                                 f"✅ Data SUDAH MASUK RAK, tetapi proses lanjutan gagal ({err}). "
@@ -2487,13 +2488,15 @@ def render_alur_inbound_terpadu(
                         if type(err) is not ValueError:  # jawaban server rusak/terputus, bukan validasi -> periksa ke rak
                             st.session_state["_inb_proses"] = True
                             st.error("❌ Koneksi terputus saat menyimpan. Tekan tombol di bawah untuk memeriksa.")
-                            st.button("🔄 PERIKSA SIMPANAN", type="primary", use_container_width=True, key=f"btn_periksa_v_{prefix_app}")
+                            st.button("🔄 PERIKSA SIMPANAN", type="primary", width="stretch", key=f"btn_periksa_v_{prefix_app}")
                             st.stop()
                         st.session_state["_inb_kunci_simpan"] = None  # gagal -> boleh kirim ulang
                         tutup_jurnal_inbound(st.session_state.operator)
                         st.session_state["_inb_proses"] = False
-                        st.error(f"❌ Validasi Kapasitas: {err}")
+                        get_all_racking_data.clear()  # isi rak terbaru langsung dipakai saat operator mencoba lagi
+                        st.error(f"❌ Belum tersimpan: {err}")
                     except Exception as err:
+                        _err.catat("wms_core/ui.py · render_alur_inbound_terpadu", err)
                         if sudah_tersimpan:
                             _selesaikan_form_inbound(prefix_app, reset_keys, info=(
                                 f"✅ Data SUDAH MASUK RAK, tetapi proses lanjutan gagal ({err}). "
@@ -2504,7 +2507,7 @@ def render_alur_inbound_terpadu(
                         st.session_state["_inb_proses"] = True
                         st.error("❌ Koneksi terputus saat menyimpan. Tekan tombol di bawah untuk memeriksa.")
                         st.caption(f"Detail: {err}")
-                        st.button("🔄 PERIKSA SIMPANAN", type="primary", use_container_width=True, key=f"btn_periksa_{prefix_app}")
+                        st.button("🔄 PERIKSA SIMPANAN", type="primary", width="stretch", key=f"btn_periksa_{prefix_app}")
 
 
 def render_alur_pengambilan_terpadu(
@@ -2621,7 +2624,7 @@ def render_alur_pengambilan_terpadu(
     st.write("")
 
     if selisih_pcs_total > 0 and pcs_diambil_input <= total_pcs_init:
-        if st.button(label_tombol_eksekusi, type="primary", use_container_width=True):
+        if st.button(label_tombol_eksekusi, type="primary", width="stretch"):
             with st.spinner("Menyimpan transaksi ke database..."):
                 doc_ref = db.collection(NAMA_DATABASE).document(f"Kolom_{k_pilih}")
                 transaction = db.transaction()
@@ -2710,8 +2713,10 @@ def render_alur_pengambilan_terpadu(
                     st.rerun()
 
                 except ValueError as err:
+                    _err.catat("wms_core/ui.py · render_alur_pengambilan_terpadu", err)
                     st.error(f"❌ Transaksi Dibatalkan: {err}")
                 except Exception as err:
+                    _err.catat("wms_core/ui.py · render_alur_pengambilan_terpadu", err)
                     st.error(f"❌ Kesalahan Sistem: {err}")
 
 
@@ -2985,7 +2990,7 @@ def render_summary_inbound_harian():
                 s_lbl,
                 key=f"btn_sum_shift_{s_kode}",
                 type="primary" if is_sel else "secondary",
-                use_container_width=True,
+                width="stretch",
             ):
                 st.session_state.summary_shift_pilih = s_kode
                 st.rerun()
@@ -2996,7 +3001,7 @@ def render_summary_inbound_harian():
         img_bytes = buat_gambar_summary_inbound(df_rekap, shift_aktif_lihat, tgl_pilih)
 
     st.write("")
-    st.image(img_bytes, use_container_width=True)
+    st.image(img_bytes, width="stretch")
 
     nama_file_png = f"Hasil_Inbound_Shift_{shift_aktif_lihat}_{tgl_pilih.strftime('%d-%m-%Y')}.png"
     st.download_button(
@@ -3005,7 +3010,7 @@ def render_summary_inbound_harian():
         file_name=nama_file_png,
         mime="image/png",
         type="primary",
-        use_container_width=True,
+        width="stretch",
     )
 
     # Pengambilan WIP pada shift yang sama (input operator LTIn / LTIn2)
@@ -3014,12 +3019,12 @@ def render_summary_inbound_harian():
     with st.spinner(f"Memuat data pengambilan WIP Shift {shift_aktif_lihat}..."):
         df_wip = get_log_ambil_wip_shift(tgl_pilih, shift_aktif_lihat)
         img_wip = buat_gambar_summary_inbound(df_wip, shift_aktif_lihat, tgl_pilih, jenis="WIP")
-    st.image(img_wip, use_container_width=True)
+    st.image(img_wip, width="stretch")
     st.download_button(
         label=f"🖼️ UNDUH GAMBAR AMBIL WIP SHIFT {shift_aktif_lihat} (PNG)",
         data=img_wip,
         file_name=f"Ambil_WIP_Shift_{shift_aktif_lihat}_{tgl_pilih.strftime('%d-%m-%Y')}.png",
         mime="image/png",
-        use_container_width=True,
+        width="stretch",
         key="dl_summary_wip",
     )
