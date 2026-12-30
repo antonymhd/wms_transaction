@@ -1,3 +1,6 @@
+import baca_cepat as _cepat
+import catatan_error as _err
+import simpan_rak as _simpan
 import streamlit as st
 import aturan_kemasan as _ak
 import hmac
@@ -210,31 +213,31 @@ def load_kolom_from_supabase(kolom_id: str) -> list:
             break
         start += step
     st.session_state['kolom_versions'][kol] = _extract_max_updated_at(semua)
+    _simpan_dasar_kolom(kol, semua)
     record_doc_size(f"Kolom_{kol}", semua)
     return semua
 
 
+def load_beberapa_kolom(daftar_kolom) -> dict:
+    """Membaca beberapa kolom sekaligus (bersamaan, tidak antre). Return {kolom: records}."""
+    kols = list(dict.fromkeys(clean_str(k).upper() for k in daftar_kolom))
+    if len(kols) < 2:
+        return {k: load_kolom_from_supabase(k) for k in kols}
+    hasil = {k: [] for k in kols}
+    for r in _cepat.muat_rak(supabase, TBL_STOK_RAK, tuple(kols)):
+        hasil[clean_str(r.get('kolom')).upper()].append(db_row_to_app_dict(r))
+    log_sb_usage('read', len(kols))
+    for k, arr in hasil.items():
+        st.session_state['kolom_versions'][k] = _extract_max_updated_at(arr)
+        _simpan_dasar_kolom(k, arr)
+        record_doc_size(f"Kolom_{k}", arr)
+    return hasil
+
+
 def load_all_rak_from_supabase() -> list:
     """Mengambil seluruh slot aktif di seluruh gudang dari Supabase."""
-    semua = []
-    step = 1000
-    start = 0
-    while True:
-        res = (
-            supabase.table(TBL_STOK_RAK)
-            .select("*")
-            .order("kolom", desc=False)
-            .order("baris", desc=False)
-            .order("pallet_ke", desc=False)
-            .range(start, start + step - 1)
-            .execute()
-        )
-        log_sb_usage('read', 1)
-        batch = res.data or []
-        semua.extend(db_row_to_app_dict(r) for r in batch)
-        if len(batch) < step:
-            break
-        start += step
+    semua = [db_row_to_app_dict(r) for r in _cepat.muat_rak(supabase, TBL_STOK_RAK)]
+    log_sb_usage('read', len(KOLOM_IDS))
 
     by_kol = {k: [] for k in KOLOM_IDS}
     for d in semua:
@@ -247,6 +250,39 @@ def load_all_rak_from_supabase() -> list:
     return semua
 
 
+def _baris_db_isi(row: dict) -> dict:
+    """Baris tabel -> dirapikan dengan cara yang sama seperti saat dibaca & ditulis aplikasi ini."""
+    return app_dict_to_db_row(db_row_to_app_dict(row), clean_str(row.get('kolom')))
+
+
+def _simpan_dasar_kolom(kol: str, records: list):
+    """Ingat isi kolom persis seperti saat dibaca (3 pembacaan terakhir) -> dasar pengecekan bentrok per lorong."""
+    dasar = st.session_state.setdefault('_dasar_kolom', {}).setdefault(kol, {})
+    ver = st.session_state['kolom_versions'].get(kol)
+    dasar.pop(ver, None)
+    dasar[ver] = _simpan.ringkas([app_dict_to_db_row(d, kol) for d in records if is_valid_item(d)])
+    while len(dasar) > 3:
+        dasar.pop(next(iter(dasar)))
+
+
+def simpan_beberapa_kolom(daftar: list):
+    """
+    daftar = [(kolom, records, versi_saat_dibaca), ...]. Semua tersimpan, atau tidak ada yang berubah.
+    Hanya lorong yang berubah yang ditulis; lorong lain di kolom yang sama (mis. sedang diisi operator) tidak disentuh.
+    """
+    siap = []
+    for kolom_id, records, ver in daftar:
+        kol = clean_str(kolom_id).upper()
+        sebelum = (st.session_state.get('_dasar_kolom') or {}).get(kol, {}).get(ver)
+        if sebelum is None:
+            raise RuntimeError(f"Data kolom {kol} perlu dimuat ulang dulu. Tidak ada data yang diubah.")
+        siap.append((kol, sebelum, _simpan.ringkas([app_dict_to_db_row(d, kol) for d in records if is_valid_item(d)])))
+    ditulis = _simpan.simpan(supabase, TBL_STOK_RAK, siap, bersih=_baris_db_isi)
+    st.session_state.setdefault('_lorong_ditulis', set()).update(ditulis)
+    for kol, _, _ in siap:
+        st.session_state['_dasar_kolom'].pop(kol, None)  # wajib dibaca ulang sebelum simpan berikutnya
+
+
 def save_kolom_to_supabase(kolom_id: str, records_list: list, expected_version: str = None):
     """
     Menyimpan kondisi terbaru seluruh slot pada 1 Kolom ke Supabase secara atomik:
@@ -255,6 +291,9 @@ def save_kolom_to_supabase(kolom_id: str, records_list: list, expected_version: 
     3. Hapus slot sisa lama di kolom tersebut yang sudah keluar/kosong.
     """
     kol = clean_str(kolom_id).upper()
+    if expected_version is not None and expected_version in (st.session_state.get('_dasar_kolom') or {}).get(kol, {}):
+        simpan_beberapa_kolom([(kol, records_list, expected_version)])
+        return
     if expected_version is not None:
         current_ver = get_kolom_db_version(kol)
         if current_ver and expected_version and current_ver != expected_version:
@@ -1409,7 +1448,7 @@ def fetch_kolom_cached(kolom_id, state_key, force_refresh=False):
 
 def clear_all_rak_caches():
     """Membersihkan seluruh cache lokal rak setiap kali ada mutasi tersimpan."""
-    for k in ['cache_in_data', 'cache_out_data', 'cache_relok_asal', 'cache_kor_data']:
+    for k in ['cache_in_data', 'cache_out_data', 'cache_relok_asal', 'cache_kor_data'] + [f'cache_relok_tuj_{x}' for x in KOLOM_IDS]:
         st.session_state[k] = None
     st.session_state['print_rak_cache'] = {}
     st.session_state['print_ready'] = False
@@ -1428,6 +1467,7 @@ def load_master_produk():
             df['Part Number Clean'] = df['Part Number'].apply(clean_str).str.upper()
         return df
     except Exception as e:
+        _err.catat("app.py · load_master_produk", e)
         st.toast(f"Gagal memuat master produk: {e}", icon="🚨")
         return pd.DataFrame()
 
@@ -1483,6 +1523,7 @@ def catat_log_mutasi(
             st.session_state['total_log_bytes'] += hitung_estimasi_bytes(row_insert)
             st.session_state['total_log_docs'] += 1
     except Exception as e:
+        _err.catat("app.py · catat_log_mutasi", e)
         st.toast(f"⚠️ Peringatan: Gagal mencatat log mutasi ({e})", icon="⚠️")
 
 
@@ -1498,14 +1539,19 @@ def _ikat_undo_aksi():
     """Dipanggil sekali setelah aksi tersimpan: catat lorong yang diubah aksi ini + log yang ditulisnya."""
     snap = st.session_state.get('undo_dict') or {}
     sesudah = {}
-    for kol in snap:
-        try:
-            sesudah[kol] = load_kolom_from_supabase(kol)
-        except Exception:
-            sesudah[kol] = []
+    try:
+        sesudah = load_beberapa_kolom(list(snap)) if snap else {}
+    except Exception as e_i:
+        _err.catat("app.py · siapkan UNDO", e_i)
+        sesudah = {kol: [] for kol in snap}
+    lorong_aksi = kt.hitung_lorong_berubah(snap, sesudah)
+    ditulis = st.session_state.pop('_lorong_ditulis', None)
+    if ditulis:  # lorong yang diubah operator lain pada saat bersamaan tidak ikut di-undo
+        lorong_aksi = {k: {b: i for b, i in inf.items() if f"{k}-{safe_int(b)}" in ditulis} for k, inf in lorong_aksi.items()}
+        lorong_aksi = {k: inf for k, inf in lorong_aksi.items() if inf}
     st.session_state['undo_meta'] = {
         'tanda': _tanda_undo_aksi(),
-        'lorong': kt.hitung_lorong_berubah(snap, sesudah),
+        'lorong': lorong_aksi,
         'log_ids': list(st.session_state.get('_log_ids_aksi') or []),
         'extra': st.session_state.pop('undo_extra_pending', None) or {},
     }
@@ -1530,8 +1576,7 @@ def _jalankan_undo_aksi():
             f"UNDO tidak dijalankan: lorong **{', '.join(konflik)}** sudah berubah oleh transaksi lain setelah aksi ini. "
             "Tidak ada data yang diubah. Batalkan lewat **Reversal** (Laporan Mutasi) atau menu **Koreksi**."
         )
-    for kol, (baru, ver) in rencana.items():
-        save_kolom_to_supabase(kol, baru, expected_version=ver)
+    simpan_beberapa_kolom([(kol, baru, ver) for kol, (baru, ver) in rencana.items()])
     extra = meta.get('extra') or {}
     try:
         if extra.get('lepas_tanda_reversal') is not None:
@@ -1539,11 +1584,13 @@ def _jalankan_undo_aksi():
         if extra.get('jadwal_snapshot'):
             kt.pulihkan_jadwal(supabase, TBL_JADWAL_PENGIRIMAN, extra['jadwal_snapshot'])
     except Exception as e_x:
+        _err.catat("app.py · _jalankan_undo_aksi", e_x)
         st.toast(f"⚠️ Sebagian data pendukung gagal dipulihkan: {e_x}", icon="⚠️")
     lorong_set = {f"{k}-{b}" for k, inf in lorong.items() for b in inf}
     try:
         kt.tandai_log_dibatalkan(supabase, TBL_LOG_MUTASI, meta.get('log_ids'), lorong_set)
     except Exception as e_l:
+        _err.catat("app.py · _jalankan_undo_aksi", e_l)
         st.toast(f"⚠️ Log transaksi gagal ditandai batal: {e_l}", icon="⚠️")
     return True, ", ".join(sorted(lorong_set)) or "-"
 
@@ -1666,6 +1713,7 @@ def render_inbound_rekomendasi_admin(reset_key: int):
         from wms_core.algorithms import hitung_kandidat_rak_inbound
         from wms_core.db_store import lorong_ditandai
     except Exception as e_imp:
+        _err.catat("app.py · render_inbound_rekomendasi_admin", e_imp)
         st.error(f"❌ Modul rekomendasi (wms_core) gagal dimuat: {e_imp}. Gunakan mode 📍 Pilih Rak Manual.")
         return
 
@@ -1794,7 +1842,7 @@ def render_inbound_rekomendasi_admin(reset_key: int):
     c_r1, c_r2 = st.columns([1, 2])
     with c_r1:
         if st.button("🔍 Muat Data Rak & Rekomendasi" if not cache_rek else "🔄 Muat Ulang Data Rak",
-                     use_container_width=True, key=f"rk_muat_{reset_key}"):
+                     width="stretch", key=f"rk_muat_{reset_key}"):
             with st.spinner("Membaca seluruh rak..."):
                 cache_rek = {"data": load_all_rak_from_supabase(), "waktu": get_waktu_jkt().strftime("%H:%M:%S")}
                 st.session_state['in_rek_cache'] = cache_rek
@@ -1825,7 +1873,7 @@ def render_inbound_rekomendasi_admin(reset_key: int):
             df_kand[["Loc", "Status", "IsiEksisting", "SisaSlot"]].head(25).rename(
                 columns={"Loc": "Rak", "IsiEksisting": "Isi Lorong", "SisaSlot": "Sisa Slot"}
             ),
-            hide_index=True, use_container_width=True,
+            hide_index=True, width="stretch",
         )
 
     sig = f"{in_part}|{in_lot}|{sisi}|{total_slot}|{bool(pc)}|{meta_jenis['kode']}|{cache_rek['waktu']}"
@@ -1861,7 +1909,7 @@ def render_inbound_rekomendasi_admin(reset_key: int):
         st.caption("✋ Urutan/pilihan rak diubah dari rekomendasi sistem — akan dicatat di log.")
 
     # ---- 3. Simpan ----
-    if not st.button("🚀 Simpan Inbound", type="primary", use_container_width=True, key=f"rk_simpan_{reset_key}"):
+    if not st.button("🚀 Simpan Inbound", type="primary", width="stretch", key=f"rk_simpan_{reset_key}"):
         return
 
     data_lama = cache_rek["data"]
@@ -1912,9 +1960,10 @@ def render_inbound_rekomendasi_admin(reset_key: int):
                     working = [d for d in working if not is_same_baris(d, b)] + gabung
                 hasil_per_kolom[kol] = working
 
-            for kol in kolom_terlibat:
-                save_kolom_to_supabase(kol, hasil_per_kolom[kol], expected_version=st.session_state['kolom_versions'].get(kol))
-                tersimpan.append(kol)
+            simpan_beberapa_kolom([
+                (kol, hasil_per_kolom[kol], st.session_state['kolom_versions'].get(kol)) for kol in kolom_terlibat
+            ])
+            tersimpan = list(kolom_terlibat)
 
             # Log per rak: palet campur & palet murni dicatat terpisah (agar Reversal per lot tetap bisa)
             sisi_lbl = "DEPAN (Push-Back)" if sisi == "DEPAN" else "BELAKANG (Normal)"
@@ -1954,13 +2003,8 @@ def render_inbound_rekomendasi_admin(reset_key: int):
                         bagian.append(" + ".join(x for x in [f"{qty_d} {sat}" if qty_d else "", f"{qty_e} Pcs" if qty_e else ""] if x))
                 ringkas.append(f"{k_a}-{b_a} ({' + '.join(bagian)})")
     except Exception as e:
-        # Kolom yang sudah tersimpan dikembalikan agar tidak setengah jadi
-        for kol in tersimpan:
-            try:
-                save_kolom_to_supabase(kol, backup[kol])
-            except Exception:
-                pass
-        st.error(f"❌ Gagal menyimpan inbound: {e}" + (" (perubahan yang sempat tersimpan sudah dikembalikan)" if tersimpan else ""))
+        st.error(f"❌ Gagal menyimpan inbound: {e}" + (
+            " Barang SUDAH masuk rak, tetapi riwayatnya belum lengkap. Jangan simpan ulang." if tersimpan else ""))
         return
 
     clear_all_rak_caches()
@@ -1986,7 +2030,7 @@ def render_inbound_rekomendasi_admin(reset_key: int):
 # 6. SIDEBAR NAVIGASI, KUOTA & MONITOR STORAGE SUPABASE
 # ==========================================================
 st.sidebar.markdown("### ⚙️ Kontrol Sistem")
-if st.sidebar.button("🔄 Reload Master Data CSV", use_container_width=True):
+if st.sidebar.button("🔄 Reload Master Data CSV", width="stretch"):
     st.cache_data.clear()
     st.toast("Master Data berhasil diperbarui dari GitHub!", icon="✅")
     st.rerun()
@@ -1999,7 +2043,7 @@ u_col2.metric("Write", st.session_state['sb_usage']['write'])
 u_col3.metric("Delete", st.session_state['sb_usage']['delete'])
 st.sidebar.caption("Supabase Free Plan: **Unlimited API Requests**.")
 
-if st.sidebar.button("Reset Counter Sesi", use_container_width=True):
+if st.sidebar.button("Reset Counter Sesi", width="stretch"):
     st.session_state['sb_usage'] = {'read': 0, 'write': 0, 'delete': 0}
     st.rerun()
 
@@ -2013,7 +2057,7 @@ if st.session_state['doc_sizes']:
 else:
     st.sidebar.caption("Belum ada kolom rak yang diakses pada sesi ini.")
 
-if st.sidebar.button("📏 Cek Total Storage (Rak + Log)", use_container_width=True):
+if st.sidebar.button("📏 Cek Total Storage (Rak + Log)", width="stretch"):
     load_all_rak_from_supabase()
     total_rak_b = sum(st.session_state['doc_sizes'].values())
     st.session_state['total_rak_bytes'] = total_rak_b
@@ -2044,7 +2088,7 @@ if 'total_rak_bytes' in st.session_state:
     )
 
 st.sidebar.divider()
-st.sidebar.button("🚪 Logout", on_click=lambda: st.session_state.update({'logged_in': False}), use_container_width=True)
+st.sidebar.button("🚪 Logout", on_click=lambda: st.session_state.update({'logged_in': False}), width="stretch")
 
 # ==========================================================
 # 7. HEADER & NOTIFIKASI UNDO
@@ -2077,7 +2121,7 @@ def render_rak_belum_diinput():
         for loc, x in tanda.items():
             c1, c2 = st.columns([5, 1])
             c1.markdown(f"**{x['baris']}{x['kolom']}** · {x['barang']} · ±{x['palet']} palet · {x['detail']} · oleh {x['operator']}")
-            if c2.button("Lepas", key=f"lepas_tanda_{loc}", use_container_width=True):
+            if c2.button("Lepas", key=f"lepas_tanda_{loc}", width="stretch"):
                 lepas_tanda_rak(x["kolom"], x["baris"], "Admin")
                 st.rerun()
 
@@ -2093,7 +2137,7 @@ with st.container():
             with c1:
                 st.caption("Jika terjadi kesalahan input, Anda bisa mengembalikan lorong yang diubah aksi ini ke kondisi sebelumnya.")
             with c2:
-                if st.button("🔙 UNDO AKSI INI", type="primary", use_container_width=True):
+                if st.button("🔙 UNDO AKSI INI", type="primary", width="stretch"):
                     with st.spinner("Memulihkan data ke kondisi semula..."):
                         pesan_batal = st.session_state['action_msg']
                         ok_undo, info_undo = _jalankan_undo_aksi()
@@ -2114,7 +2158,7 @@ with st.container():
                             )
                         st.rerun()
             with c3:
-                if st.button("Tutup & Lanjut Input", use_container_width=True):
+                if st.button("Tutup & Lanjut Input", width="stretch"):
                     st.session_state['undo_dict'] = {}
                     st.session_state['undo_meta'] = None
                     st.session_state['undo_gagal_msg'] = ""
@@ -2133,7 +2177,7 @@ with st.container():
     elif st.session_state['action_status'] == 'UNDONE':
         with st.container(border=True):
             st.warning("⏪ **Berhasil dibatalkan.** Stok, pecahan dus/sak, dan catatan telah kembali persis seperti semula.")
-            if st.button("Tutup Pesan", use_container_width=True):
+            if st.button("Tutup Pesan", width="stretch"):
                 st.session_state['action_status'] = None
                 st.rerun()
 
@@ -2167,7 +2211,7 @@ with tab1:
             st.markdown("**1. Pilih Lokasi Rak Tujuan**")
             in_kolom = st.selectbox("Lokasi Kolom", KOLOM_OPTIONS, key="in_kolom").split(" ")[0]
             in_baris = st.number_input("Nomor Baris (Inbound)", min_value=1, max_value=29, value=1)
-            if st.button("🔍 Cek Status Rak", use_container_width=True):
+            if st.button("🔍 Cek Status Rak", width="stretch"):
                 st.session_state.update({'in_lokasi_dicari': True, 'in_k_pilih': in_kolom, 'in_b_pilih': in_baris})
                 fetch_kolom_cached(in_kolom, 'cache_in_data', force_refresh=True)
 
@@ -2317,7 +2361,7 @@ with tab1:
                 grup_ok_in = cek_grup_lot_admin(
                     [in_lot_1, in_lot_2] if is_palet_campur else [in_lot], key=f"in_grup_ok_{reset_key}"
                 )
-                if st.button("🚀 Simpan Inbound", type="primary", use_container_width=True, disabled=not grup_ok_in):
+                if st.button("🚀 Simpan Inbound", type="primary", width="stretch", disabled=not grup_ok_in):
                     in_part_clean = clean_str(in_part).upper()
                     in_produk_clean = clean_str(in_produk)
                     in_cat_final = clean_str(in_catatan_ops)
@@ -2540,6 +2584,7 @@ with tab1:
                                 st.session_state['form_reset_counter'] += 1
                                 st.rerun()
                             except Exception as e:
+                                _err.catat("app.py · gagal menyimpan inbound", e)
                                 st.error(f"❌ Gagal menyimpan inbound: {e}")
 
 # ----------------------------------------------------------
@@ -2558,7 +2603,7 @@ with tab2:
     with c3:
         st.write("")
         st.write("")
-        if st.button("🔍 Cari Data Rak", use_container_width=True):
+        if st.button("🔍 Cari Data Rak", width="stretch"):
             st.session_state.update({'out_lokasi_dicari': True, 'out_k_pilih': out_kolom, 'out_b_pilih': out_baris})
             fetch_kolom_cached(out_kolom, 'cache_out_data', force_refresh=True)
 
@@ -2631,10 +2676,10 @@ with tab2:
 
             edited_df = st.data_editor(
                 df_rekap, column_config=config_kolom, hide_index=True,
-                use_container_width=True, num_rows="fixed", key=f"editor_out_{k_pilih}_{b_pilih}"
+                width="stretch", num_rows="fixed", key=f"editor_out_{k_pilih}_{b_pilih}"
             )
 
-            if st.button("🚜 Simpan Penyesuaian Massal (OUTBOUND)", type="primary", use_container_width=True):
+            if st.button("🚜 Simpan Penyesuaian Massal (OUTBOUND)", type="primary", width="stretch"):
                 fresh_out_data = load_kolom_from_supabase(k_pilih)
                 ver_out = st.session_state['kolom_versions'].get(k_pilih)
                 working_out_data = copy.deepcopy(fresh_out_data)
@@ -2765,6 +2810,7 @@ with tab2:
                         })
                         st.rerun()
                     except Exception as e:
+                        _err.catat("app.py · gagal menyimpan outbound", e)
                         st.error(f"❌ Gagal menyimpan outbound: {e}")
                 else:
                     st.info("Tidak ada perubahan angka pada tabel. Outbound dibatalkan.")
@@ -2829,6 +2875,7 @@ with tab3:
                 })
                 st.rerun()
             except Exception as e:
+                _err.catat("app.py · gagal Re-Indexing", e)
                 st.error(f"Gagal Re-Indexing: {e}")
 
     st.divider()
@@ -2989,7 +3036,7 @@ with tab3:
     if st.session_state.get("backup_db_bytes"):
         if st.session_state.get("backup_db_lengkap"):
             st.success("✅ File backup siap. Unduh lalu simpan di tempat yang aman.")
-        st.dataframe(pd.DataFrame(st.session_state.get("backup_db_ringkas", [])), hide_index=True, use_container_width=True)
+        st.dataframe(pd.DataFrame(st.session_state.get("backup_db_ringkas", [])), hide_index=True, width="stretch")
         st.download_button(
             label="⬇️ Unduh File Backup (.xlsx)",
             data=st.session_state["backup_db_bytes"],
@@ -3074,6 +3121,7 @@ with tab4:
                 if not raw_log_records:
                     st.info("Tidak ada catatan mutasi pada rentang tanggal tersebut.")
             except Exception as e:
+                _err.catat("app.py · gagal memuat log mutasi", e)
                 st.error(f"Gagal memuat log mutasi: {e}")
 
     if st.session_state.get('log_loaded_records'):
@@ -3098,7 +3146,7 @@ with tab4:
         df_log_display = df_log[avail_cols]
 
         jml_recalc = int((df_log_display['Status Konversi'].str.startswith("Master Baru")).sum()) if 'Status Konversi' in df_log_display.columns else 0
-        st.dataframe(df_log_display, hide_index=True, use_container_width=True, height=300)
+        st.dataframe(df_log_display, hide_index=True, width="stretch", height=300)
 
         csv_log_buffer = io.StringIO()
         df_log_display.to_csv(csv_log_buffer, index=False, sep=";")
@@ -3285,6 +3333,7 @@ with tab4:
                                                 unit_per_pallet=(isi_p_rev // pcs_s_rev) if (isi_p_rev > 0 and pcs_s_rev > 0) else 0,
                                             )
                                         except Exception as e_j:
+                                            _err.catat("app.py · utama", e_j)
                                             st.toast(f"⚠️ Realisasi jadwal gagal dikoreksi: {e_j}", icon="⚠️")
                                 try:
                                     kt.tandai_sudah_direversal(supabase, TBL_LOG_MUTASI, target_log.get('_doc_id'))
@@ -3303,6 +3352,7 @@ with tab4:
                                 })
                                 st.rerun()
                             except Exception as e:
+                                _err.catat("app.py · gagal menyimpan reversal", e)
                                 st.error(f"❌ Gagal menyimpan reversal: {e}")
             else:
                 st.info("Tidak ada transaksi MASUK/KELUAR pada lokasi rak spesifik dalam daftar di atas yang dapat di-reversal.")
@@ -3335,6 +3385,7 @@ with tab4:
                     st.session_state.pop('total_log_docs', None)
                     st.success(f"✅ Berhasil menghapus **{jml_terhapus}** baris log mutasi lama.")
                 except Exception as e:
+                    _err.catat("app.py · gagal menghapus log", e)
                     st.error(f"Gagal menghapus log: {e}")
 
 # ----------------------------------------------------------
@@ -3346,7 +3397,7 @@ with tab5:
 
     uploaded_file = st.file_uploader("Upload File Backup CSV (.csv)", type=['csv'])
     if uploaded_file is not None:
-        if st.button("🚨 SAYA YAKIN, HAPUS DATABASE & TIMPA DENGAN CSV INI", type="primary", use_container_width=True):
+        if st.button("🚨 SAYA YAKIN, HAPUS DATABASE & TIMPA DENGAN CSV INI", type="primary", width="stretch"):
             with st.spinner("Membaca CSV dan menimpa database Supabase..."):
                 try:
                     try:
@@ -3405,6 +3456,7 @@ with tab5:
                         })
                         st.rerun()
                 except Exception as e:
+                    _err.catat("app.py · utama", e)
                     st.error(f"Terjadi kesalahan saat memproses CSV: {e}")
 
 # ----------------------------------------------------------
@@ -3424,9 +3476,11 @@ with tab6:
         r_tuj_k = st.selectbox("Kolom Tujuan", KOLOM_OPTIONS, key="r_tk").split(" ")[0]
         r_tuj_b = st.number_input("Baris Tujuan", min_value=1, max_value=29, value=1, key="r_tb")
 
-    if st.button("🔍 Cari Data Rak Asal", type="primary", use_container_width=True):
+    if st.button("🔍 Cari Data Rak Asal", type="primary", width="stretch"):
         st.session_state.update({'relok_dicari': True, 'relok_ak': r_asal_k, 'relok_ab': r_asal_b})
         fetch_kolom_cached(r_asal_k, 'cache_relok_asal', force_refresh=True)
+        for x in KOLOM_IDS:
+            st.session_state[f'cache_relok_tuj_{x}'] = None  # rak tujuan ikut dibaca ulang
 
     if st.session_state.get('relok_dicari'):
         ak, ab = st.session_state['relok_ak'], st.session_state['relok_ab']
@@ -3498,7 +3552,7 @@ with tab6:
 
             edited_relok = st.data_editor(
                 df_rekap_relok, column_config=config_kolom, hide_index=True,
-                use_container_width=True, key=f"editor_relok_{ak}_{ab}_{tk}_{tb}"
+                width="stretch", key=f"editor_relok_{ak}_{ab}_{tk}_{tb}"
             )
 
             relok_dari_depan = st.checkbox(
@@ -3513,13 +3567,14 @@ with tab6:
                 else:
                     st.warning("⚠️ Rak Asal dan Tujuan sama. Centang opsi **Push-back** di atas jika ingin memindahkan item ke posisi terdepan (Pallet Ke-1).")
 
-            if st.button("🚀 Eksekusi Pindah Rak", type="primary", use_container_width=True):
+            if st.button("🚀 Eksekusi Pindah Rak", type="primary", width="stretch"):
                 if is_same_rack and not relok_dari_depan:
                     st.error("❌ Rak asal dan tujuan sama! Aktifkan checkbox Push-back jika ingin memutar posisi Lot ke depan.")
                 else:
-                    fresh_asal = load_kolom_from_supabase(ak)
+                    dua_kolom = load_beberapa_kolom([ak, tk])
+                    fresh_asal = dua_kolom[ak]
                     ver_asal = st.session_state['kolom_versions'].get(ak)
-                    fresh_tuj = load_kolom_from_supabase(tk) if ak != tk else copy.deepcopy(fresh_asal)
+                    fresh_tuj = dua_kolom[tk] if ak != tk else copy.deepcopy(fresh_asal)
                     ver_tuj = st.session_state['kolom_versions'].get(tk)
 
                     has_changes = False
@@ -3690,12 +3745,15 @@ with tab6:
                             else:
                                 baris_asal_sisa = update_bayangan_baris(sorted(get_baris_records(data_rak_asal, ab), key=lambda x: safe_float(x.get('Pallet Ke'), 0.0)), ak, ab)
                                 lain_asal = [d for d in data_rak_asal if not is_same_baris(d, ab)]
-                                save_kolom_to_supabase(ak, lain_asal + baris_asal_sisa, expected_version=ver_asal)
 
                                 existing_tb = sorted(get_baris_records(data_rak_tujuan, tb), key=lambda x: safe_float(x.get('Pallet Ke'), 0.0))
                                 combined_tb = update_bayangan_baris((all_moved_records + existing_tb) if relok_dari_depan else (existing_tb + all_moved_records), tk, tb)
                                 lain_tuj = [d for d in data_rak_tujuan if not is_same_baris(d, tb)]
-                                save_kolom_to_supabase(tk, lain_tuj + combined_tb, expected_version=ver_tuj)
+                                # Rak tujuan & rak asal disimpan sebagai 1 paket: berhasil dua-duanya atau tidak berubah sama sekali
+                                simpan_beberapa_kolom([
+                                    (tk, lain_tuj + combined_tb, ver_tuj),
+                                    (ak, lain_asal + baris_asal_sisa, ver_asal),
+                                ])
 
                             for lg in logs_to_write:
                                 catat_log_mutasi(*lg[:12], total_pcs=lg[12])
@@ -3710,6 +3768,7 @@ with tab6:
                             })
                             st.rerun()
                         except Exception as e:
+                            _err.catat("app.py · gagal menyimpan relokasi", e)
                             st.error(f"❌ Gagal menyimpan relokasi: {e}")
                     else:
                         st.info("Tidak ada jumlah yang dipindah.")
@@ -3741,7 +3800,7 @@ with tab6:
                     if len(src_lots) != 1:
                         st.warning(f"⚠️ Palet sumber ({clean_str(src_slot.get('Lot Number'))}) sudah berisi lebih dari 1 lot. Pilih palet sumber yang berisi 1 lot tunggal.")
                     else:
-                        data_tuj_preview = get_baris_records(all_asal_data, tb, only_valid=True) if ak == tk else get_baris_records(load_kolom_from_supabase(tk), tb, only_valid=True)
+                        data_tuj_preview = get_baris_records(all_asal_data, tb, only_valid=True) if ak == tk else get_baris_records(fetch_kolom_cached(tk, f'cache_relok_tuj_{tk}'), tb, only_valid=True)
                         kandidat_tuj_pec = []
                         for dt in sorted(data_tuj_preview, key=lambda x: safe_float(x.get('Pallet Ke'), 0.0)):
                             if ak == tk and ab == tb and safe_int(dt.get('Pallet Ke')) == src_p_ke:
@@ -3769,10 +3828,11 @@ with tab6:
                             dst_slot_prev = kandidat_tuj_pec[opsi_tuj_pec.index(sel_tuj_pec_lbl)]
                             dst_p_ke = safe_int(dst_slot_prev.get('Pallet Ke'))
 
-                            if st.button("🔀 Eksekusi Gabung 2 Palet Pecahan", type="secondary", use_container_width=True, key="btn_exec_merge_pecahan"):
-                                fresh_m_asal = load_kolom_from_supabase(ak)
+                            if st.button("🔀 Eksekusi Gabung 2 Palet Pecahan", type="secondary", width="stretch", key="btn_exec_merge_pecahan"):
+                                dua_kolom_m = load_beberapa_kolom([ak, tk])
+                                fresh_m_asal = dua_kolom_m[ak]
                                 ver_m_asal = st.session_state['kolom_versions'].get(ak)
-                                fresh_m_tuj = load_kolom_from_supabase(tk) if ak != tk else copy.deepcopy(fresh_m_asal)
+                                fresh_m_tuj = dua_kolom_m[tk] if ak != tk else copy.deepcopy(fresh_m_asal)
                                 ver_m_tuj = st.session_state['kolom_versions'].get(tk)
 
                                 work_m_asal = copy.deepcopy(fresh_m_asal)
@@ -3823,11 +3883,13 @@ with tab6:
                                             else:
                                                 b_a = update_bayangan_baris(sorted(get_baris_records(work_m_asal, ab), key=lambda x: safe_float(x.get('Pallet Ke'), 0.0)), ak, ab)
                                                 lain_a = [d for d in work_m_asal if not is_same_baris(d, ab)]
-                                                save_kolom_to_supabase(ak, lain_a + b_a, expected_version=ver_m_asal)
 
                                                 b_t = update_bayangan_baris(sorted(get_baris_records(work_m_tuj, tb), key=lambda x: safe_float(x.get('Pallet Ke'), 0.0)), tk, tb)
                                                 lain_t = [d for d in work_m_tuj if not is_same_baris(d, tb)]
-                                                save_kolom_to_supabase(tk, lain_t + b_t, expected_version=ver_m_tuj)
+                                                simpan_beberapa_kolom([
+                                                    (tk, lain_t + b_t, ver_m_tuj),
+                                                    (ak, lain_a + b_a, ver_m_asal),
+                                                ])
 
                                             _, pcs_s_m = get_master_konversi(df_master_relok, src_pn)
                                             tot_m_pcs = src_dus * pcs_s_m if pcs_s_m > 0 else 0
@@ -3854,6 +3916,7 @@ with tab6:
                                             })
                                             st.rerun()
                                         except Exception as e:
+                                            _err.catat("app.py · gagal menggabungkan palet pecahan", e)
                                             st.error(f"❌ Gagal menggabungkan palet pecahan: {e}")
         else:
             st.warning("Rak Asal Kosong!")
@@ -3874,7 +3937,7 @@ with tab7:
     with c_kor3:
         st.write("")
         st.write("")
-        if st.button("🔍 Tarik Data untuk Koreksi", use_container_width=True):
+        if st.button("🔍 Tarik Data untuk Koreksi", width="stretch"):
             st.session_state.update({'kor_dicari': True, 'kor_k': kor_kolom, 'kor_b': kor_baris})
             fetch_kolom_cached(kor_kolom, 'cache_kor_data', force_refresh=True)
 
@@ -3911,7 +3974,7 @@ with tab7:
 
         edited_kor_df = st.data_editor(
             df_kor, column_config=config_kor, hide_index=True,
-            use_container_width=True, num_rows="dynamic", key=f"editor_kor_{kk}_{kb}"
+            width="stretch", num_rows="dynamic", key=f"editor_kor_{kk}_{kb}"
         )
 
         alasan_koreksi_input = st.text_input(
@@ -4080,6 +4143,7 @@ with tab7:
                             })
                             st.rerun()
                         except Exception as e:
+                            _err.catat("app.py · gagal menyimpan koreksi", e)
                             st.error(f"❌ Gagal menyimpan koreksi: {e}")
             else:
                 st.info("Tidak ada perubahan yang dilakukan pada tabel.")
@@ -4169,7 +4233,7 @@ with tab8:
 
     btn_c1, btn_c2 = st.columns([2, 1])
     with btn_c1:
-        if st.button("📋 Susun Kartu Racking Sekarang", type="primary", use_container_width=True):
+        if st.button("📋 Susun Kartu Racking Sekarang", type="primary", width="stretch"):
             if not target_lokasi_list:
                 st.warning("Pilih atau ketik minimal 1 lokasi rak (contoh: 1A) terlebih dahulu.")
             else:
@@ -4180,7 +4244,7 @@ with tab8:
                             st.session_state['print_rak_cache'][kol] = load_kolom_from_supabase(kol)
                     st.session_state['print_ready'] = True
     with btn_c2:
-        if st.button("🔄 Tarik Ulang Data Terbaru", use_container_width=True):
+        if st.button("🔄 Tarik Ulang Data Terbaru", width="stretch"):
             st.session_state['print_rak_cache'] = {}
             st.session_state['print_ready'] = False
             st.toast("Cache cetak dibersihkan. Klik 'Susun Kartu Racking Sekarang' untuk menarik data terbaru.", icon="🔄")
@@ -4221,7 +4285,7 @@ with tab8:
                         data=buf_lap.getvalue(),
                         file_name=f"Kartu_Racking_Lapangan_{get_waktu_jkt().strftime('%Y%m%d_%H%M')}.csv",
                         mime="text/csv",
-                        use_container_width=True,
+                        width="stretch",
                     )
             ringkasan_judul_l = ", ".join(target_lokasi_list[:6]) + (f" (+{len(target_lokasi_list)-6} lainnya)" if len(target_lokasi_list) > 6 else "")
             satu_hal = st.checkbox("1 lorong per halaman (untuk ditempel di tiap rak)", value=True, key="print_lap_per_hal")
@@ -4259,7 +4323,7 @@ with tab8:
                     data=csv_print_buf.getvalue(),
                     file_name=f"Picking_List_Racking_{get_waktu_jkt().strftime('%Y%m%d_%H%M')}.csv",
                     mime="text/csv",
-                    use_container_width=True
+                    width="stretch"
                 )
 
             ringkasan_judul = ", ".join(target_lokasi_list[:6]) + (f" (+{len(target_lokasi_list)-6} lainnya)" if len(target_lokasi_list) > 6 else "")
