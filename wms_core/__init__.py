@@ -9,7 +9,7 @@ from .db_store import (
     _read_json_doc,
     _resolve_kolom_id,
     _row_db_to_slot_dict,
-    _sync_kolom_to_supabase,
+    simpan_perubahan_kolom,
     _upsert_json_doc,
 )
 from .algorithms import *
