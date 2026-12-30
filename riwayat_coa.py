@@ -1,5 +1,6 @@
 # riwayat_coa.py — RIWAYAT / LAPORAN BULANAN COA (halaman di Aplikasi QC)
 # Sumber data: tabel coa_riwayat (diisi otomatis setiap QC menekan "Buat COA" di menu Laporan & COA).
+import catatan_error as _err
 import io
 import re
 from datetime import datetime, timedelta, timezone
@@ -97,12 +98,13 @@ with st.container(border=True):
     with c4:
         st.write("")
         st.write("")
-        if st.button("🔄 Muat ulang", use_container_width=True):
+        if st.button("🔄 Muat ulang", width="stretch"):
             ambil_riwayat.clear()
 
 try:
     data = ambil_riwayat(pilih[0], pilih[1])
 except Exception as e:
+    _err.catat("riwayat_coa.py · utama", e)
     st.error(
         f"Tabel `{TBL_COA_RIWAYAT}` belum bisa dibaca. Jalankan `setup_coa_riwayat.sql` di Supabase sekali. Detail: {e}"
     )
@@ -171,7 +173,7 @@ tabel = pd.DataFrame({
 })
 
 st.dataframe(
-    tabel, hide_index=True, use_container_width=True,
+    tabel, hide_index=True, width="stretch",
     column_config={"Qty (pcs)": st.column_config.NumberColumn(format="%d")},
 )
 
@@ -185,7 +187,7 @@ with st.expander("📊 Rekap per customer (COA aktif)"):
             .agg(**{"Jumlah COA": ("Certificate No.", "count"), "Total Qty (pcs)": ("Qty (pcs)", "sum")})
             .sort_values("Jumlah COA", ascending=False)
         )
-        st.dataframe(rekap, hide_index=True, use_container_width=True)
+        st.dataframe(rekap, hide_index=True, width="stretch")
 
 # ---------- Koreksi nomor COA (Admin QC) ----------
 POLA_NOMOR_COA = re.compile(r"^MJS/QC/(\d{2})/(\d{2})/(\d{3})$")
@@ -244,6 +246,7 @@ if st.session_state.get("rqc_role_key") == "admin_qc":
                             ambil_riwayat.clear()
                             st.success(f"✅ {rek['certificate_no']} dikoreksi menjadi {nb}. Cetak ulang COA-nya di menu Laporan & COA.")
                         except Exception as e_kor:
+                            _err.catat("riwayat_coa.py · utama", e_kor)
                             st.error(f"❌ Koreksi gagal: {e_kor}")
 
 buf = io.BytesIO()
@@ -259,5 +262,5 @@ st.download_button(
     f"⬇️ Unduh Excel Riwayat COA {NAMA_BULAN[pilih[1] - 1]} {pilih[0]}",
     data=buf.getvalue(), file_name=f"Riwayat_COA_{nama_bulan}.xlsx",
     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    type="primary", use_container_width=True,
+    type="primary", width="stretch",
 )
