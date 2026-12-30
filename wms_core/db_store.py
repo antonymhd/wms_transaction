@@ -1,4 +1,7 @@
 # wms_core/db_store.py
+import baca_cepat as _cepat
+import catatan_error as _err
+import simpan_rak as _simpan
 import copy
 import json
 import re
@@ -85,61 +88,40 @@ def _fetch_kolom_rows(kolom_id: str) -> list:
     return semua
 
 
-def _sync_kolom_to_supabase(kolom_id: str, slot_dicts: list):
-    kol = clean_str(kolom_id).upper()
-    payload_map = {}
-    now_iso = datetime.now(timezone.utc).isoformat()
+def _slot_ke_baris_db(kol: str, item: dict) -> dict:
+    return {
+        "kolom": kol,
+        "baris": int(float(item.get("Baris", 0) or 0)),
+        "pallet_ke": int(float(item.get("Pallet Ke", 0) or 0)),
+        "part_number": clean_str(item.get("Part Number")).upper(),
+        "nama_produk": clean_str(item.get("Nama Produk")),
+        "lot_number": clean_str(item.get("Lot Number")),
+        "keterangan": clean_str(item.get("Keterangan")) or "Utuh",
+        "catatan": clean_str(item.get("Catatan")),
+        "approval_qc": clean_str(item.get("Approval QC")),
+        "jadwal_kirim": clean_str(item.get("Jadwal Kirim")),
+        "target_penerima": clean_str(item.get("Target Penerima")),
+        "status": clean_str(item.get("Status")) or "Terisi",
+    }
 
-    for item in slot_dicts:
-        pn = clean_str(item.get("Part Number")).upper()
-        bar = int(float(item.get("Baris", 0) or 0))
-        plt_ke = int(float(item.get("Pallet Ke", 0) or 0))
-        if not pn or bar <= 0 or plt_ke <= 0:
-            continue
-        payload_map[(bar, plt_ke)] = {
-            "kolom": kol,
-            "baris": bar,
-            "pallet_ke": plt_ke,
-            "part_number": pn,
-            "nama_produk": clean_str(item.get("Nama Produk")),
-            "lot_number": clean_str(item.get("Lot Number")),
-            "keterangan": clean_str(item.get("Keterangan")) or "Utuh",
-            "catatan": clean_str(item.get("Catatan")),
-            "approval_qc": clean_str(item.get("Approval QC")),
-            "jadwal_kirim": clean_str(item.get("Jadwal Kirim")),
-            "target_penerima": clean_str(item.get("Target Penerima")),
-            "status": clean_str(item.get("Status")) or "Terisi",
-            "updated_at": now_iso,
-        }
 
-    payload = list(payload_map.values())
-    for i in range(0, len(payload), 500):
-        supabase.table(NAMA_DATABASE).upsert(
-            payload[i:i + 500],
-            on_conflict="kolom,baris,pallet_ke",
-        ).execute()
-
-    existing_ids = []
-    step = 1000
-    start = 0
-    while True:
-        res_ex = (
-            supabase.table(NAMA_DATABASE)
-            .select("id,baris,pallet_ke")
-            .eq("kolom", kol)
-            .range(start, start + step - 1)
-            .execute()
-        )
-        batch_ex = res_ex.data or []
-        for r in batch_ex:
-            if (int(r["baris"]), int(r["pallet_ke"])) not in payload_map:
-                existing_ids.append(r["id"])
-        if len(batch_ex) < step:
-            break
-        start += step
-
-    for i in range(0, len(existing_ids), 500):
-        supabase.table(NAMA_DATABASE).delete().in_("id", existing_ids[i:i + 500]).execute()
+def simpan_perubahan_kolom(daftar: list) -> list:
+    """
+    daftar = [(kolom, slot_sebelum, slot_sesudah), ...]; slot_sebelum = isi kolom saat dibaca (backup transaksi).
+    Hanya lorong yang berubah yang ditulis, semua kolom sekaligus: berhasil semua atau tidak ada yang berubah.
+    """
+    siap = []
+    for kolom_id, sebelum, sesudah in daftar:
+        kol = clean_str(kolom_id).upper()
+        siap.append((
+            kol,
+            _simpan.ringkas([_slot_ke_baris_db(kol, d) for d in sebelum or []]),
+            _simpan.ringkas([_slot_ke_baris_db(kol, d) for d in sesudah or []]),
+        ))
+    return _simpan.simpan(
+        supabase, NAMA_DATABASE, siap,
+        bersih=lambda r: _slot_ke_baris_db(clean_str(r.get("kolom")).upper(), _row_db_to_slot_dict(r)),
+    )
 
 
 def _upsert_json_doc(table_name: str, doc_id: str, data_dict: dict):
@@ -212,25 +194,7 @@ def tebak_grup_shift(shift, tanggal):
 
 @st.cache_data(ttl=300)
 def get_all_racking_data() -> list:
-    semua_data = []
-    step = 1000
-    start = 0
-    while True:
-        res = (
-            supabase.table(NAMA_DATABASE)
-            .select("*")
-            .order("kolom", desc=False)
-            .order("baris", desc=False)
-            .order("pallet_ke", desc=False)
-            .range(start, start + step - 1)
-            .execute()
-        )
-        batch = res.data or []
-        semua_data.extend(_row_db_to_slot_dict(r) for r in batch)
-        if len(batch) < step:
-            break
-        start += step
-    return semua_data
+    return [_row_db_to_slot_dict(r) for r in _cepat.muat_rak(supabase, NAMA_DATABASE)]
 
 
 @st.cache_data(ttl=3600)
@@ -660,7 +624,7 @@ def lepas_tanda_rak(kolom, baris, operator):
     _tulis_tanda_rak(JENIS_TANDA_LEPAS, kolom, baris, "-", 0, "Tanda dilepas", operator)
 
 
-@st.cache_data(ttl=20, show_spinner=False)
+@st.cache_data(ttl=120, show_spinner=False)
 def lorong_ditandai() -> dict:
     """
     {"F-14": {"barang", "palet", "detail", "operator", "waktu"}} lorong yang masih ditandai terisi.
@@ -728,9 +692,20 @@ def mulai_jurnal_inbound(operator_name: str, rows_log: list, sidik: str = ""):
     })
 
 
-def tutup_jurnal_inbound(operator_name: str):
+def _id_draft_inbound(prefix_app: str, op_clean: str) -> list:
+    return list(dict.fromkeys([f"INBOUND_{op_clean}", f"{prefix_app}_{op_clean}", f"INB_{op_clean}", f"IN_{op_clean}"]))
+
+
+def tutup_jurnal_inbound(operator_name: str, draft_app: str = ""):
+    """draft_app diisi bila simpan sudah lengkap: draft operator ikut dihapus dalam permintaan yang sama."""
+    ids = [_id_jurnal(operator_name)]
+    if draft_app:
+        ids += _id_draft_inbound(draft_app, clean_str(operator_name))
     try:
-        supabase.table(DB_DRAFT_INBOUND).delete().in_("doc_id", [_id_jurnal(operator_name)]).execute()
+        supabase.table(DB_DRAFT_INBOUND).delete().in_("doc_id", ids).execute()
+        if draft_app:
+            st.session_state.inbound_draft = None
+            st.session_state["_draft_kosong"] = (clean_str(operator_name), time.time())
     except Exception:
         pass  # jurnal tersisa tidak berbahaya: pemeriksaan berikutnya melihat log sudah ada
 
@@ -973,10 +948,12 @@ def simpan_draft_inbound(prefix_app: str, operator_name: str, draft_payload: dic
     payload_copy["saved_at"] = get_waktu_jkt().strftime("%Y-%m-%d %H:%M:%S")
     payload_copy["source_app"] = prefix_app
     st.session_state.inbound_draft = payload_copy
+    st.session_state.pop("_draft_kosong", None)
     try:
         _upsert_json_doc(DB_DRAFT_INBOUND, f"INBOUND_{op_clean}", payload_copy)
         return True
     except Exception as e:
+        _err.catat("wms_core/db_store.py · simpan_draft_inbound", e)
         st.error(f"❌ Gagal menyimpan draft ke Supabase: {e}")
         return False
 
@@ -986,8 +963,12 @@ def muat_draft_inbound(prefix_app: str, operator_name: str):
     if not op_clean:
         st.session_state.inbound_draft = None
         return None
+    op_kosong, jam_kosong = st.session_state.get("_draft_kosong") or ("", 0)
+    if op_kosong == op_clean and time.time() - jam_kosong < 120:
+        st.session_state.inbound_draft = None
+        return None  # baru saja dipastikan tidak ada draft: tidak perlu bertanya ke database di setiap klik
     try:
-        kandidat_ids = list(dict.fromkeys([f"INBOUND_{op_clean}", f"{prefix_app}_{op_clean}", f"INB_{op_clean}", f"IN_{op_clean}"]))
+        kandidat_ids = _id_draft_inbound(prefix_app, op_clean)
         for data in _read_json_doc(DB_DRAFT_INBOUND, kandidat_ids):
             if data.get("item") or data.get("in_cart"):
                 saved_dt = _parse_dt_wib(data.get("saved_at"))
@@ -996,8 +977,12 @@ def muat_draft_inbound(prefix_app: str, operator_name: str):
                 st.session_state.inbound_draft = data
                 return data
     except Exception as e:
+        _err.catat("wms_core/db_store.py · muat_draft_inbound", e)
         st.warning(f"⚠️ Gagal membaca draft: {e}")
+        st.session_state.inbound_draft = None
+        return None
     st.session_state.inbound_draft = None
+    st.session_state["_draft_kosong"] = (op_clean, time.time())
     return None
 
 
@@ -1006,9 +991,12 @@ def hapus_draft_inbound(prefix_app: str, operator_name: str):
     op_clean = clean_str(operator_name)
     if not op_clean:
         return
+    op_kosong, jam_kosong = st.session_state.get("_draft_kosong") or ("", 0)
+    if op_kosong == op_clean and time.time() - jam_kosong < 120:
+        return  # sudah terhapus bersama jurnal
     try:
-        kandidat_ids = list(dict.fromkeys([f"INBOUND_{op_clean}", f"{prefix_app}_{op_clean}", f"INB_{op_clean}", f"IN_{op_clean}"]))
-        supabase.table(DB_DRAFT_INBOUND).delete().in_("doc_id", kandidat_ids).execute()
+        supabase.table(DB_DRAFT_INBOUND).delete().in_("doc_id", _id_draft_inbound(prefix_app, op_clean)).execute()
+        st.session_state["_draft_kosong"] = (op_clean, time.time())
     except Exception:
         pass
 
@@ -1022,6 +1010,7 @@ def simpan_draft_outbound(prefix_app: str, operator_name: str, draft_payload: di
     try:
         _upsert_json_doc(DB_DRAFT_OUTBOUND, f"{prefix_app}_{operator_name}", payload_copy)
     except Exception as e:
+        _err.catat("wms_core/db_store.py · simpan_draft_outbound", e)
         st.toast(f"⚠️ Gagal simpan draft outbound: {e}", icon="⚠️")
 
 
@@ -1248,6 +1237,7 @@ def simpan_undo_firestore(prefix_app: str, operator_name: str, undo_dict: dict, 
     try:
         _upsert_json_doc(DB_UNDO_STATE, f"{prefix_app}_{operator_name}", payload)
     except Exception as e:
+        _err.catat("wms_core/db_store.py · simpan_undo_firestore", e)
         st.toast(f"⚠️ Gagal simpan state undo: {e}", icon="⚠️")
 
 
