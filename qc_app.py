@@ -61,7 +61,7 @@ elif st.session_state.get("rqc_role_key") in PERAN_GANTI_SHIFT:
     elif shift_masuk != kunci_shift():
         with st.container(border=True):
             st.markdown("🔄 **Shift sudah berganti.** Selesaikan pekerjaan, lalu tekan Ganti PIC.")
-            if st.button("🚪 Ganti PIC", key="btn_ganti_pic_shift", use_container_width=True):
+            if st.button("🚪 Ganti PIC", key="btn_ganti_pic_shift", width="stretch"):
                 keluar_login()
                 st.rerun()
 
