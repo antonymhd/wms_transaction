@@ -1,5 +1,6 @@
 import baca_cepat as _cepat
 import catatan_error as _err
+import kartu_stok as _ks
 import simpan_rak as _simpan
 import streamlit as st
 import aturan_kemasan as _ak
@@ -2545,6 +2546,15 @@ def render_kartu_lapangan_html(lorong_list, judul_cetak, waktu_cetak, satu_per_h
     """
 
 
+def kartu_stok_dari_info(kolom, baris, info_rak, prod_col):
+    """(nama rak, isi kartu, sudah penuh?) untuk Kartu Stok; penuh = sisa slot 0-2."""
+    df_sub = info_rak.get('df_sub')
+    recs = df_sub.to_dict("records") if df_sub is not None and not df_sub.empty else []
+    if prod_col != "Nama Produk":
+        recs = [{**x, "Nama Produk": x.get(prod_col, x.get("Nama Produk", ""))} for x in recs]
+    return f"{baris}{kolom}", _ks.susun(recs, get_satuan_kemasan), safe_int(info_rak.get('usable_space'), 0) <= 2
+
+
 def kartu_lapangan_dari_df(kolom, baris, df_sub, prod_col):
     """Adapter rx_2d: DataFrame isi 1 lorong -> baris kartu format lapangan."""
     if df_sub is None or df_sub.empty:
@@ -3293,11 +3303,13 @@ def show_rack_detail(k, b, info):
     st.divider()
     with st.expander(f"🖨️ Cetak Kartu Racking Rak {k}-{b}"):
         fmt_single = st.radio(
-            "Format Kartu", ["📋 Format Lapangan", "📄 Format Lama (per item + konversi)"],
+            "Format Kartu", ["📝 Kartu Stok", "📋 Format Lapangan", "📄 Format Lama (per item + konversi)"],
             horizontal=True, key=f"fmt_kartu_single_{k}_{b}",
         )
         waktu_single = get_waktu_jkt().strftime("%d-%m-%Y %H:%M WIB")
-        if fmt_single.startswith("📋"):
+        if fmt_single.startswith("📝"):
+            html_single = _ks.render_html([kartu_stok_dari_info(k, b, info, product_col)], waktu_single)
+        elif fmt_single.startswith("📋"):
             rows_single = kartu_lapangan_dari_df(k, b, info['df_sub'], product_col)
             html_single = render_kartu_lapangan_html([(b, k, rows_single)], f"Kartu Racking {k}-{b}", waktu_single)
         else:
@@ -3556,7 +3568,6 @@ if menu_rx == MENU_RX[0]:
 # ==========================================================
 if menu_rx == MENU_RX[1]:
     st.markdown("### 🖨️ Cetak Kartu Racking / Petunjuk Pengambilan (A-1 s/d G-28)")
-    st.caption("0 Kuota Database tambahan: kartu disusun langsung dari cache memori aktif. 1 kartu mewakili 1 Part Number (memuat seluruh Lot sejenis di rak tersebut).")
 
     daftar_semua_lokasi = [
         f"{k}-{b}"
@@ -3649,11 +3660,29 @@ if menu_rx == MENU_RX[1]:
     sertakan_kosong = st.checkbox("Sertakan kartu untuk rak kosong", value=False, key="print_include_empty")
     format_kartu_rx = st.radio(
         "Format Kartu:",
-        ["📋 Format Lapangan (seperti kartu Excel gudang)", "📄 Format Lama (1 kartu per item + konversi pcs)"],
+        ["📝 Kartu Stok (ada kolom Sisa)", "📋 Format Lapangan (seperti kartu Excel gudang)", "📄 Format Lama (1 kartu per item + konversi pcs)"],
         horizontal=True, key="print_format_kartu_rx",
     )
 
-    if target_lokasi_list and format_kartu_rx.startswith("📋"):
+    if target_lokasi_list and format_kartu_rx.startswith("📝"):
+        hanya_penuh = st.checkbox("Hanya rak yang sudah penuh (sisa slot 0–2)", value=False, key="print_hanya_penuh")
+        rak_ks = []
+        for loc in target_lokasi_list:
+            k_id, b_str = loc.split('-')
+            info_rak = matrix_info.get((k_id, int(b_str)), {})
+            if not info_rak.get('exist'):
+                continue
+            kartu_ks = kartu_stok_dari_info(k_id, int(b_str), info_rak, product_col)
+            if (not kartu_ks[1] and not sertakan_kosong) or (hanya_penuh and not kartu_ks[2]):
+                continue
+            rak_ks.append(kartu_ks)
+        if rak_ks:
+            st.success(f"✅ Siap cetak: **{len(rak_ks)} rak**, sekitar {_ks.perkiraan_halaman(rak_ks)} halaman.")
+            components.html(_ks.render_html(rak_ks, get_waktu_jkt().strftime("%d-%m-%Y %H:%M")), height=650, scrolling=True)
+        else:
+            st.info("Tidak ada rak yang cocok dengan pilihan ini.")
+
+    elif target_lokasi_list and format_kartu_rx.startswith("📋"):
         lorong_list_rx, baris_csv_rx = [], []
         for loc in target_lokasi_list:
             k_id, b_str = loc.split('-')
